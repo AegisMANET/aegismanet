@@ -18,4 +18,4 @@
       profile limits.
 - [ ] New dependencies have allowed licences, and THIRD-PARTY-LICENSES.md is updated
       if needed.
-- [ ] AI-assisted? Say so here, and confirm you've reviewed every line:
+- [ ] AI-assisted? Say so here. Your sign-off confirms you have reviewed every line:
