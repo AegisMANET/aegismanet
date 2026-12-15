@@ -8,7 +8,6 @@
 
 ## Checklist
 
-- [ ] Every commit is signed off (`git commit -s`), per the DCO.
 - [ ] `cargo fmt`, `cargo clippy -D warnings`, `cargo test` and `cargo deny check` pass.
 - [ ] `no_std` crates still build for the embedded targets.
 - [ ] In scope: humanitarian use, nothing for targeting, tracking or weapon control.
