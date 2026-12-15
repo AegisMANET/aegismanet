@@ -109,9 +109,9 @@ pub struct Backbone<R, const K: usize, const X: usize, const S: usize = 128> {
     peers: Vec<(NodeId, f32, bool), K>,
     exits: Vec<ExitRoute, X>,
     /// Bundles this gateway already sent to an exit over the backbone, by bundle
-    /// digest and exit. An exit that discards what it gets (review item 16 of
-    /// docs/design/backbone-super-nodes.md) never shows the bundle in its summary, so
-    /// without this the bundle would be offered again at every refresh.
+    /// digest and exit. An exit that discards what it gets, or that delivered or
+    /// handed on the bundle, no longer shows it in its summary, so without this the
+    /// bundle would be offered again at every refresh.
     sent: Deque<(u64, NodeId), S>,
 }
 
