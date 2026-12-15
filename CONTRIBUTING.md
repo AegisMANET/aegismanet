@@ -116,16 +116,19 @@ inclusion is dual licensed as `MIT OR Apache-2.0`, without additional terms.
 
 ## AI-assisted contributions
 
-You may use AI tools to help write code, tests or documentation. If you do:
+AI-generated code, tests and documentation are welcome, on two conditions:
 
-- **You are the author.** Your sign-off certifies the DCO for the whole change, so read
-  and understand every line before you submit it, and be ready to explain it in review.
-- **Say so in the PR description**, with a line such as "AI-assisted: drafted with an
-  AI coding tool, reviewed and tested by me." No need to name the tool or quote prompts.
-- **The rules above apply in full.** In particular, check AI-written code for license
-  provenance, export-controlled techniques, and radio-law regressions.
-- **Don't submit unreviewed bulk output**, such as mass refactors or generated issues.
-  Those will be closed.
+- **Disclose it.** Say in the PR description that AI tools contributed, for example
+  "AI-assisted: drafted with an AI coding tool." There is no need to name the tool or
+  quote prompts.
+- **A human submits it and answers for it.** The person who opens the PR must have
+  reviewed every line and signed off on the submission (`git commit -s`, see above).
+  The sign-off certifies the DCO for the whole change, AI-written parts included, so
+  be ready to explain any of it in review.
+
+The rules above apply in full. In particular, check AI-written code for license
+provenance, export-controlled techniques and radio-law regressions. Unreviewed bulk
+output, such as mass refactors or generated issues, will be closed.
 
 ## Security issues
 
