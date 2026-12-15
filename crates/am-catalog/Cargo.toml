@@ -1,0 +1,19 @@
+[package]
+name = "am-catalog"
+description = "The backbone gateway catalog: signed, expiring gateway records, a replica that converges under churn, exit selection by region and law, and range-based reconciliation between replicas. no_std, sans-IO."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+am-types = { workspace = true }
+am-geo = { workspace = true }
+am-trust = { workspace = true }
+ed25519-dalek = { workspace = true }
+blake3 = { version = "1.8", default-features = false }
+
+[features]
+default = []
+std = ["am-types/std"]

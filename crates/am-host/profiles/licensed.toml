@@ -1,0 +1,41 @@
+# An operator with an amateur licence. Amateur links carry readable, signed traffic only
+# (US 47 CFR 97.113(a)(4) and CEPT equivalents) and no public broadcasts outside
+# emergencies (97.113(b)). Activation needs amateur mode: an operator callsign and a licence self-declaration.
+id = "licensed"
+title = "Amateur (licensed)"
+description = "Licence-free carriers plus amateur links, unencrypted and identified."
+mesh_mode = "normal"
+requires_licence = true
+
+[legal.internet]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.telephony]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.licence-free]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.wired]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.proximity]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.amateur]
+permitted = true
+requires_licence = true
+allows_encrypted = false
+allows_public_broadcast = false
+
+[routing]

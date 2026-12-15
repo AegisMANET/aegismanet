@@ -1,0 +1,12 @@
+[package]
+name = "am-transport-udp"
+description = "UDP transport for host testing and simulation, implementing am-platform Transport."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+am-platform = { workspace = true, features = ["std"] }
+

@@ -1,0 +1,268 @@
+//! Drivers bring up links and move frames. Everything a driver knows about its hardware
+//! goes into [`LinkCapabilities`]; it never decides what is legal.
+//!
+//! A driver runs as tokio tasks that it spawns in [`Driver::start`]. It reports links and
+//! received frames through a [`LinkSink`], takes frames to send from the `mpsc` sender it
+//! hands over with each link, and stops when its cancellation token fires. One driver
+//! instance may bring up many links (for example one per LAN peer).
+//!
+//! Drivers are created from configuration by name through the [`crate::Registry`], so
+//! a build lists exactly which drivers it contains and the operator chooses which run.
+//! Hardware that needs GPL or LGPL software (Direwolf, Hamlib) is reached out of process
+//! over its documented network protocol, never linked.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::caps::{InterfaceKind, LinkCapabilities};
+use crate::error::HostError;
+
+/// A link's id: `<driver instance>/<driver-local name>`.
+pub type LinkId = String;
+
+/// Frames to send on a link.
+pub type FrameSender = mpsc::Sender<Vec<u8>>;
+
+/// Driver lifecycle state, as shown to the operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DriverState {
+    /// Configured but not running.
+    Stopped,
+    /// Starting up.
+    Starting,
+    /// Running.
+    Running,
+    /// Not available on this platform or in this build.
+    Unsupported,
+    /// Failed; see the detail.
+    Failed,
+}
+
+/// A driver's state with a human-readable detail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverStatus {
+    /// State.
+    pub state: DriverState,
+    /// Detail for the operator.
+    pub detail: String,
+    /// Peers the operator added by address, for drivers that have them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<PeerStatus>,
+}
+
+/// Whether a peer added by address is answering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PeerState {
+    /// Looking up the name.
+    Resolving,
+    /// The name or address could not be used; see the detail.
+    Unresolved,
+    /// Sending to it, nothing heard back yet.
+    Waiting,
+    /// Heard from it recently.
+    Answering,
+    /// Heard from it before, silent now.
+    Silent,
+}
+
+/// A peer added by address, as the operator sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerStatus {
+    /// The address as configured (`host`, `host:port`, `[v6]:port`).
+    pub address: String,
+    /// The socket address in use, once resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<String>,
+    /// State.
+    pub state: PeerState,
+    /// The node heard at that address, hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// The link carrying it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<LinkId>,
+    /// Why, for `unresolved`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl DriverStatus {
+    /// A status.
+    #[must_use]
+    pub fn new(state: DriverState, detail: impl Into<String>) -> Self {
+        Self {
+            state,
+            detail: detail.into(),
+            peers: Vec::new(),
+        }
+    }
+}
+
+/// Events from drivers to the runtime.
+#[derive(Debug)]
+pub enum LinkEvent {
+    /// A link came up.
+    Up {
+        /// Link id.
+        id: LinkId,
+        /// What it can do.
+        caps: LinkCapabilities,
+        /// Where to put frames to send.
+        tx: FrameSender,
+    },
+    /// A link went away.
+    Down {
+        /// Link id.
+        id: LinkId,
+    },
+    /// A frame arrived.
+    Frame {
+        /// Link id.
+        id: LinkId,
+        /// Frame bytes.
+        data: Vec<u8>,
+    },
+    /// A driver's status changed.
+    Status {
+        /// Driver instance name.
+        instance: String,
+        /// New status.
+        status: DriverStatus,
+    },
+}
+
+/// A driver's handle for reporting to the runtime. Link ids are prefixed with the
+/// instance name so drivers cannot collide.
+#[derive(Debug, Clone)]
+pub struct LinkSink {
+    instance: String,
+    tx: mpsc::Sender<LinkEvent>,
+}
+
+impl LinkSink {
+    /// A sink for one driver instance.
+    #[must_use]
+    pub const fn new(instance: String, tx: mpsc::Sender<LinkEvent>) -> Self {
+        Self { instance, tx }
+    }
+
+    /// The driver instance name.
+    #[must_use]
+    pub fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    /// The full link id for a driver-local link name.
+    #[must_use]
+    pub fn link_id(&self, local: &str) -> LinkId {
+        format!("{}/{local}", self.instance)
+    }
+
+    /// Report a link up; returns its id.
+    pub async fn up(&self, local: &str, caps: LinkCapabilities, tx: FrameSender) -> LinkId {
+        let id = self.link_id(local);
+        let _ = self
+            .tx
+            .send(LinkEvent::Up {
+                id: id.clone(),
+                caps,
+                tx,
+            })
+            .await;
+        id
+    }
+
+    /// Report a link down.
+    pub async fn down(&self, id: &LinkId) {
+        let _ = self.tx.send(LinkEvent::Down { id: id.clone() }).await;
+    }
+
+    /// Report a received frame.
+    pub async fn frame(&self, id: &LinkId, data: Vec<u8>) {
+        let _ = self
+            .tx
+            .send(LinkEvent::Frame {
+                id: id.clone(),
+                data,
+            })
+            .await;
+    }
+
+    /// Report a status change.
+    pub async fn status(&self, state: DriverState, detail: impl Into<String>) {
+        self.report(DriverStatus::new(state, detail)).await;
+    }
+
+    /// Report a full status, peers included.
+    pub async fn report(&self, status: DriverStatus) {
+        let _ = self
+            .tx
+            .send(LinkEvent::Status {
+                instance: self.instance.clone(),
+                status,
+            })
+            .await;
+    }
+}
+
+/// Everything a driver gets when it starts.
+#[derive(Debug, Clone)]
+pub struct DriverContext {
+    /// Where to report.
+    pub sink: LinkSink,
+    /// Fires when the driver must stop. Drivers report their links down before exiting.
+    pub cancel: CancellationToken,
+    /// This node's id, for drivers that announce themselves to peers (LAN beacons, BLE
+    /// hello). A placeholder random id until node keys exist.
+    pub node_id: [u8; 16],
+}
+
+/// A driver instance, built from configuration and started once.
+pub trait Driver: Send + 'static {
+    /// Spawn the driver's tasks. Must be called inside a tokio runtime. Returning an
+    /// error marks the instance failed (or unsupported, for [`HostError::Unsupported`]).
+    ///
+    /// # Errors
+    /// The driver cannot start.
+    fn start(self: Box<Self>, ctx: DriverContext) -> Result<(), HostError>;
+}
+
+/// Builds a driver from its `[drivers.config]` table.
+pub type DriverFactory =
+    Arc<dyn Fn(&toml::Table) -> Result<Box<dyn Driver>, HostError> + Send + Sync>;
+
+/// A registered driver kind.
+#[derive(Clone)]
+pub struct DriverKind {
+    /// Name used in configuration, for example `lan-udp` or `kiss`.
+    pub kind: &'static str,
+    /// Interface family, for display.
+    pub interface: InterfaceKind,
+    /// One line for the operator.
+    pub summary: &'static str,
+    /// Factory.
+    pub factory: DriverFactory,
+}
+
+impl std::fmt::Debug for DriverKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DriverKind")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Deserialize a driver or component config table into a typed struct.
+///
+/// # Errors
+/// [`HostError::Config`] naming the bad field.
+pub fn parse_config<T: serde::de::DeserializeOwned>(table: &toml::Table) -> Result<T, HostError> {
+    toml::Value::Table(table.clone())
+        .try_into()
+        .map_err(|e: toml::de::Error| HostError::Config(e.to_string()))
+}

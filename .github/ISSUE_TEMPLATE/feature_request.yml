@@ -1,0 +1,29 @@
+name: Feature or design proposal
+description: Suggest a feature or a design change.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: The need
+      description: Who needs this, in what situation, and what they can't do today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What you suggest, and any alternatives you considered.
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope check (see CONTRIBUTING.md)
+      options:
+        - label: This serves humanitarian, community or experimental use, not targeting, tracking or weapon control.
+          required: true
+        - label: It needs no anti-jamming, programmable spread-spectrum or hopping, or non-standard cryptography.
+          required: true
+        - label: It keeps amateur-band operation unencrypted and identified, or doesn't touch radio rules.
+          required: true

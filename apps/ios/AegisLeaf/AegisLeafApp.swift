@@ -1,0 +1,164 @@
+// Spike UI: link status, compose, outbox, inbox, and creating a person identity.
+
+import SwiftUI
+
+@MainActor
+final class Model: ObservableObject {
+    @Published var status = "Starting"
+    @Published var node: String?
+    @Published var outbox: [OutboxEntry] = []
+    @Published var inbox: [ClientEvent] = []
+    @Published var address = UserDefaults.standard.string(forKey: "address")
+    @Published var error: String?
+
+    let client: LeafClient
+    private var link: LeafLink!
+
+    init() {
+        let d = UserDefaults.standard
+        let seq = UInt32(max(1, d.integer(forKey: "next-seq")))
+        // A failure here means no Keychain or no randomness: nothing can work.
+        let seed = try! Keys.nodeSeed()
+        client = try! LeafClient(nodeSeed: seed, firstSeq: seq,
+                                 senderName: d.string(forKey: "display-name"), coded: false)
+        link = LeafLink(
+            client: client,
+            onStep: { [weak self] s in Task { @MainActor in self?.apply(s) } },
+            onStatus: { [weak self] s in Task { @MainActor in self?.status = s } })
+    }
+
+    private func apply(_ s: Step) {
+        for e in s.events {
+            switch e {
+            case .ready(let nodeId, _): node = nodeId
+            case .closed: node = nil
+            case .message: inbox.insert(e, at: 0)
+            case .outbox: break
+            }
+        }
+        outbox = client.outbox()
+        UserDefaults.standard.set(Int(client.nextSeq()), forKey: "next-seq")
+    }
+
+    func send(_ text: String, to dest: LeafDestination, cls: LeafClass) {
+        do {
+            let ms = UInt64(Date().timeIntervalSince1970 * 1000)
+            let s = try client.sendText(class: cls, destination: dest, body: text, nowMs: ms)
+            UserDefaults.standard.set(Int(client.nextSeq()), forKey: "next-seq")
+            link.apply(s)
+            outbox = client.outbox()
+        } catch {
+            self.error = "\(error)"
+        }
+    }
+
+    func createPerson(displayName: String) {
+        do {
+            let p = try AegisLeaf.createPerson(
+                name: suggestHandleName(displayName: displayName),
+                nowMinutes: UInt32(Date().timeIntervalSince1970 / 60))
+            try Keys.store(Keys.root, p.rootSeed, userPresence: true)
+            try Keys.store(Keys.device, p.deviceSeed)
+            try Keys.store(Keys.archive, p.archiveSecret, userPresence: true)
+            let d = UserDefaults.standard
+            d.set(p.address, forKey: "address")
+            d.set(displayName, forKey: "display-name")
+            d.set(p.identityDoc, forKey: "identity-doc")
+            d.set(p.deviceCert, forKey: "device-cert")
+            address = p.address
+        } catch {
+            self.error = "\(error)"
+        }
+    }
+}
+
+@main
+struct AegisLeafApp: App {
+    @StateObject private var model = Model()
+    var body: some Scene {
+        WindowGroup { ContentView().environmentObject(model) }
+    }
+}
+
+struct ContentView: View {
+    @EnvironmentObject var m: Model
+    @State private var text = ""
+    @State private var target = ""
+    @State private var kind = 0
+    @State private var cls = LeafClass.chat
+    @State private var name = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Link") {
+                    Text(m.status)
+                    if let n = m.node { Text("Node \(n)").font(.caption.monospaced()) }
+                    Text("This phone \(m.client.nodeId())").font(.caption.monospaced())
+                }
+                Section("Person") {
+                    if let a = m.address {
+                        Text(a)
+                    } else {
+                        TextField("Your name", text: $name)
+                        Button("Create identity") { m.createPerson(displayName: name) }
+                            .disabled(name.isEmpty)
+                    }
+                }
+                Section("Send") {
+                    Picker("Class", selection: $cls) {
+                        Text("Chat").tag(LeafClass.chat)
+                        Text("Reunification").tag(LeafClass.reunification)
+                        Text("SOS").tag(LeafClass.sos)
+                    }
+                    Picker("To", selection: $kind) {
+                        Text("Node").tag(0); Text("Channel").tag(1); Text("Nearby").tag(2)
+                    }.pickerStyle(.segmented)
+                    if kind < 2 {
+                        TextField(kind == 0 ? "Node id (32 hex digits)" : "Channel name",
+                                  text: $target)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    TextField("Message", text: $text, axis: .vertical)
+                    Button("Send") {
+                        let d: LeafDestination = kind == 0 ? .node(id: target)
+                            : kind == 1 ? .channel(name: target) : .neighbourhood(hops: 3)
+                        m.send(text, to: d, cls: cls)
+                        text = ""
+                    }.disabled(text.isEmpty)
+                    if let e = m.error { Text(e).foregroundStyle(.red) }
+                }
+                Section("Outbox") {
+                    ForEach(m.outbox, id: \.mid) { e in
+                        VStack(alignment: .leading) {
+                            Text(e.body)
+                            Text(describe(e.state)).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Section("Inbox") {
+                    ForEach(Array(m.inbox.enumerated()), id: \.offset) { _, e in
+                        if case let .message(_, from, sender, _, body, _) = e {
+                            VStack(alignment: .leading) {
+                                Text(body)
+                                Text(sender ?? from).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("AegisMANET")
+        }
+    }
+
+    private func describe(_ s: OutboxState) -> String {
+        switch s {
+        case .queued: return "Waiting for a node"
+        case .sent: return "Sending"
+        case .handedOff: return "With the node"
+        case .inMesh: return "In the mesh"
+        case .refused(let r): return "Not sent: \(r)"
+        }
+    }
+}

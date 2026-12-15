@@ -1,0 +1,16 @@
+[package]
+name = "am-leaf"
+description = "The leaf protocol: how a phone or other leaf hands bundles to an AegisMANET node over BLE (or any byte link). no_std, CBOR, shared by am-node, the firmware and the phone app's tests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Blue Oak Model License 1.0.0, allowed for this crate only (Martin, 2026-12-14).
+minicbor = { version = "2.3", default-features = false, features = ["alloc"] }
+
+[features]
+default = []
+std = ["minicbor/std"]

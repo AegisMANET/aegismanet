@@ -1,0 +1,21 @@
+[package]
+name = "am-ble"
+description = "BLE GATT peripheral backends for the AegisMANET host daemon: CoreBluetooth on macOS, BlueZ over D-Bus on Linux. The service phone leaf nodes connect to."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSString", "NSUUID", "NSObject", "NSValue", "NSEnumerator"] }
+objc2-core-bluetooth = "0.3"
+dispatch2 = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6.6", default-features = false, features = ["tokio", "service", "object-manager"] }
+rustix = { version = "1", features = ["net", "std"] }
+
+[dependencies]
+tokio = { workspace = true }

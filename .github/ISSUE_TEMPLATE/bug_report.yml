@@ -1,0 +1,54 @@
+name: Bug report
+description: Something doesn't work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. For security vulnerabilities, please use private reporting
+        (see SECURITY.md) instead of this form. Don't include callsigns, locations or
+        other personal data you don't want published.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: Steps, a scenario file, or a failing test.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      placeholder: e.g. 0.1.0 or a commit hash
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - dtn-core / routing
+        - wire format / crypto
+        - host daemon (am-node), API or web UI
+        - mail gateway
+        - radio or link drivers
+        - simulator
+        - docs
+        - other
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: OS, Rust version, target board or radio, licence profile.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      render: text

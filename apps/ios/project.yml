@@ -1,0 +1,30 @@
+# XcodeGen spec: `xcodegen` in this folder writes AegisLeaf.xcodeproj (not committed).
+# Build the core first: apps/build-core.sh ios
+name: AegisLeaf
+options:
+  bundleIdPrefix: org.aegismanet
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    # Set your team to run on a phone: DEVELOPMENT_TEAM: XXXXXXXXXX
+    CODE_SIGN_STYLE: Automatic
+targets:
+  AegisLeaf:
+    type: application
+    platform: iOS
+    sources:
+      - AegisLeaf
+      - Generated/am_phone.swift
+    dependencies:
+      - framework: AmPhone.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.aegismanet.leaf
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: AegisLeaf/Info.plist
+        TARGETED_DEVICE_FAMILY: "1"
+        # The core is built for arm64 simulators only (Apple silicon).
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64

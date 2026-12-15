@@ -1,0 +1,1696 @@
+//! The `dtn` forwarder: a `dtn-core` [`Engine`] driven by the host's inputs.
+//!
+//! The engine thinks in contacts, one per peer and carrier class. The host thinks in
+//! links, which may be point-to-point (a LAN peer, a BLE central) or shared (a radio
+//! channel, a simulated medium). The router maps between them:
+//!
+//! - every link is announced with `Ident`; a peer heard on a link is bound to it;
+//! - a contact `(peer, carrier)` is opened with `Hello`s and sends on one link, the best
+//!   one to that peer for that carrier (Ethernet before Wi-Fi); bundles and hellos from
+//!   the peer may arrive on any of its links;
+//! - one bundle is in flight per contact and is released only by the peer's `Ack`, so a
+//!   lost frame means a retry, never a lost copy;
+//! - a contact closes when its link goes down or the peer is silent for three refresh
+//!   intervals, and moves to another link to the same peer if there is one.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use am_crypto::NodeKey;
+use am_host::caps::{CarrierClass as HostCarrier, InterfaceKind};
+use am_host::forwarder::{Action, Forwarder, ForwarderCtx, ForwarderInput, LinkView};
+use am_host::message::{
+    Destination, Flow, Lifecycle, MessageClass as HostClass, MessageId, MessageRecord,
+    Protection as HostProtection, Submission,
+};
+use am_host::profile::MeshMode as HostMode;
+use am_host::{util, HostError, LinkId};
+use am_types::{CarrierClass, MeshMode, MessageClass, NodeId, Priority, Protection, Timestamp};
+use dtn_core::bloom::Summary;
+use dtn_core::policy::{Epidemic, SprayAndWait};
+use dtn_core::{
+    Auth, BundleId, BundleMeta, Ctx, Engine, Forward, ForwardingPolicy, LinkProfile, Originate,
+    Received, RegProfile, Tombstone, UNLIMITED_COPIES,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::wire::{
+    AckStatus, Body, Frame, WireBundle, WireDst, WireHello, WireTombstone, EVERYONE,
+};
+use crate::{PolicyKind, RouterConfig};
+
+/// Most bundles the engine can hold.
+pub const STORE: usize = 1024;
+/// Most open contacts.
+pub const PEERS: usize = 64;
+/// The channel every router joins: neighbourhood destinations, bounded by hop limit.
+pub const NEIGHBOURHOOD: u32 = 0;
+
+const IDENT_IDLE_MS: u64 = 5_000;
+const IDENT_BUSY_MS: u64 = 60_000;
+const HELLO_RETRY_MS: u64 = 3_000;
+const HELLO_GUARD_MS: u64 = 2_000;
+const ACK_TIMEOUT_MS: u64 = 4_000;
+const PAUSE_MS: u64 = 3_000;
+const GC_MS: u64 = 10_000;
+const FRAG_TTL_MS: u64 = 30_000;
+const UNKNOWN_TOMBSTONE_MS: u64 = 7 * 24 * 3_600_000;
+
+type Eng = Engine<HostPolicy, STORE, PEERS>;
+
+/// The unicast policies the router offers. Their gossip is empty, so hellos carry none.
+#[derive(Debug, Clone, Copy)]
+pub enum HostPolicy {
+    /// Epidemic.
+    Epidemic(Epidemic),
+    /// Binary spray-and-wait.
+    Spray(SprayAndWait),
+}
+
+impl ForwardingPolicy for HostPolicy {
+    type Gossip = ();
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Epidemic(p) => p.name(),
+            Self::Spray(p) => p.name(),
+        }
+    }
+
+    fn initial_copies(&self, meta: &BundleMeta) -> u16 {
+        match self {
+            Self::Epidemic(p) => p.initial_copies(meta),
+            Self::Spray(p) => p.initial_copies(meta),
+        }
+    }
+
+    fn decide(&self, meta: &BundleMeta, ctx: &Ctx<'_>) -> Forward {
+        match self {
+            Self::Epidemic(p) => p.decide(meta, ctx),
+            Self::Spray(p) => p.decide(meta, ctx),
+        }
+    }
+}
+
+/// What a bundle's payload holds: the host message, as the originator's user sent it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Payload {
+    mid: MessageId,
+    #[serde(default)]
+    sender_name: Option<String>,
+    message: Submission,
+    created_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Held {
+    wire: WireBundle,
+    payload: Payload,
+    since_ms: u64,
+}
+
+#[derive(Debug)]
+struct LinkInfo {
+    carrier: CarrierClass,
+    interface: InterfaceKind,
+    mtu: usize,
+    may_transmit: bool,
+    /// Peers heard on this link, with when.
+    peers: BTreeMap<NodeId, u64>,
+    last_ident_ms: u64,
+    reasm: crate::wire::Reassembly,
+    /// The far end is a leaf that does not run the contact protocol (a phone on the BLE
+    /// leaf service): no idents or hellos go out here, and a peer heard here gets a
+    /// contact the router keeps for it.
+    leaf: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Flight {
+    id: BundleId,
+    sent_ms: u64,
+    delivery: bool,
+}
+
+#[derive(Debug)]
+struct Contact {
+    link: LinkId,
+    opened_ms: u64,
+    hello_sent_ms: u64,
+    hello_rcvd_ms: Option<u64>,
+    peer_session: Option<u32>,
+    last_refresh_ms: u64,
+    last_heard_ms: u64,
+    flight: Option<Flight>,
+    paused_until: u64,
+    sent: u64,
+    received: u64,
+    retries: u64,
+    peer_leaf: bool,
+    peer_channels: usize,
+    /// Opened by this router for a leaf on a leaf link; it lasts while the link does.
+    kept: bool,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+struct Counters {
+    originated: u64,
+    delivered_here: u64,
+    stored_for_others: u64,
+    duplicates: u64,
+    rejected: u64,
+    arrived_expired: u64,
+    invalid: u64,
+    bundles_sent: u64,
+    bundles_acked: u64,
+    ack_timeouts: u64,
+    refused_by_host: u64,
+    expired_dropped: u64,
+    cancels_sent: u64,
+    bad_cancel_signatures: u64,
+    frames_in: u64,
+    frames_out: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
+/// The live router.
+pub struct Router {
+    key: NodeKey,
+    me: NodeId,
+    public: [u8; 32],
+    session: u32,
+    cfg: RouterConfig,
+    engine: Box<Eng>,
+    dir: Option<PathBuf>,
+    held: HashMap<BundleId, Held>,
+    /// Own messages: host id to bundle id and expiry.
+    by_mid: HashMap<MessageId, (BundleId, u64)>,
+    /// Own bundles: how many peers have taken a copy.
+    taken_by: HashMap<BundleId, u32>,
+    /// Own bundles delivered to their destination or cancelled: no more state updates.
+    settled: HashSet<BundleId>,
+    links: BTreeMap<LinkId, LinkInfo>,
+    contacts: BTreeMap<(NodeId, CarrierClass), Contact>,
+    tomb_sigs: HashMap<BundleId, WireTombstone>,
+    channels: Vec<(String, u32)>,
+    stats: Counters,
+    frag_msg: u32,
+    started_ms: u64,
+    last_gc_ms: u64,
+    saved_seq: u32,
+}
+
+impl std::fmt::Debug for Router {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Router")
+            .field("me", &hex(self.me))
+            .field("held", &self.held.len())
+            .field("contacts", &self.contacts.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn hex(n: NodeId) -> String {
+    util::hex(&n.0)
+}
+
+fn short(id: &BundleId) -> String {
+    format!("{}:{}", &hex(id.src)[..8], id.seq)
+}
+
+const fn ts(ms: u64) -> Timestamp {
+    Timestamp(ms)
+}
+
+/// Channel id of an open channel name: FNV-1a over the trimmed, lowercased name. Never
+/// [`NEIGHBOURHOOD`].
+#[must_use]
+pub fn channel_id(name: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in name.trim().to_lowercase().bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    if h == NEIGHBOURHOOD {
+        1
+    } else {
+        h
+    }
+}
+
+fn role_channel(role: &str) -> u32 {
+    channel_id(&format!("role:{role}"))
+}
+
+fn class_code(c: HostClass) -> u8 {
+    HostClass::ALL
+        .iter()
+        .position(|x| *x == c)
+        .and_then(|i| u8::try_from(i).ok())
+        .unwrap_or(u8::MAX)
+}
+
+fn class_from_code(c: u8) -> Option<HostClass> {
+    HostClass::ALL.get(c as usize).copied()
+}
+
+const fn core_class(c: HostClass) -> MessageClass {
+    match c {
+        HostClass::Sos => MessageClass::Sos,
+        HostClass::SosAck => MessageClass::SosAck,
+        HostClass::ResponderOps => MessageClass::ResponderOps,
+        HostClass::Triage => MessageClass::Triage,
+        HostClass::Bulletin => MessageClass::Bulletin,
+        HostClass::Reunification => MessageClass::Reunification,
+        HostClass::Status => MessageClass::Status,
+        HostClass::Chat => MessageClass::Chat,
+        HostClass::Experiment => MessageClass::Experiment,
+    }
+}
+
+const fn tier_from(c: u8) -> Option<Priority> {
+    Some(match c {
+        0 => Priority::Sos,
+        1 => Priority::Responder,
+        2 => Priority::Civilian,
+        _ => return None,
+    })
+}
+
+const fn tier_name(p: Priority) -> &'static str {
+    match p {
+        Priority::Sos => "sos",
+        Priority::Responder => "responder",
+        Priority::Civilian => "civilian",
+    }
+}
+
+const fn protection_code(p: Protection) -> u8 {
+    match p {
+        Protection::SignedOnly => 0,
+        Protection::BridgeEncrypted => 1,
+        Protection::EndToEnd => 2,
+    }
+}
+
+const fn protection_from(c: u8) -> Option<Protection> {
+    Some(match c {
+        0 => Protection::SignedOnly,
+        1 => Protection::BridgeEncrypted,
+        2 => Protection::EndToEnd,
+        _ => return None,
+    })
+}
+
+const fn core_carrier(c: HostCarrier) -> CarrierClass {
+    match c {
+        HostCarrier::Internet => CarrierClass::Internet,
+        HostCarrier::Telephony => CarrierClass::Telephony,
+        HostCarrier::LicenceFree => CarrierClass::LicenceFree,
+        HostCarrier::Amateur => CarrierClass::Amateur,
+        HostCarrier::Wired => CarrierClass::Wired,
+        HostCarrier::Proximity => CarrierClass::Proximity,
+    }
+}
+
+const fn carrier_name(c: CarrierClass) -> &'static str {
+    match c {
+        CarrierClass::Internet => "internet",
+        CarrierClass::Telephony => "telephony",
+        CarrierClass::LicenceFree => "licence-free",
+        CarrierClass::Amateur => "amateur",
+        CarrierClass::Wired => "wired",
+        CarrierClass::Proximity => "proximity",
+    }
+}
+
+/// Lower is better when choosing which link to a peer sends.
+const fn rank(i: InterfaceKind) -> u8 {
+    match i {
+        InterfaceKind::Ethernet => 0,
+        InterfaceKind::Wifi => 1,
+        InterfaceKind::Simulated | InterfaceKind::Other => 2,
+        InterfaceKind::Ble => 3,
+        InterfaceKind::AttachedRadio => 4,
+    }
+}
+
+fn wire_dst(d: dtn_core::Destination) -> WireDst {
+    match (d.node(), d.channel()) {
+        (Some(n), _) => WireDst::Node(n.0),
+        (None, Some(c)) => WireDst::Channel(c),
+        (None, None) => WireDst::Channel(NEIGHBOURHOOD),
+    }
+}
+
+fn core_dst(d: WireDst) -> dtn_core::Destination {
+    match d {
+        WireDst::Node(n) => dtn_core::Destination::Node(NodeId(n)),
+        WireDst::Channel(c) => dtn_core::Destination::Channel(c),
+    }
+}
+
+/// The engine metadata a received (or reloaded) bundle stands for. `None` if a field is
+/// out of range or the payload's class disagrees with the signed one.
+fn meta_of(w: &WireBundle, p: &Payload) -> Option<BundleMeta> {
+    let host_class = class_from_code(w.class)?;
+    if p.message.class != host_class {
+        return None;
+    }
+    let class = core_class(host_class);
+    let orig = tier_from(w.orig_tier)?;
+    let cur = tier_from(w.tier)?;
+    // A relay may lower the tier, never raise it; lower discriminant is more urgent.
+    let tier = class.clamp_tier(orig.max(cur));
+    Some(BundleMeta {
+        id: BundleId {
+            src: NodeId(w.src()),
+            seq: w.seq,
+        },
+        dst: core_dst(w.dst),
+        class,
+        tier,
+        protection: protection_from(w.protection)?,
+        created: ts(w.created_ms),
+        lifetime_ms: w.lifetime_ms,
+        size: u32::try_from(p.message.body.len()).unwrap_or(u32::MAX),
+        copies: w.copies,
+        hops: w.hops,
+        hop_limit: w.hop_limit,
+        auth: Auth::Signed,
+        region: None,
+        backboned: false,
+    })
+}
+
+fn record(p: &Payload, src: NodeId, flow: Flow, now: u64) -> MessageRecord {
+    MessageRecord {
+        id: p.mid,
+        seq: 0,
+        flow,
+        source_node: hex(src),
+        owner: None,
+        sender_name: p.sender_name.clone(),
+        message: p.message.clone(),
+        created_ms: p.created_ms,
+        updated_ms: now,
+        state: Lifecycle::Received,
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+impl Router {
+    /// A router for the node with `key`. `dir` keeps the sequence number and, when
+    /// `cfg.persist` is set, held bundles; without it nothing survives a restart.
+    ///
+    /// # Errors
+    /// The state folder cannot be created or read.
+    pub fn new(key: NodeKey, cfg: RouterConfig, dir: Option<PathBuf>) -> Result<Self, HostError> {
+        let now = util::now_ms();
+        let me = NodeId(key.node_id());
+        let policy = match cfg.policy {
+            PolicyKind::Epidemic => HostPolicy::Epidemic(Epidemic),
+            PolicyKind::SprayAndWait => HostPolicy::Spray(SprayAndWait { copies: cfg.copies }),
+        };
+        let mut engine = Box::new(Eng::new(me, RegProfile::default(), policy));
+        engine.set_store_limit(cfg.store_limit, ts(now));
+        engine.set_credentialed(cfg.credentialed);
+        engine.set_leaf(cfg.leaf);
+        let mut channels = vec![("(neighbourhood)".to_string(), NEIGHBOURHOOD)];
+        channels.extend(cfg.channels.iter().map(|c| (c.clone(), channel_id(c))));
+        channels.extend(
+            cfg.roles
+                .iter()
+                .map(|r| (format!("role:{r}"), role_channel(r))),
+        );
+        for (_, c) in &channels {
+            engine
+                .join_channel(*c)
+                .map_err(|e| HostError::Config(format!("dtn: cannot join channel: {e:?}")))?;
+        }
+        let mut r = Self {
+            public: key.public(),
+            key,
+            me,
+            session: u32::from_be_bytes(util::random_bytes()),
+            cfg,
+            engine,
+            dir,
+            held: HashMap::new(),
+            by_mid: HashMap::new(),
+            taken_by: HashMap::new(),
+            settled: HashSet::new(),
+            links: BTreeMap::new(),
+            contacts: BTreeMap::new(),
+            tomb_sigs: HashMap::new(),
+            channels,
+            stats: Counters::default(),
+            frag_msg: 0,
+            started_ms: now,
+            last_gc_ms: now,
+            saved_seq: 0,
+        };
+        r.load(now)?;
+        Ok(r)
+    }
+
+    fn bundle_dir(&self) -> Option<PathBuf> {
+        self.dir
+            .as_ref()
+            .filter(|_| self.cfg.persist)
+            .map(|d| d.join("bundles"))
+    }
+
+    fn bundle_path(&self, id: &BundleId) -> Option<PathBuf> {
+        self.bundle_dir()
+            .map(|d| d.join(format!("{}-{}.bin", hex(id.src), id.seq)))
+    }
+
+    /// Restore the sequence number and held bundles.
+    fn load(&mut self, now: u64) -> Result<(), HostError> {
+        let Some(dir) = self.dir.clone() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(&dir)?;
+        let mut seq = std::fs::read_to_string(dir.join("seq"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        if let Some(bdir) = self.bundle_dir() {
+            std::fs::create_dir_all(&bdir)?;
+            let mut loaded = 0usize;
+            for entry in std::fs::read_dir(&bdir)?.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                let good = std::fs::read(&path).ok().and_then(|b| {
+                    let w = WireBundle::decode(&b)?;
+                    if !w.verify() {
+                        return None;
+                    }
+                    let p: Payload = serde_json::from_slice(&w.payload).ok()?;
+                    let m = meta_of(&w, &p)?;
+                    Some((w, p, m))
+                });
+                let Some((w, p, m)) = good else {
+                    tracing::warn!(path = %path.display(), "dropping unreadable held bundle");
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                };
+                if m.is_expired(ts(now)) || self.engine.inject(m, ts(now)).is_err() {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                if m.id.src == self.me {
+                    seq = seq.max(m.id.seq.wrapping_add(1));
+                    self.by_mid.insert(p.mid, (m.id, m.expires().0));
+                }
+                self.held.insert(
+                    m.id,
+                    Held {
+                        wire: w,
+                        payload: p,
+                        since_ms: now,
+                    },
+                );
+                loaded += 1;
+            }
+            if loaded > 0 {
+                tracing::info!(bundles = loaded, "router restored held bundles");
+            }
+        }
+        self.engine.set_next_seq(seq);
+        self.saved_seq = seq;
+        Ok(())
+    }
+
+    fn save_seq(&mut self) {
+        let seq = self.engine.next_seq();
+        if seq == self.saved_seq {
+            return;
+        }
+        if let Some(dir) = &self.dir {
+            if let Err(e) = write_atomic(&dir.join("seq"), seq.to_string().as_bytes()) {
+                tracing::warn!(error = %e, "could not save the router sequence number");
+                return;
+            }
+        }
+        self.saved_seq = seq;
+    }
+
+    fn hold(&mut self, id: BundleId, wire: WireBundle, payload: Payload, now: u64) {
+        if let Some(path) = self.bundle_path(&id) {
+            if let Err(e) = write_atomic(&path, &wire.encode()) {
+                tracing::warn!(error = %e, "could not save a held bundle");
+            }
+        }
+        self.held.insert(
+            id,
+            Held {
+                wire,
+                payload,
+                since_ms: now,
+            },
+        );
+    }
+
+    fn unhold(&mut self, id: &BundleId) {
+        if self.held.remove(id).is_some() {
+            if let Some(path) = self.bundle_path(id) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    // ---- links and contacts ------------------------------------------------------
+
+    fn sync(&mut self, ctx: &ForwarderCtx<'_>, now: u64, out: &mut Vec<Action>) {
+        let reg = RegProfile {
+            amateur_licensed: ctx.profile.requires_licence,
+            bridge: false,
+            mode: match ctx.profile.mesh_mode {
+                HostMode::Normal => MeshMode::Normal,
+                HostMode::Emergency => MeshMode::Emergency,
+            },
+        };
+        if *self.engine.reg() != reg {
+            self.engine.set_reg(reg);
+        }
+        for l in ctx.links {
+            self.ensure_link(l);
+        }
+        let gone: Vec<LinkId> = self
+            .links
+            .keys()
+            .filter(|id| !ctx.links.iter().any(|l| &l.id == *id))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.link_down(&id, now, out);
+        }
+    }
+
+    fn ensure_link(&mut self, l: &LinkView) {
+        let may_transmit = l.envelope.may_transmit && l.caps.direction.can_tx();
+        let info = self.links.entry(l.id.clone()).or_insert_with(|| LinkInfo {
+            carrier: core_carrier(l.caps.carrier),
+            interface: l.caps.interface,
+            mtu: l.caps.mtu,
+            may_transmit,
+            peers: BTreeMap::new(),
+            last_ident_ms: 0,
+            reasm: crate::wire::Reassembly::default(),
+            leaf: l.caps.leaf,
+        });
+        info.carrier = core_carrier(l.caps.carrier);
+        info.leaf = l.caps.leaf;
+        info.interface = l.caps.interface;
+        info.mtu = l.caps.mtu;
+        info.may_transmit = may_transmit;
+    }
+
+    /// Send a frame on a link, in pieces if needed. False if it could not be sent at all.
+    fn send(
+        &mut self,
+        link: &LinkId,
+        to: [u8; 16],
+        body: Body,
+        admit: Option<MessageRecord>,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let Some(info) = self.links.get(link) else {
+            return false;
+        };
+        if !info.may_transmit {
+            return false;
+        }
+        self.frag_msg = self.frag_msg.wrapping_add(1);
+        let frame = Frame {
+            from: self.me.0,
+            to,
+            body,
+        };
+        let pieces = frame.encode_for(info.mtu, self.frag_msg);
+        if pieces.is_empty() {
+            tracing::warn!(%link, mtu = info.mtu, "frame too large for the link");
+            return false;
+        }
+        let admit = admit.map(Box::new);
+        for p in pieces {
+            self.stats.frames_out += 1;
+            self.stats.bytes_out += p.len() as u64;
+            out.push(Action::Transmit {
+                link: link.clone(),
+                frame: p,
+                message: admit.clone(),
+            });
+        }
+        true
+    }
+
+    fn ident(&mut self, link: &LinkId, now: u64, out: &mut Vec<Action>) {
+        if let Some(info) = self.links.get_mut(link) {
+            info.last_ident_ms = now;
+            if info.leaf {
+                return;
+            }
+        }
+        let body = Body::Ident {
+            public: self.public,
+            session: self.session,
+        };
+        self.send(link, EVERYONE, body, None, out);
+    }
+
+    fn hello_to_wire(&self, h: &dtn_core::Hello<()>) -> WireHello {
+        WireHello {
+            session: self.session,
+            refresh: h.refresh,
+            leaf: h.leaf,
+            amateur: h.reg.amateur_licensed,
+            bridge: h.reg.bridge,
+            emergency: h.reg.mode == MeshMode::Emergency,
+            summary: h.knows.as_bytes().to_vec(),
+            channels: h.channels.to_vec(),
+            tombstones: h
+                .tombstones
+                .iter()
+                .filter_map(|t| self.tomb_sigs.get(&t.id).copied())
+                .collect(),
+        }
+    }
+
+    /// Open (or reopen) the contact with `peer` over `carrier`, sending on `link`.
+    fn open_contact(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        link: &LinkId,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        let key = (peer, carrier);
+        if let Some(c) = self.contacts.get_mut(&key) {
+            if c.flight.take().is_some() {
+                self.engine.tx_done(peer, carrier, false, ts(now));
+            }
+        }
+        let lp = LinkProfile {
+            carrier,
+            bitrate_bps: 0,
+            duty_cycle_permille: 1000,
+        };
+        let hello = match self.engine.contact_up(peer, lp, ts(now)) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!(peer = %hex(peer), error = ?e, "cannot open contact");
+                return;
+            }
+        };
+        let c = self.contacts.entry(key).or_insert_with(|| Contact {
+            link: link.clone(),
+            opened_ms: now,
+            hello_sent_ms: 0,
+            hello_rcvd_ms: None,
+            peer_session: None,
+            last_refresh_ms: now,
+            last_heard_ms: now,
+            flight: None,
+            paused_until: 0,
+            sent: 0,
+            received: 0,
+            retries: 0,
+            peer_leaf: false,
+            peer_channels: 0,
+            kept: false,
+        });
+        c.link = link.clone();
+        c.hello_sent_ms = now;
+        c.hello_rcvd_ms = None;
+        c.last_refresh_ms = now;
+        let wh = self.hello_to_wire(&hello);
+        tracing::debug!(peer = %hex(peer), %link, "contact hello sent");
+        self.send(link, peer.0, Body::Hello(wh), None, out);
+    }
+
+    fn close_contact(&mut self, key: (NodeId, CarrierClass), now: u64) {
+        if self.contacts.remove(&key).is_some() {
+            self.engine.contact_down(key.0, key.1, ts(now));
+            tracing::info!(peer = %hex(key.0), carrier = carrier_name(key.1), "contact closed");
+        }
+    }
+
+    /// Open a contact for a leaf heard on a leaf link, standing in for the hello it does
+    /// not send: a leaf with no summary and no channels, so the engine offers it only
+    /// bundles addressed to it.
+    fn open_leaf_contact(&mut self, peer: NodeId, carrier: CarrierClass, link: &LinkId, now: u64) {
+        let lp = LinkProfile {
+            carrier,
+            bitrate_bps: 0,
+            duty_cycle_permille: 1000,
+        };
+        if let Err(e) = self.engine.contact_up(peer, lp, ts(now)) {
+            tracing::warn!(peer = %hex(peer), error = ?e, "cannot open leaf contact");
+            return;
+        }
+        let hello = dtn_core::Hello {
+            node: peer,
+            reg: RegProfile::default(),
+            knows: Summary::default(),
+            gossip: None,
+            refresh: false,
+            decl: None,
+            leaf: true,
+            tombstones: heapless::Vec::new(),
+            channels: heapless::Vec::new(),
+        };
+        if let Err(e) = self.engine.on_hello(&hello, carrier, ts(now)) {
+            tracing::warn!(peer = %hex(peer), error = ?e, "leaf hello refused");
+            self.engine.contact_down(peer, carrier, ts(now));
+            return;
+        }
+        self.contacts.insert(
+            (peer, carrier),
+            Contact {
+                link: link.clone(),
+                opened_ms: now,
+                hello_sent_ms: now,
+                hello_rcvd_ms: Some(now),
+                peer_session: None,
+                last_refresh_ms: now,
+                last_heard_ms: now,
+                flight: None,
+                paused_until: 0,
+                sent: 0,
+                received: 0,
+                retries: 0,
+                peer_leaf: true,
+                peer_channels: 0,
+                kept: true,
+            },
+        );
+        tracing::info!(peer = %hex(peer), %link, "leaf contact open");
+    }
+
+    fn send_refresh(&mut self, key: (NodeId, CarrierClass), now: u64, out: &mut Vec<Action>) {
+        if self.contacts.get(&key).is_some_and(|c| c.kept) {
+            return;
+        }
+        let Some(h) = self.engine.refresh_hello(key.0, key.1, ts(now)) else {
+            return;
+        };
+        let wh = self.hello_to_wire(&h);
+        let Some(c) = self.contacts.get_mut(&key) else {
+            return;
+        };
+        c.last_refresh_ms = now;
+        c.hello_sent_ms = now;
+        let link = c.link.clone();
+        self.send(&link, key.0 .0, Body::Hello(wh), None, out);
+    }
+
+    fn link_down(&mut self, link: &LinkId, now: u64, out: &mut Vec<Action>) {
+        let Some(info) = self.links.remove(link) else {
+            return;
+        };
+        let affected: Vec<_> = self
+            .contacts
+            .iter()
+            .filter(|(_, c)| &c.link == link)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in affected {
+            if self.contacts.get(&key).is_some_and(|c| c.kept) {
+                // A leaf's next frame on another link opens a new one.
+                self.close_contact(key, now);
+                continue;
+            }
+            // Move to another link that reaches the same peer on the same carrier.
+            let alt = self
+                .links
+                .iter()
+                .filter(|(_, l)| l.carrier == info.carrier && l.peers.contains_key(&key.0))
+                .min_by_key(|(_, l)| rank(l.interface))
+                .map(|(id, _)| id.clone());
+            self.close_contact(key, now);
+            if let Some(alt) = alt {
+                self.open_contact(key.0, key.1, &alt, now, out);
+            }
+        }
+    }
+
+    /// Note that `peer` was heard on `link`; switch its contact to this link if better.
+    fn heard(&mut self, peer: NodeId, link: &LinkId, now: u64) -> Option<CarrierClass> {
+        let info = self.links.get_mut(link)?;
+        info.peers.insert(peer, now);
+        let carrier = info.carrier;
+        let this_rank = rank(info.interface);
+        if let Some(c) = self.contacts.get_mut(&(peer, carrier)) {
+            c.last_heard_ms = now;
+            if &c.link != link && c.flight.is_none() {
+                let cur = self
+                    .links
+                    .get(&c.link)
+                    .map_or(u8::MAX, |l| rank(l.interface));
+                if this_rank < cur {
+                    tracing::info!(peer = %hex(peer), from = %c.link, to = %link, "contact moves to a better link");
+                    c.link = link.clone();
+                }
+            }
+        }
+        Some(carrier)
+    }
+
+    // ---- frames --------------------------------------------------------------------
+
+    fn frame(&mut self, link: &LinkId, data: &[u8], now: u64, out: &mut Vec<Action>) {
+        self.stats.frames_in += 1;
+        self.stats.bytes_in += data.len() as u64;
+        let Some(f) = Frame::decode(data) else {
+            return;
+        };
+        if f.from == self.me.0 || (f.to != EVERYONE && f.to != self.me.0) {
+            return;
+        }
+        let peer = NodeId(f.from);
+        let Some(carrier) = self.heard(peer, link, now) else {
+            return;
+        };
+        let leaf_link = self.links.get(link).is_some_and(|l| l.leaf);
+        if leaf_link && !self.contacts.contains_key(&(peer, carrier)) {
+            self.open_leaf_contact(peer, carrier, link, now);
+        }
+        match f.body {
+            Body::Frag {
+                msg,
+                index,
+                count,
+                piece,
+            } => {
+                let whole = self
+                    .links
+                    .get_mut(link)
+                    .and_then(|l| l.reasm.add(f.from, msg, index, count, piece, now));
+                if let Some(whole) = whole {
+                    // Count the joined frame's bytes once, as the pieces already were.
+                    self.stats.frames_in -= 1;
+                    self.stats.bytes_in -= whole.len() as u64;
+                    if Frame::decode(&whole).is_some_and(|g| !matches!(g.body, Body::Frag { .. })) {
+                        self.frame(link, &whole, now, out);
+                    }
+                }
+            }
+            // A leaf's contact is the router's to keep; it says hello by being heard.
+            Body::Ident { .. } | Body::Hello(_) if leaf_link => {}
+            Body::Ident { public, session } => {
+                if am_crypto::node_id_of(&public) != f.from {
+                    return;
+                }
+                self.on_ident(peer, carrier, link, session, now, out);
+            }
+            Body::Hello(h) => self.on_hello(peer, carrier, link, h, now, out),
+            Body::Bundle(b) => self.on_bundle(peer, carrier, link, *b, now, out),
+            Body::Ack { src, seq, status } => {
+                self.on_ack(
+                    peer,
+                    BundleId {
+                        src: NodeId(src),
+                        seq,
+                    },
+                    status,
+                    now,
+                    out,
+                );
+            }
+        }
+    }
+
+    fn on_ident(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        link: &LinkId,
+        session: u32,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        let key = (peer, carrier);
+        let Some(c) = self.contacts.get(&key) else {
+            self.open_contact(peer, carrier, link, now, out);
+            return;
+        };
+        if now.saturating_sub(c.hello_sent_ms) < HELLO_GUARD_MS {
+            return;
+        }
+        if c.peer_session.is_some_and(|s| s != session) {
+            // The peer restarted.
+            let l = c.link.clone();
+            self.open_contact(peer, carrier, &l, now, out);
+        } else if c.hello_rcvd_ms.is_some() {
+            // The peer may have lost its side of the contact (its link went down and up):
+            // a refresh hello lets it reopen.
+            self.send_refresh(key, now, out);
+        } else {
+            let l = c.link.clone();
+            self.open_contact(peer, carrier, &l, now, out);
+        }
+    }
+
+    fn on_hello(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        link: &LinkId,
+        wh: WireHello,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        let key = (peer, carrier);
+        let reopen = match self.contacts.get(&key) {
+            None => true,
+            Some(c) => {
+                let restarted = c.peer_session.is_some_and(|s| s != wh.session);
+                let unanswered = c.peer_session.is_none() && !wh.refresh;
+                (restarted || unanswered) && now.saturating_sub(c.hello_sent_ms) >= HELLO_GUARD_MS
+            }
+        };
+        if reopen {
+            let l = self
+                .contacts
+                .get(&key)
+                .map(|c| c.link.clone())
+                .filter(|l| self.links.contains_key(l))
+                .unwrap_or_else(|| link.clone());
+            self.open_contact(peer, carrier, &l, now, out);
+        }
+        let mut tombstones = heapless::Vec::<Tombstone, { dtn_core::TOMBSTONES }>::new();
+        for t in wh.tombstones.iter().take(dtn_core::TOMBSTONES) {
+            let ok = t.verify();
+            let id = BundleId {
+                src: NodeId(t.src()),
+                seq: t.seq,
+            };
+            if ok {
+                self.tomb_sigs.entry(id).or_insert(*t);
+            } else {
+                self.stats.bad_cancel_signatures += 1;
+            }
+            let _ = tombstones.push(Tombstone {
+                id,
+                expires: ts(t.expires_ms),
+                signer: ok.then_some(id.src),
+            });
+        }
+        let mut channels = heapless::Vec::<u32, { dtn_core::CHANNELS }>::new();
+        for c in wh.channels.iter().take(dtn_core::CHANNELS) {
+            let _ = channels.push(*c);
+        }
+        let hello = dtn_core::Hello {
+            node: peer,
+            reg: RegProfile {
+                amateur_licensed: wh.amateur,
+                bridge: wh.bridge,
+                mode: if wh.emergency {
+                    MeshMode::Emergency
+                } else {
+                    MeshMode::Normal
+                },
+            },
+            knows: Summary::from_bytes(&wh.summary).unwrap_or_default(),
+            gossip: None,
+            refresh: wh.refresh,
+            decl: None,
+            leaf: wh.leaf,
+            tombstones,
+            channels,
+        };
+        if let Err(e) = self.engine.on_hello(&hello, carrier, ts(now)) {
+            tracing::debug!(peer = %hex(peer), error = ?e, "hello for a contact that is not open");
+            return;
+        }
+        if let Some(c) = self.contacts.get_mut(&key) {
+            let first = c.hello_rcvd_ms.is_none();
+            c.peer_session = Some(wh.session);
+            c.hello_rcvd_ms = Some(now);
+            c.peer_leaf = wh.leaf;
+            c.peer_channels = wh.channels.len();
+            if first {
+                tracing::info!(peer = %hex(peer), link = %c.link, carrier = carrier_name(carrier), "contact open");
+            }
+        }
+        // Tombstones may have removed held bundles.
+        let gone: Vec<_> = self
+            .held
+            .keys()
+            .filter(|id| !self.engine.store().contains(id))
+            .copied()
+            .collect();
+        for id in gone {
+            self.unhold(&id);
+        }
+    }
+
+    fn on_bundle(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        link: &LinkId,
+        w: WireBundle,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        let (src, seq) = (w.src(), w.seq);
+        let checked = w
+            .verify()
+            .then(|| serde_json::from_slice::<Payload>(&w.payload).ok())
+            .flatten()
+            .and_then(|p| meta_of(&w, &p).map(|m| (p, m)))
+            .map(|(p, m)| (p, self.restamp_leaf(link, peer, m)));
+        let status = match checked {
+            None => {
+                self.stats.invalid += 1;
+                tracing::warn!(peer = %hex(peer), "bundle with a bad signature or encoding dropped");
+                AckStatus::Invalid
+            }
+            Some((p, meta)) => {
+                if let Some(c) = self.contacts.get_mut(&(peer, carrier)) {
+                    c.received += 1;
+                }
+                let r = self.engine.receive(peer, meta, ts(now));
+                let held_now = self.engine.store().get(&meta.id).copied();
+                let keep = |s: &mut Self, p: Payload| {
+                    if let Some(m) = held_now {
+                        let mut w = w.clone();
+                        w.tier = m.tier as u8;
+                        w.copies = m.copies;
+                        w.hops = m.hops;
+                        s.hold(m.id, w, p, now);
+                    }
+                };
+                match r {
+                    Received::Delivered => {
+                        self.stats.delivered_here += 1;
+                        tracing::info!(from = %hex(meta.id.src), id = %short(&meta.id), "bundle delivered here");
+                        out.push(Action::Deliver(Box::new(record(
+                            &p,
+                            meta.id.src,
+                            Flow::Inbound,
+                            now,
+                        ))));
+                        keep(self, p);
+                        AckStatus::Accepted
+                    }
+                    Received::Stored | Received::StoredEvicting(_) => {
+                        self.stats.stored_for_others += 1;
+                        if let Received::StoredEvicting(v) = r {
+                            self.unhold(&v.id);
+                        }
+                        keep(self, p);
+                        AckStatus::Accepted
+                    }
+                    Received::Duplicate | Received::DuplicateDelivery => {
+                        self.stats.duplicates += 1;
+                        AckStatus::Duplicate
+                    }
+                    Received::Rejected => {
+                        self.stats.rejected += 1;
+                        AckStatus::Rejected
+                    }
+                    Received::Expired => {
+                        self.stats.arrived_expired += 1;
+                        AckStatus::Expired
+                    }
+                }
+            }
+        };
+        self.send(link, peer.0, Body::Ack { src, seq, status }, None, out);
+    }
+
+    /// A bundle a leaf originated, arriving on its leaf link, gets this router's copy
+    /// budget, as if it had been submitted here: a phone does not know the mesh's policy,
+    /// and the copies are outside the signature.
+    fn restamp_leaf(&self, link: &LinkId, peer: NodeId, mut m: BundleMeta) -> BundleMeta {
+        if !self.links.get(link).is_some_and(|l| l.leaf) || m.id.src != peer || m.hops != 0 {
+            return m;
+        }
+        m.copies = match m.dst.channel() {
+            Some(NEIGHBOURHOOD) => UNLIMITED_COPIES,
+            Some(_) => self.cfg.fanout_copies,
+            None => self.engine.policy().initial_copies(&m),
+        };
+        m
+    }
+
+    fn on_ack(
+        &mut self,
+        peer: NodeId,
+        id: BundleId,
+        status: AckStatus,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        let Some((&key, _)) = self
+            .contacts
+            .iter()
+            .find(|((p, _), c)| *p == peer && c.flight.is_some_and(|f| f.id == id))
+        else {
+            return;
+        };
+        let Some(c) = self.contacts.get_mut(&key) else {
+            return;
+        };
+        let Some(flight) = c.flight.take() else {
+            return;
+        };
+        let ok = status.taken();
+        if ok {
+            c.sent += 1;
+        } else {
+            c.paused_until = now + PAUSE_MS;
+        }
+        let dst = self.engine.store().get(&id).map(|m| m.dst);
+        self.engine.tx_done(peer, key.1, ok, ts(now));
+        if !ok {
+            return;
+        }
+        self.stats.bundles_acked += 1;
+        if !self.engine.store().contains(&id) {
+            self.unhold(&id);
+        }
+        if id.src != self.me || self.settled.contains(&id) {
+            return;
+        }
+        let Some((&mid, _)) = self.by_mid.iter().find(|(_, (b, _))| *b == id) else {
+            return;
+        };
+        let unicast = dst.is_some_and(|d| d.node().is_some());
+        if flight.delivery && unicast {
+            self.settled.insert(id);
+            out.push(Action::SetState {
+                id: mid,
+                state: Lifecycle::Delivered,
+            });
+        } else {
+            let n = self.taken_by.entry(id).or_default();
+            *n += 1;
+            out.push(Action::SetState {
+                id: mid,
+                state: Lifecycle::Forwarded { links: *n },
+            });
+        }
+    }
+
+    // ---- local messages --------------------------------------------------------------
+
+    fn destination(&self, d: &Destination) -> Result<(dtn_core::Destination, u8, bool), String> {
+        Ok(match d {
+            Destination::Node { id } => {
+                let n = util::unhex::<16>(id.trim())
+                    .ok_or_else(|| format!("'{id}' is not a 32-digit hex node id"))?;
+                (dtn_core::Destination::Node(NodeId(n)), 0, false)
+            }
+            Destination::Channel { name } => {
+                (dtn_core::Destination::Channel(channel_id(name)), 0, true)
+            }
+            Destination::Role { role, .. } => {
+                (dtn_core::Destination::Channel(role_channel(role)), 0, true)
+            }
+            Destination::Neighbourhood { hops } => (
+                dtn_core::Destination::Channel(NEIGHBOURHOOD),
+                (*hops).max(1),
+                true,
+            ),
+            Destination::Area { .. } => {
+                return Err("area addressing is not routed yet; use a channel".into())
+            }
+        })
+    }
+
+    fn submit(&mut self, ctx: &ForwarderCtx<'_>, rec: &MessageRecord, now: u64) -> Vec<Action> {
+        if rec.is_for_node(ctx.local_node) {
+            return vec![Action::SetState {
+                id: rec.id,
+                state: Lifecycle::Delivered,
+            }];
+        }
+        let refuse = |reason: String| {
+            vec![Action::SetState {
+                id: rec.id,
+                state: Lifecycle::Refused { reason },
+            }]
+        };
+        let (dst, hop_limit, fanout) = match self.destination(&rec.message.destination) {
+            Ok(d) => d,
+            Err(e) => return refuse(e),
+        };
+        let m = &rec.message;
+        let cap = self.cfg.lifetime_cap_s(m.class, fanout);
+        let lifetime_s = m.lifetime_s.unwrap_or(cap).min(cap);
+        let copies = match (fanout, &m.destination) {
+            (true, Destination::Neighbourhood { .. }) => Some(UNLIMITED_COPIES),
+            (true, _) => Some(self.cfg.fanout_copies),
+            (false, _) => None,
+        };
+        let class = core_class(m.class);
+        let protection = match m.protection {
+            HostProtection::Signed => Protection::SignedOnly,
+            HostProtection::Encrypted => Protection::EndToEnd,
+        };
+        let size = u32::try_from(m.body.len()).unwrap_or(u32::MAX);
+        let meta = match self.engine.originate_with(
+            dst,
+            class,
+            m.priority.unwrap_or(m.class.default_tier()),
+            protection,
+            size,
+            Some(u64::from(lifetime_s) * 1000),
+            Originate {
+                hop_limit,
+                copies,
+                region: None,
+            },
+            ts(rec.created_ms),
+        ) {
+            Ok(meta) => meta,
+            Err(dtn_core::Error::TooLarge) => return refuse("too large for its class".into()),
+            Err(e) => return refuse(format!("router store refused it: {e:?}")),
+        };
+        let payload = Payload {
+            mid: rec.id,
+            sender_name: rec.sender_name.clone(),
+            message: rec.message.clone(),
+            created_ms: rec.created_ms,
+        };
+        let mut w = WireBundle {
+            public: self.public,
+            seq: meta.id.seq,
+            dst: wire_dst(meta.dst),
+            class: class_code(m.class),
+            orig_tier: meta.tier as u8,
+            protection: protection_code(meta.protection),
+            created_ms: meta.created.0,
+            lifetime_ms: meta.lifetime_ms,
+            hop_limit: meta.hop_limit,
+            payload: serde_json::to_vec(&payload).unwrap_or_default(),
+            sig: [0; 64],
+            tier: meta.tier as u8,
+            copies: meta.copies,
+            hops: 0,
+        };
+        w.sign(&self.key);
+        self.hold(meta.id, w, payload, now);
+        self.by_mid.insert(rec.id, (meta.id, meta.expires().0));
+        self.save_seq();
+        self.stats.originated += 1;
+        tracing::info!(id = %short(&meta.id), class = m.class.name(), lifetime_s, "bundle originated");
+        Vec::new()
+    }
+
+    // ---- periodic work -------------------------------------------------------------
+
+    fn tick(&mut self, now: u64, out: &mut Vec<Action>) {
+        let mut expired = 0;
+        self.engine.tick(ts(now), |_| expired += 1);
+        self.stats.expired_dropped += expired;
+        let silent_ms = self.cfg.hello_refresh_s * 3_000 + 10_000;
+        let refresh_ms = self.cfg.hello_refresh_s * 1000;
+        let keys: Vec<_> = self.contacts.keys().copied().collect();
+        for key in keys {
+            let Some(c) = self.contacts.get_mut(&key) else {
+                continue;
+            };
+            if c.kept {
+                // Lasts as long as its link; link_down closes it.
+                if !self.links.contains_key(&c.link) {
+                    self.close_contact(key, now);
+                    continue;
+                }
+            } else if now.saturating_sub(c.last_heard_ms) > silent_ms {
+                self.close_contact(key, now);
+                continue;
+            }
+            if let Some(f) = c.flight {
+                if now.saturating_sub(f.sent_ms) > ACK_TIMEOUT_MS {
+                    c.flight = None;
+                    c.retries += 1;
+                    c.paused_until = now + PAUSE_MS;
+                    self.stats.ack_timeouts += 1;
+                    self.engine.tx_done(key.0, key.1, false, ts(now));
+                }
+            }
+            let Some(c) = self.contacts.get(&key) else {
+                continue;
+            };
+            if c.hello_rcvd_ms.is_none() {
+                if now.saturating_sub(c.hello_sent_ms) >= HELLO_RETRY_MS {
+                    let l = c.link.clone();
+                    self.open_contact(key.0, key.1, &l, now, out);
+                }
+            } else if now.saturating_sub(c.last_refresh_ms) >= refresh_ms {
+                self.send_refresh(key, now, out);
+            }
+        }
+        let links: Vec<_> = self.links.keys().cloned().collect();
+        for id in links {
+            let Some(l) = self.links.get_mut(&id) else {
+                continue;
+            };
+            l.reasm.expire(now, FRAG_TTL_MS);
+            l.peers
+                .retain(|_, heard| now.saturating_sub(*heard) <= silent_ms);
+            let busy = self
+                .contacts
+                .values()
+                .any(|c| c.link == id && c.hello_rcvd_ms.is_some());
+            let every = if busy { IDENT_BUSY_MS } else { IDENT_IDLE_MS };
+            if now.saturating_sub(l.last_ident_ms) >= every {
+                self.ident(&id, now, out);
+            }
+        }
+        if now.saturating_sub(self.last_gc_ms) >= GC_MS {
+            self.last_gc_ms = now;
+            let gone: Vec<_> = self
+                .held
+                .keys()
+                .filter(|id| !self.engine.store().contains(id))
+                .copied()
+                .collect();
+            for id in gone {
+                self.unhold(&id);
+            }
+            let live: HashSet<BundleId> = self.engine.tombstones().iter().map(|t| t.id).collect();
+            self.tomb_sigs.retain(|id, _| live.contains(id));
+            self.by_mid.retain(|_, (_, exp)| *exp > now);
+            let own: HashSet<BundleId> = self.by_mid.values().map(|(b, _)| *b).collect();
+            self.taken_by.retain(|id, _| own.contains(id));
+            self.settled.retain(|id| own.contains(id));
+        }
+    }
+
+    /// Offer each idle, open contact its next bundle.
+    fn pump(&mut self, now: u64, out: &mut Vec<Action>) {
+        let keys: Vec<_> = self.contacts.keys().copied().collect();
+        for key in keys {
+            let Some(c) = self.contacts.get(&key) else {
+                continue;
+            };
+            if c.hello_rcvd_ms.is_none() || c.flight.is_some() || now < c.paused_until {
+                continue;
+            }
+            let link = c.link.clone();
+            if !self.links.get(&link).is_some_and(|l| l.may_transmit) {
+                continue;
+            }
+            let Some(offer) = self.engine.next_for(key.0, key.1, ts(now)) else {
+                continue;
+            };
+            let id = offer.meta.id;
+            let Some(h) = self.held.get(&id) else {
+                tracing::warn!(id = %short(&id), "held bundle has no payload; dropping it");
+                self.engine.tx_done(key.0, key.1, false, ts(now));
+                self.engine.discard(&id);
+                continue;
+            };
+            let mut w = h.wire.clone();
+            w.tier = offer.meta.tier as u8;
+            w.copies = offer.meta.copies;
+            w.hops = offer.meta.hops;
+            // The host checks every frame against the link's envelope and the policy;
+            // the record's id is blank so the host leaves lifecycle to the router.
+            let mut admit = record(&h.payload, id.src, Flow::Outbound, now);
+            admit.id = MessageId([0; 16]);
+            if self.send(&link, key.0 .0, Body::Bundle(Box::new(w)), Some(admit), out) {
+                self.stats.bundles_sent += 1;
+                if let Some(c) = self.contacts.get_mut(&key) {
+                    c.flight = Some(Flight {
+                        id,
+                        sent_ms: now,
+                        delivery: offer.delivery,
+                    });
+                }
+            } else {
+                self.engine.tx_done(key.0, key.1, false, ts(now));
+                if let Some(c) = self.contacts.get_mut(&key) {
+                    c.paused_until = now + PAUSE_MS;
+                }
+            }
+        }
+    }
+
+    fn refused(&mut self, link: &LinkId, now: u64) {
+        self.stats.refused_by_host += 1;
+        let keys: Vec<_> = self
+            .contacts
+            .iter()
+            .filter(|(_, c)| &c.link == link && c.flight.is_some())
+            .map(|(k, _)| *k)
+            .collect();
+        for key in keys {
+            if let Some(c) = self.contacts.get_mut(&key) {
+                c.flight = None;
+                c.paused_until = now + 10 * PAUSE_MS;
+            }
+            self.engine.tx_done(key.0, key.1, false, ts(now));
+        }
+    }
+
+    fn channel_name(&self, c: u32) -> String {
+        self.channels
+            .iter()
+            .find(|(_, id)| *id == c)
+            .map_or_else(|| format!("#{c:08x}"), |(n, _)| n.clone())
+    }
+}
+
+impl Forwarder for Router {
+    fn kind(&self) -> &'static str {
+        "dtn"
+    }
+
+    fn handle(&mut self, ctx: &ForwarderCtx<'_>, input: ForwarderInput<'_>) -> Vec<Action> {
+        let now = ctx.now_ms;
+        let mut out = Vec::new();
+        self.sync(ctx, now, &mut out);
+        match input {
+            ForwarderInput::Submitted(rec) => out.extend(self.submit(ctx, rec, now)),
+            ForwarderInput::Frame { link, data } => self.frame(link, data, now, &mut out),
+            ForwarderInput::LinkUp(link) => self.ident(link, now, &mut out),
+            ForwarderInput::LinkDown(link) => self.link_down(link, now, &mut out),
+            ForwarderInput::Tick => self.tick(now, &mut out),
+            ForwarderInput::Refused { link, .. } => self.refused(link, now),
+            ForwarderInput::ProfileChanged => {}
+        }
+        self.pump(now, &mut out);
+        out
+    }
+
+    fn cancel(
+        &mut self,
+        ctx: &ForwarderCtx<'_>,
+        rec: &MessageRecord,
+    ) -> Result<Vec<Action>, String> {
+        let now = ctx.now_ms;
+        if rec.message.class == HostClass::Sos {
+            return Err("an SOS cannot be withdrawn; it is closed by an acknowledgement".into());
+        }
+        let &(id, _) = self.by_mid.get(&rec.id).ok_or(
+            "the router no longer knows this message (it expired, or was sent before a restart)",
+        )?;
+        let held = self.engine.store().get(&id).copied();
+        let expires_ms = held.map_or(now + UNKNOWN_TOMBSTONE_MS, |m| m.expires().0);
+        if !self.engine.cancel(&id, ts(now)) {
+            return Err("the router refused to cancel this message".into());
+        }
+        let sig = self.key.sign(&WireTombstone::signed_bytes(
+            &self.public,
+            id.seq,
+            expires_ms,
+        ));
+        self.tomb_sigs.insert(
+            id,
+            WireTombstone {
+                public: self.public,
+                seq: id.seq,
+                expires_ms,
+                sig,
+            },
+        );
+        self.unhold(&id);
+        self.settled.insert(id);
+        self.stats.cancels_sent += 1;
+        tracing::info!(id = %short(&id), "bundle cancelled; tombstone spreading");
+        let mut out = vec![Action::SetState {
+            id: rec.id,
+            state: Lifecycle::Cancelled,
+        }];
+        let open: Vec<_> = self
+            .contacts
+            .iter()
+            .filter(|(_, c)| c.hello_rcvd_ms.is_some())
+            .map(|(k, _)| *k)
+            .collect();
+        for key in open {
+            self.send_refresh(key, now, &mut out);
+        }
+        Ok(out)
+    }
+
+    fn status(&self, ctx: &ForwarderCtx<'_>) -> Value {
+        let now = ctx.now_ms;
+        let secs = |ms: u64| now.saturating_sub(ms) / 1000;
+        let store = self.engine.store();
+        let mut bundles: Vec<_> = store.iter().collect();
+        bundles.sort_by_key(|m| (m.tier, std::cmp::Reverse(m.created)));
+        let bundles: Vec<Value> = bundles
+            .iter()
+            .take(200)
+            .map(|m| {
+                let h = self.held.get(&m.id);
+                let to = match (m.dst.node(), m.dst.channel()) {
+                    (Some(n), _) => format!("node {}", hex(n)),
+                    (None, Some(c)) => h.map_or_else(
+                        || format!("channel {}", self.channel_name(c)),
+                        |h| match &h.payload.message.destination {
+                            Destination::Channel { name } => format!("channel {name}"),
+                            Destination::Role { role, .. } => format!("role {role}"),
+                            Destination::Neighbourhood { hops } => format!("neighbourhood, {hops} hops"),
+                            _ => format!("channel {}", self.channel_name(c)),
+                        },
+                    ),
+                    _ => String::new(),
+                };
+                json!({
+                    "id": short(&m.id),
+                    "own": m.id.src == self.me,
+                    "class": class_from_code(h.map_or(u8::MAX, |h| h.wire.class)).map_or("?", HostClass::name),
+                    "to": to,
+                    "tier": tier_name(m.tier),
+                    "copies": if m.copies == UNLIMITED_COPIES { Value::from("unlimited") } else { Value::from(m.copies) },
+                    "hops": m.hops,
+                    "hop_limit": m.hop_limit,
+                    "size": m.size,
+                    "age_s": secs(m.created.0),
+                    "held_s": h.map_or(0, |h| secs(h.since_ms)),
+                    "expires_in_s": m.expires().0.saturating_sub(now) / 1000,
+                })
+            })
+            .collect();
+        let contacts: Vec<Value> = self
+            .contacts
+            .iter()
+            .map(|((peer, carrier), c)| {
+                json!({
+                    "peer": hex(*peer),
+                    "carrier": carrier_name(*carrier),
+                    "link": c.link,
+                    "state": if c.hello_rcvd_ms.is_some() { "open" } else { "opening" },
+                    "since_s": secs(c.opened_ms),
+                    "last_heard_s": secs(c.last_heard_ms),
+                    "bundles_sent": c.sent,
+                    "bundles_received": c.received,
+                    "in_flight": c.flight.map(|f| short(&f.id)),
+                    "retries": c.retries,
+                    "peer_is_leaf": c.peer_leaf,
+                    "peer_channels": c.peer_channels,
+                })
+            })
+            .collect();
+        let links: Vec<Value> = self
+            .links
+            .iter()
+            .map(|(id, l)| {
+                json!({
+                    "id": id,
+                    "carrier": carrier_name(l.carrier),
+                    "interface": l.interface,
+                    "mtu": l.mtu,
+                    "transmit": l.may_transmit,
+                    "peers": l.peers.keys().map(|p| hex(*p)).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let tombstones: Vec<Value> = self
+            .engine
+            .tombstones()
+            .iter()
+            .map(|t| {
+                json!({
+                    "id": short(&t.id),
+                    "own": t.id.src == self.me,
+                    "expires_in_s": t.expires.0.saturating_sub(now) / 1000,
+                })
+            })
+            .collect();
+        let lifetimes: Vec<Value> = HostClass::ALL
+            .iter()
+            .map(|c| {
+                json!({
+                    "class": c.name(),
+                    "unicast_s": self.cfg.lifetime_cap_s(*c, false),
+                    "fanout_s": self.cfg.lifetime_cap_s(*c, true),
+                })
+            })
+            .collect();
+        let tiers = [Priority::Sos, Priority::Responder, Priority::Civilian];
+        let by_tier: serde_json::Map<String, Value> = tiers
+            .iter()
+            .map(|t| (tier_name(*t).to_string(), Value::from(store.count_tier(*t))))
+            .collect();
+        let police = self.engine.police_stats();
+        let (mode, _) = self.engine.mode(ts(now));
+        json!({
+            "node_id": hex(self.me),
+            "public_key": util::hex(&self.public),
+            "policy": self.engine.policy().name(),
+            "mode": if mode == MeshMode::Emergency { "emergency" } else { "normal" },
+            "leaf": self.cfg.leaf,
+            "uptime_s": secs(self.started_ms),
+            "persist": self.cfg.persist && self.dir.is_some(),
+            "next_seq": self.engine.next_seq(),
+            "fanout_copies": self.cfg.fanout_copies,
+            "hello_refresh_s": self.cfg.hello_refresh_s,
+            "counters": self.stats,
+            "store": { "held": store.len(), "limit": store.limit(), "by_tier": by_tier, "bundles": bundles },
+            "contacts": contacts,
+            "links": links,
+            "channels": self.channels.iter().map(|(n, id)| json!({ "name": n, "id": format!("{id:08x}") })).collect::<Vec<_>>(),
+            "tombstones": tombstones,
+            "tombstones_refused": self.engine.tombstones_refused(),
+            "policing": {
+                "demoted_unsigned": police.demoted_unsigned,
+                "demoted_uncredentialed": police.demoted_uncredentialed,
+                "demoted_rate": police.demoted_rate,
+                "quota_evictions": police.quota_evictions,
+            },
+            "lifetimes": lifetimes,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_ids_are_stable_and_never_the_neighbourhood() {
+        assert_eq!(channel_id("Village"), channel_id(" village "));
+        assert_ne!(channel_id("village"), channel_id("town"));
+        assert_ne!(channel_id(""), NEIGHBOURHOOD);
+    }
+
+    #[test]
+    fn class_codes_round_trip() {
+        for c in HostClass::ALL {
+            assert_eq!(class_from_code(class_code(c)), Some(c));
+        }
+    }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "am-conformance"
+description = "Generic conformance test suite that any am-platform / dtn-core implementation can run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+am-types = { workspace = true, features = ["std"] }
+am-platform = { workspace = true, features = ["std"] }
+dtn-core = { workspace = true, features = ["std"] }
+

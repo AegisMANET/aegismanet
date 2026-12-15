@@ -1,0 +1,73 @@
+# AegisMANET host daemon configuration. Every section is optional.
+
+[node]
+name = "shelter-laptop"
+# state_dir = "/var/lib/aegismanet"   # default: per-user application data folder
+
+[operator]
+# Amateur mode is normally enabled from the web UI (callsign + licence declaration).
+# callsign = "EA4XXX"
+# licence_declared_ms = 1797068890000
+attended = false
+
+[api]
+listen = "127.0.0.1:8470"   # REST API and the management web UI at http://127.0.0.1:8470/
+allow_remote = false        # no TLS yet: keep the daemon on localhost
+
+[mail]
+enabled = true
+smtp_listen = "127.0.0.1:2525"
+imap_listen = "127.0.0.1:1143"
+domain = "aegis.mesh"
+
+[mode]
+profile = "unlicensed"      # built in: unlicensed, licensed, emergency
+# profiles_dir = "profiles" # extra or overriding *.toml profiles
+
+[components]
+policy = { kind = "baseline" }      # or "receive-only"
+store = { kind = "file" }           # or "memory"
+auth = { kind = "token-file" }
+
+# The router. "dtn" is the live dtn-core router (am-node builds); "local-only" never
+# transmits; "flood-test" floods every link, for lab tests of drivers only.
+[components.forwarder]
+kind = "dtn"
+
+[components.forwarder.config]
+policy = "epidemic"         # unicast: "epidemic" or "spray-and-wait" (with `copies`)
+fanout_copies = 32          # copy budget of channel and role messages among non-members
+channels = []               # open channels this node receives, such as ["village"]
+roles = []                  # roles this node receives for, such as ["medical"]
+persist = true              # keep carried messages on disk across restarts
+# Lifetime caps in seconds, per class, never longer than the class default.
+# lifetime_s = { chat = 43200 }             # unicast
+# fanout_lifetime_s = { chat = 21600 }      # channel, role, neighbourhood (default chat 6 h, bulletin 24 h)
+
+# Credential roots (trust model level 2). A signed-in person's role credentials must
+# chain to one of these. Without any, persons get no roles from credentials.
+# [[trust.roots]]
+# name = "Regional civil protection"
+# key = "<64 hex digits: Ed25519 public key>"
+# roles = ["responder", "bulletin.issue", "mode.declare"]
+
+# Driver instances. Kinds available in a build: `am-node drivers`.
+
+[[drivers]]
+name = "lan"
+kind = "ethernet"           # UDP over the first wired interface; "wifi" for the onboard Wi-Fi
+enabled = false
+config = { port = 4717 }
+
+[[drivers]]
+name = "ble"
+kind = "ble"                # onboard Bluetooth LE: phone leaf nodes connect here
+enabled = false
+
+[[drivers]]
+name = "tnc"
+kind = "kiss"               # handheld or base station via a KISS TNC
+enabled = false
+[drivers.config]
+link = { type = "tcp", address = "127.0.0.1:8001" }   # Direwolf; or { type = "serial", path = "/dev/ttyUSB0", baud = 9600 }
+profile = "amateur-tnc"

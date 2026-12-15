@@ -1,0 +1,23 @@
+[package]
+name = "am-transport-serial"
+description = "Wired transports (UART, CAN, SPI) implementing am-platform Transport."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+defmt = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+am-platform = { workspace = true }
+[features]
+default = ["uart"]
+std = ["am-platform/std"]
+defmt = ["dep:defmt"]
+log = ["dep:log"]
+serde = ["dep:serde"]
+uart = []
+can = []
+spi = []

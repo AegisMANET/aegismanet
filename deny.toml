@@ -1,0 +1,31 @@
+# cargo-deny configuration — https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+# MPL-2.0 is file-level copyleft; approved 2026-12-10 for serialport (via tokio-serial).
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "MPL-2.0"]
+confidence-threshold = 0.9
+# Blue Oak Model License 1.0.0 (permissive, no copyleft) for minicbor only, which
+# am-leaf uses for CBOR. Approved by Martin, 2026-12-14. Its notice condition is met
+# by THIRD-PARTY-LICENSES.md.
+exceptions = [
+    { name = "minicbor", allow = ["BlueOak-1.0.0"] },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

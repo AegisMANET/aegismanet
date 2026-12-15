@@ -1,0 +1,22 @@
+[package]
+name = "am-wire"
+description = "Bundle format and link framing for the AegisMANET delay-tolerant mesh."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+defmt = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+am-types = { workspace = true }
+heapless = { workspace = true }
+[features]
+default = []
+std = ["am-types/std"]
+defmt = ["dep:defmt"]
+log = ["dep:log"]
+serde = ["dep:serde"]
+

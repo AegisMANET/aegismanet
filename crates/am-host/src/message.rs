@@ -1,0 +1,435 @@
+//! The host-side message model: what applications submit and what the store keeps.
+//!
+//! It follows docs/design/message-classes-and-addressing.md. Adapters (REST, SMTP, IMAP,
+//! web) only ever create [`Submission`]s, so they all share the same class, size, tier
+//! and credential rules. The on-air bundle format is `am-wire`'s job, not this module's.
+
+use std::fmt;
+
+pub use am_types::Priority;
+use serde::{Deserialize, Serialize};
+
+use crate::auth::Principal;
+use crate::error::HostError;
+use crate::util;
+
+/// What a message is. Each class has a default and a maximum tier, a size limit and a
+/// default lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MessageClass {
+    /// Distress call.
+    Sos,
+    /// "Help is coming".
+    SosAck,
+    /// Responder tasking and coordination.
+    ResponderOps,
+    /// Casualty records.
+    Triage,
+    /// Official public information.
+    Bulletin,
+    /// "I am safe" / "looking for".
+    Reunification,
+    /// Node health and beacons.
+    Status,
+    /// Person-to-person and group text.
+    Chat,
+    /// Test traffic.
+    Experiment,
+}
+
+impl MessageClass {
+    /// Every class.
+    pub const ALL: [Self; 9] = [
+        Self::Sos,
+        Self::SosAck,
+        Self::ResponderOps,
+        Self::Triage,
+        Self::Bulletin,
+        Self::Reunification,
+        Self::Status,
+        Self::Chat,
+        Self::Experiment,
+    ];
+
+    /// Tier used when the sender does not ask for one.
+    #[must_use]
+    pub const fn default_tier(self) -> Priority {
+        match self {
+            Self::Sos | Self::SosAck => Priority::Sos,
+            Self::ResponderOps | Self::Triage | Self::Bulletin => Priority::Responder,
+            Self::Reunification | Self::Status | Self::Chat | Self::Experiment => {
+                Priority::Civilian
+            }
+        }
+    }
+
+    /// Most urgent tier this class may carry.
+    #[must_use]
+    pub const fn max_tier(self) -> Priority {
+        match self {
+            Self::Reunification => Priority::Responder,
+            other => other.default_tier(),
+        }
+    }
+
+    /// Largest payload, in bytes.
+    #[must_use]
+    pub const fn max_size(self) -> usize {
+        match self {
+            Self::Sos | Self::Status => 256,
+            Self::SosAck => 128,
+            Self::ResponderOps => 4096,
+            Self::Triage | Self::Bulletin => 2048,
+            Self::Reunification | Self::Chat => 1024,
+            Self::Experiment => 512,
+        }
+    }
+
+    /// Default lifetime, in seconds.
+    #[must_use]
+    pub const fn default_lifetime_s(self) -> u32 {
+        const H: u32 = 3600;
+        match self {
+            Self::Sos | Self::SosAck => 72 * H,
+            Self::ResponderOps => 24 * H,
+            Self::Triage => 7 * 24 * H,
+            Self::Bulletin => 48 * H,
+            Self::Reunification => 14 * 24 * H,
+            Self::Status | Self::Experiment => H,
+            Self::Chat => 24 * H,
+        }
+    }
+
+    /// Whether the sender must hold a responder credential.
+    #[must_use]
+    pub const fn needs_credential(self) -> bool {
+        matches!(self, Self::SosAck | Self::ResponderOps | Self::Bulletin)
+    }
+
+    /// The class name as used in addresses, headers and JSON.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Sos => "sos",
+            Self::SosAck => "sos-ack",
+            Self::ResponderOps => "responder-ops",
+            Self::Triage => "triage",
+            Self::Bulletin => "bulletin",
+            Self::Reunification => "reunification",
+            Self::Status => "status",
+            Self::Chat => "chat",
+            Self::Experiment => "experiment",
+        }
+    }
+
+    /// Parse a class name.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|c| c.name().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+/// Who a message is for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Destination {
+    /// One node, by node id (hex).
+    Node {
+        /// Node id.
+        id: String,
+    },
+    /// Every node within `hops` hops.
+    Neighbourhood {
+        /// Hop limit.
+        hops: u8,
+    },
+    /// Every node inside an H3 cell (see `am-geo`).
+    Area {
+        /// H3 cell index in hex.
+        cell: String,
+    },
+    /// Everyone on a channel.
+    Channel {
+        /// Channel name (open channel) or id (closed channel).
+        name: String,
+    },
+    /// Every node holding a role credential, optionally inside an area.
+    Role {
+        /// Role name, for example `medical`.
+        role: String,
+        /// Optional H3 cell index in hex.
+        #[serde(default)]
+        area: Option<String>,
+    },
+}
+
+impl Destination {
+    /// The message goes to a group rather than one node.
+    #[must_use]
+    pub const fn is_group(&self) -> bool {
+        !matches!(self, Self::Node { .. })
+    }
+}
+
+/// How the payload is protected. See docs/design/carriers-and-encryption.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Protection {
+    /// Signed, readable by anyone: may cross amateur links.
+    #[default]
+    Signed,
+    /// End-to-end encrypted (Mode 1): never crosses an amateur hop.
+    Encrypted,
+}
+
+/// A message as an application submits it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Submission {
+    /// Message class.
+    pub class: MessageClass,
+    /// Requested tier; defaults to the class's default, capped at its maximum.
+    #[serde(default)]
+    pub priority: Option<Priority>,
+    /// Destination.
+    pub destination: Destination,
+    /// Lifetime in seconds; defaults to the class's default.
+    #[serde(default)]
+    pub lifetime_s: Option<u32>,
+    /// Payload protection.
+    #[serde(default)]
+    pub protection: Protection,
+    /// MIME type of `body`.
+    #[serde(default = "default_content_type")]
+    pub content_type: String,
+    /// Payload text.
+    pub body: String,
+}
+
+fn default_content_type() -> String {
+    "text/plain; charset=utf-8".into()
+}
+
+impl Submission {
+    /// Apply the class rules for a local sender: size limit, credential, tier cap, default
+    /// lifetime. A local submission that breaks a rule is refused with a reason rather
+    /// than silently lowered, so the user can fix it.
+    ///
+    /// # Errors
+    /// [`HostError::Refused`] with a user-readable reason.
+    pub fn normalise(mut self, by: &Principal) -> Result<Self, HostError> {
+        let max = self.class.max_size();
+        if self.body.len() > max {
+            return Err(HostError::Refused(format!(
+                "{} messages are limited to {max} bytes; this one is {}",
+                self.class.name(),
+                self.body.len()
+            )));
+        }
+        if self.class.needs_credential() && !by.responder {
+            return Err(HostError::Refused(format!(
+                "{} messages need a responder credential",
+                self.class.name()
+            )));
+        }
+        let wanted = self.priority.unwrap_or(self.class.default_tier());
+        // Lower discriminant is more urgent, so the cap is a max().
+        self.priority = Some(wanted.max(self.class.max_tier()));
+        let lifetime = self.lifetime_s.unwrap_or(self.class.default_lifetime_s());
+        self.lifetime_s = Some(lifetime.min(self.class.default_lifetime_s()));
+        Ok(self)
+    }
+}
+
+/// Message identifier: 16 random bytes, shown as hex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MessageId(pub [u8; 16]);
+
+impl MessageId {
+    /// A new random id.
+    #[must_use]
+    pub fn random() -> Self {
+        Self(util::random_bytes())
+    }
+
+    /// Parse from hex.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        util::unhex(s).map(Self)
+    }
+}
+
+impl fmt::Display for MessageId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&util::hex(&self.0))
+    }
+}
+
+impl Serialize for MessageId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for MessageId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Self::parse(&s).ok_or_else(|| serde::de::Error::custom("message id must be 32 hex digits"))
+    }
+}
+
+/// Delivery lifecycle. The mesh is asynchronous: success is never synchronous.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum Lifecycle {
+    /// Accepted and waiting for a contact.
+    Queued,
+    /// Handed to at least one link.
+    Forwarded {
+        /// Links it left on so far.
+        links: u32,
+    },
+    /// A delivery receipt came back, or it was delivered locally.
+    Delivered,
+    /// Lifetime ran out.
+    Expired,
+    /// The node will not send it.
+    Refused {
+        /// Why.
+        reason: String,
+    },
+    /// Received from the mesh (inbound messages only).
+    Received,
+    /// Withdrawn by its sender: a signed cancel is spreading through the mesh. Copies
+    /// that were already delivered stay delivered.
+    Cancelled,
+}
+
+impl Lifecycle {
+    /// Still waiting to be sent or delivered.
+    #[must_use]
+    pub const fn is_pending(&self) -> bool {
+        matches!(self, Self::Queued | Self::Forwarded { .. })
+    }
+}
+
+/// Which way a message travels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Flow {
+    /// Submitted on this node.
+    Outbound,
+    /// Arrived from the mesh.
+    Inbound,
+}
+
+/// A stored message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageRecord {
+    /// Id, the same on every node.
+    pub id: MessageId,
+    /// Local insertion order, assigned by the store; stable, so IMAP can use it as UID.
+    #[serde(default)]
+    pub seq: u64,
+    /// Direction.
+    pub flow: Flow,
+    /// Sending node id (hex).
+    pub source_node: String,
+    /// Local user who sent it (outbound) or nothing (inbound: visible to the node's users).
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Sender display name, if the sender gave one.
+    #[serde(default)]
+    pub sender_name: Option<String>,
+    /// The normalised submission.
+    pub message: Submission,
+    /// Creation time, ms since the Unix epoch.
+    pub created_ms: u64,
+    /// Last state change.
+    pub updated_ms: u64,
+    /// Lifecycle state.
+    pub state: Lifecycle,
+}
+
+impl MessageRecord {
+    /// When the message expires, ms since the Unix epoch.
+    #[must_use]
+    pub fn expires_ms(&self) -> u64 {
+        let life = u64::from(self.message.lifetime_s.unwrap_or(0));
+        self.created_ms.saturating_add(life * 1000)
+    }
+
+    /// Whether this record is addressed to the given node.
+    #[must_use]
+    pub fn is_for_node(&self, node_id: &str) -> bool {
+        matches!(&self.message.destination, Destination::Node { id } if id.eq_ignore_ascii_case(node_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user() -> Principal {
+        Principal::user("alice")
+    }
+
+    fn chat(body: &str) -> Submission {
+        Submission {
+            class: MessageClass::Chat,
+            priority: None,
+            destination: Destination::Channel {
+                name: "village".into(),
+            },
+            lifetime_s: None,
+            protection: Protection::Signed,
+            content_type: default_content_type(),
+            body: body.into(),
+        }
+    }
+
+    #[test]
+    fn defaults_applied() {
+        let s = chat("hi").normalise(&user()).unwrap();
+        assert_eq!(s.priority, Some(Priority::Civilian));
+        assert_eq!(s.lifetime_s, Some(24 * 3600));
+    }
+
+    #[test]
+    fn tier_capped_by_class() {
+        let mut s = chat("hi");
+        s.priority = Some(Priority::Sos);
+        assert_eq!(
+            s.normalise(&user()).unwrap().priority,
+            Some(Priority::Civilian)
+        );
+    }
+
+    #[test]
+    fn oversize_refused() {
+        let big = "x".repeat(2000);
+        assert!(matches!(
+            chat(&big).normalise(&user()),
+            Err(HostError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn credential_needed_for_bulletin() {
+        let mut s = chat("water at the school");
+        s.class = MessageClass::Bulletin;
+        assert!(s.clone().normalise(&user()).is_err());
+        let mut r = Principal::user("medic");
+        r.responder = true;
+        assert_eq!(s.normalise(&r).unwrap().priority, Some(Priority::Responder));
+    }
+
+    #[test]
+    fn class_names_parse() {
+        for c in MessageClass::ALL {
+            assert_eq!(MessageClass::parse(c.name()), Some(c));
+        }
+    }
+}

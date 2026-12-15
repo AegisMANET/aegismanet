@@ -1,0 +1,298 @@
+//! The `kiss` driver.
+
+use std::time::Duration;
+
+use am_host::caps::{
+    Attestation, CarrierClass, Certification, Direction, InterfaceKind, LinkCapabilities, Tuning,
+};
+use am_host::driver::{parse_config, Driver, DriverContext, DriverState};
+use am_host::HostError;
+use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+use crate::ax25::{self, Address};
+use crate::kiss;
+
+/// How the host reaches the TNC.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum LinkConfig {
+    /// KISS over TCP: Direwolf, network TNCs, radios with a network KISS port.
+    Tcp {
+        /// `host:port`.
+        address: String,
+    },
+    /// KISS over a serial port: USB CDC (handhelds with built-in TNCs, the reference
+    /// node), a UART, or a Bluetooth serial port the OS has paired.
+    Serial {
+        /// Device path (`/dev/ttyUSB0`, `/dev/cu.usbmodem1101`, `COM4`).
+        path: String,
+        /// Baud rate (ignored by USB CDC devices).
+        #[serde(default = "default_baud")]
+        baud: u32,
+    },
+    /// KISS over a BLE serial service (for example a Mobilinkd TNC or a radio's BLE
+    /// KISS port). Needs the BLE central backend in `am-host-iface`.
+    Ble {
+        /// Device address or name.
+        device: String,
+    },
+}
+
+const fn default_baud() -> u32 {
+    9600
+}
+
+/// What is on the other end.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RadioProfile {
+    /// A ham radio behind a TNC: amateur carrier, AX.25 UI framing.
+    AmateurTnc,
+    /// An AegisMANET reference node in radio-modem role: licence-free, raw frames.
+    ReferenceNode,
+}
+
+/// `kiss` driver configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KissConfig {
+    /// Byte path to the TNC.
+    pub link: LinkConfig,
+    /// Radio profile.
+    pub profile: RadioProfile,
+    /// Station callsign (`CALL` or `CALL-SSID`) for AX.25 source addresses. Without
+    /// one the link reports that it cannot identify the station, and the policy refuses
+    /// to transmit.
+    #[serde(default)]
+    pub callsign: Option<String>,
+    /// KISS port number on multi-port TNCs.
+    #[serde(default)]
+    pub port: u8,
+    /// Declared air bit rate.
+    #[serde(default)]
+    pub bitrate_bps: Option<u64>,
+    /// Declared largest payload per frame (defaults: 240 amateur, 255 reference node).
+    #[serde(default)]
+    pub mtu: Option<usize>,
+    /// Declared frequency in Hz (operator-set radios: shown to the operator, used by the
+    /// policy once regional tables exist).
+    #[serde(default)]
+    pub frequency_hz: Option<u64>,
+}
+
+/// The `kiss` driver.
+#[derive(Debug)]
+pub struct KissDriver {
+    cfg: KissConfig,
+    callsign: Option<Address>,
+}
+
+impl KissDriver {
+    /// Build from config.
+    ///
+    /// # Errors
+    /// Bad configuration or callsign.
+    pub fn from_config(t: &toml::Table) -> Result<Box<dyn Driver>, HostError> {
+        let cfg: KissConfig = parse_config(t)?;
+        let callsign = match &cfg.callsign {
+            Some(c) => Some(
+                Address::parse(c)
+                    .ok_or_else(|| HostError::Config(format!("bad callsign '{c}'")))?,
+            ),
+            None => None,
+        };
+        Ok(Box::new(Self { cfg, callsign }))
+    }
+
+    /// The capabilities this configuration reports.
+    #[must_use]
+    pub fn caps(&self) -> LinkCapabilities {
+        let freqs = self
+            .cfg
+            .frequency_hz
+            .map(|f| am_host::caps::FrequencyRange {
+                low_hz: f,
+                high_hz: f,
+            })
+            .into_iter()
+            .collect();
+        match self.cfg.profile {
+            RadioProfile::AmateurTnc => LinkCapabilities {
+                interface: InterfaceKind::AttachedRadio,
+                carrier: CarrierClass::Amateur,
+                direction: Direction::HalfDuplex,
+                tuning: Tuning::Operator,
+                frequencies: freqs,
+                mtu: self.cfg.mtu.unwrap_or(256 - 16),
+                bitrate_bps: self.cfg.bitrate_bps.or(Some(1200)),
+                certification: Certification::Amateur,
+                station_id: self.callsign.is_some(),
+                attestation: Attestation::Declared,
+                leaf: false,
+            },
+            RadioProfile::ReferenceNode => LinkCapabilities {
+                interface: InterfaceKind::AttachedRadio,
+                carrier: CarrierClass::LicenceFree,
+                direction: Direction::HalfDuplex,
+                tuning: Tuning::Software,
+                frequencies: freqs,
+                mtu: self.cfg.mtu.unwrap_or(255),
+                bitrate_bps: self.cfg.bitrate_bps,
+                certification: Certification::Certified,
+                station_id: false,
+                attestation: Attestation::Declared,
+                leaf: false,
+            },
+        }
+    }
+}
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+async fn open(link: &LinkConfig) -> Result<Box<dyn Stream>, HostError> {
+    match link {
+        LinkConfig::Tcp { address } => {
+            let s = tokio::net::TcpStream::connect(address).await?;
+            s.set_nodelay(true)?;
+            Ok(Box::new(s))
+        }
+        #[cfg(feature = "serial")]
+        LinkConfig::Serial { path, baud } => {
+            use tokio_serial::SerialPortBuilderExt as _;
+            let s = tokio_serial::new(path, *baud)
+                .open_native_async()
+                .map_err(|e| HostError::Io(e.into()))?;
+            Ok(Box::new(s))
+        }
+        #[cfg(not(feature = "serial"))]
+        LinkConfig::Serial { .. } => Err(HostError::Unsupported(
+            "built without the `serial` feature".into(),
+        )),
+        LinkConfig::Ble { .. } => Err(HostError::Unsupported(
+            "KISS over BLE needs the BLE central backend (not implemented yet)".into(),
+        )),
+    }
+}
+
+fn describe(link: &LinkConfig) -> String {
+    match link {
+        LinkConfig::Tcp { address } => format!("tcp {address}"),
+        LinkConfig::Serial { path, baud } => format!("serial {path} @ {baud}"),
+        LinkConfig::Ble { device } => format!("ble {device}"),
+    }
+}
+
+impl Driver for KissDriver {
+    fn start(self: Box<Self>, ctx: DriverContext) -> Result<(), HostError> {
+        if matches!(self.cfg.link, LinkConfig::Ble { .. })
+            || (cfg!(not(feature = "serial")) && matches!(self.cfg.link, LinkConfig::Serial { .. }))
+        {
+            // Fail fast for paths this build cannot open at all.
+            return Err(HostError::Unsupported(match self.cfg.link {
+                LinkConfig::Ble { .. } => {
+                    "KISS over BLE needs the BLE central backend (not implemented yet)".into()
+                }
+                _ => "built without the `serial` feature".into(),
+            }));
+        }
+        let caps = self.caps();
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_secs(1);
+            let name = describe(&self.cfg.link);
+            loop {
+                let stream = tokio::select! {
+                    () = ctx.cancel.cancelled() => return,
+                    s = open(&self.cfg.link) => s,
+                };
+                match stream {
+                    Ok(s) => {
+                        backoff = Duration::from_secs(1);
+                        ctx.sink
+                            .status(
+                                DriverState::Running,
+                                format!("{name}, {:?}", self.cfg.profile),
+                            )
+                            .await;
+                        self.run(s, &ctx, caps.clone()).await;
+                        if ctx.cancel.is_cancelled() {
+                            return;
+                        }
+                        ctx.sink
+                            .status(
+                                DriverState::Starting,
+                                format!("{name}: disconnected, retrying"),
+                            )
+                            .await;
+                    }
+                    Err(e) => {
+                        ctx.sink
+                            .status(
+                                DriverState::Starting,
+                                format!("{name}: {e}; retrying in {}s", backoff.as_secs()),
+                            )
+                            .await
+                    }
+                }
+                tokio::select! {
+                    () = ctx.cancel.cancelled() => return,
+                    () = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        });
+        Ok(())
+    }
+}
+
+impl KissDriver {
+    async fn run(&self, s: Box<dyn Stream>, ctx: &DriverContext, caps: LinkCapabilities) {
+        let (mut rd, mut wr) = tokio::io::split(s);
+        let (tx, mut out) = mpsc::channel::<Vec<u8>>(32);
+        let can_tx = caps.direction.can_tx();
+        let mtu = caps.mtu;
+        let id = ctx.sink.up("radio", caps, tx).await;
+        let mut dec = kiss::Decoder::new(mtu + 32);
+        let mut buf = vec![0u8; 4096];
+        loop {
+            tokio::select! {
+                () = ctx.cancel.cancelled() => break,
+                Some(frame) = out.recv() => {
+                    if !can_tx || frame.len() > mtu {
+                        continue;
+                    }
+                    let payload = match (self.cfg.profile, &self.callsign) {
+                        (RadioProfile::AmateurTnc, Some(call)) => ax25::encode_ui(call, &frame),
+                        (RadioProfile::AmateurTnc, None) => continue,
+                        (RadioProfile::ReferenceNode, _) => frame,
+                    };
+                    if wr.write_all(&kiss::encode(self.cfg.port, &payload)).await.is_err() {
+                        break;
+                    }
+                }
+                n = rd.read(&mut buf) => {
+                    let n = match n {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    for (cmd, data) in dec.feed(&buf[..n]) {
+                        if cmd != kiss::data_cmd(self.cfg.port) {
+                            continue;
+                        }
+                        let info = match self.cfg.profile {
+                            RadioProfile::AmateurTnc => match ax25::decode_ui(&data) {
+                                Some((_src, info)) => info.to_vec(),
+                                None => continue,
+                            },
+                            RadioProfile::ReferenceNode => data,
+                        };
+                        ctx.sink.frame(&id, info).await;
+                    }
+                }
+            }
+        }
+        ctx.sink.down(&id).await;
+    }
+}

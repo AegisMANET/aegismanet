@@ -1,0 +1,30 @@
+# Sanity check against well-known DTN results (Spyropoulos et al., 2005; Vahdat and
+# Becker, 2000): resources unconstrained, so epidemic gives the minimum delay, direct
+# delivery (spray-and-wait with L = 1) the maximum, and spray-and-wait approaches
+# epidemic as L grows while sending about L copies per message.
+name = "sanity-rwp"
+duration_s = 86400
+step_s = 1.0
+area_m = [2000.0, 2000.0]
+nodes = 100
+store_bundles = 256
+control_airtime = false
+law = "filtered"
+
+[mobility]
+speed_mps = [0.5, 1.5]
+pause_s = [0.0, 60.0]
+
+[[radios]]
+carrier = "licence-free"
+range_m = 100.0
+bitrate_bps = 250000
+
+[traffic]
+msgs_per_hour = 20
+start_s = 0
+end_s = 43200
+mix = [{ class = "experiment", protection = "signed-only", size = 256, lifetime_s = 86400, weight = 1.0 }]
+
+[routing]
+kind = "epidemic"

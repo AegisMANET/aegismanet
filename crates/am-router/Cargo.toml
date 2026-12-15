@@ -1,0 +1,22 @@
+[package]
+name = "am-router"
+description = "The live AegisMANET router for am-node: a dtn-core engine behind the host's forwarder seam."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+am-host = { workspace = true }
+am-types = { workspace = true, features = ["std", "serde"] }
+am-crypto = { workspace = true, features = ["std", "suite-default"] }
+dtn-core = { workspace = true, features = ["std"] }
+heapless = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

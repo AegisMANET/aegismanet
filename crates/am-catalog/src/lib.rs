@@ -1,0 +1,38 @@
+//! The backbone gateway catalog (see `docs/design/backbone-super-nodes.md`).
+//!
+//! A gateway is a node with mesh radios and a working internet uplink. It publishes a
+//! signed [`Record`] every few minutes while its uplink works; records expire on their
+//! own, so the catalog follows gateways coming and going without anyone reporting them.
+//! Every gateway holds the whole catalog ([`Catalog`]) and keeps it in step with the
+//! gateways it talks to through range-based reconciliation ([`sync`]). Radio nodes
+//! never hold it.
+//!
+//! The crate is sans-IO and `no_std` (with `alloc`): moving messages and records over
+//! TLS is the host's job.
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+extern crate alloc;
+
+mod catalog;
+mod record;
+pub mod sync;
+
+pub use am_trust::{PublicKey, Signature};
+pub use catalog::{Catalog, Entry, Policy, Refused};
+pub use record::{
+    Egress, Record, RecordBody, RecordError, MAX_ENDPOINTS, MAX_ENDPOINT_LEN, MAX_REGIONS,
+};
+
+/// Unix minutes.
+pub type Minutes = u32;
+
+/// Default record validity (minutes).
+pub const DEFAULT_TTL: Minutes = 30;
+/// Default interval between a gateway's records (minutes).
+pub const DEFAULT_REFRESH: Minutes = 10;
+
+#[cfg(test)]
+mod tests;

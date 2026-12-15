@@ -1,0 +1,249 @@
+//! `am-node`: the AegisMANET host daemon for macOS, Linux and Windows.
+//!
+//! One headless process: the node runtime, the REST API and web management UI, and the
+//! SMTP and IMAP adapters. Run it as a user service (launchd, systemd, Task Scheduler);
+//! see `packaging/`.
+
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+
+use am_host::config::{default_state_dir, NodeConfig};
+use am_host::{Node, Registry};
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "am-node", version, about = "AegisMANET host daemon")]
+struct Cli {
+    /// Configuration file (default: am-node.toml in the state folder).
+    #[arg(long, short, global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the daemon (the default).
+    Run,
+    /// Write a starting configuration file.
+    Init {
+        /// Overwrite an existing file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the admin token(s), creating the admin user if needed.
+    Token,
+    /// List driver kinds and other component kinds in this build.
+    Components,
+    /// Show network interfaces, Wi-Fi and BLE as this build sees them.
+    Interfaces,
+}
+
+fn registry() -> Registry {
+    let mut r = Registry::with_builtins();
+    am_host_iface::register(&mut r);
+    am_router::register(&mut r);
+    am_transport_kiss::register(&mut r);
+    r
+}
+
+fn config_path(cli: &Cli) -> PathBuf {
+    cli.config
+        .clone()
+        .unwrap_or_else(|| default_state_dir().join("am-node.toml"))
+}
+
+fn load(path: &std::path::Path) -> Result<NodeConfig, String> {
+    if path.exists() {
+        NodeConfig::load(path).map_err(|e| e.to_string())
+    } else {
+        Err(format!(
+            "{} does not exist; run `am-node init` first",
+            path.display()
+        ))
+    }
+}
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let cli = Cli::parse();
+    match run(&cli).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("am-node: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: &Cli) -> Result<(), String> {
+    let path = config_path(cli);
+    match cli.cmd.as_ref().unwrap_or(&Cmd::Run) {
+        Cmd::Init { force } => {
+            if path.exists() && !force {
+                return Err(format!(
+                    "{} exists (use --force to overwrite)",
+                    path.display()
+                ));
+            }
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&path, NodeConfig::template()).map_err(|e| e.to_string())?;
+            println!("wrote {}", path.display());
+            Ok(())
+        }
+        Cmd::Token => {
+            let cfg = load(&path)?;
+            std::fs::create_dir_all(&cfg.node.state_dir).map_err(|e| e.to_string())?;
+            let (auth, _) =
+                am_host::auth::TokenFileAuth::open(&cfg.node.state_dir.join("users.toml"))
+                    .map_err(|e| e.to_string())?;
+            for (name, token) in auth.admin_tokens() {
+                println!("{name}\t{token}");
+            }
+            Ok(())
+        }
+        Cmd::Components => {
+            let r = registry();
+            println!("drivers:");
+            for k in r.driver_kinds() {
+                println!(
+                    "  {:<10} {:<16} {}",
+                    k.kind,
+                    format!("{:?}", k.interface),
+                    k.summary
+                );
+            }
+            for (what, kinds) in r.component_kinds() {
+                println!("{what}: {}", kinds.join(", "));
+            }
+            Ok(())
+        }
+        Cmd::Interfaces => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&am_host_iface::platform_info()).unwrap_or_default()
+            );
+            Ok(())
+        }
+        Cmd::Run => daemon(path).await,
+    }
+}
+
+async fn daemon(path: PathBuf) -> Result<(), String> {
+    let cfg = load(&path)?;
+    let api = cfg.api.clone();
+    let mail = cfg.mail.clone();
+    let node = Node::start(cfg, registry(), Some(path.clone()))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let state = am_app_api::AppState::new(
+        node.clone(),
+        std::sync::Arc::new(am_host_iface::platform_info),
+        api.listen,
+        api.allow_remote,
+    );
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        am_app_api::serve(state)
+            .await
+            .map_err(|e| format!("api {}: {e}", api.listen))
+    });
+    if mail.enabled {
+        let (n, d) = (node.clone(), mail.domain.clone());
+        tasks.spawn(async move {
+            am_mail::smtp::serve(n, mail.smtp_listen, d)
+                .await
+                .map_err(|e| format!("smtp {}: {e}", mail.smtp_listen))
+        });
+        let (n, d) = (node.clone(), mail.domain.clone());
+        tasks.spawn(async move {
+            am_mail::imap::serve(n, mail.imap_listen, d)
+                .await
+                .map_err(|e| format!("imap {}: {e}", mail.imap_listen))
+        });
+    }
+    tasks.spawn(watch_config(node.clone(), path.clone()));
+    tracing::info!("management UI: http://{}/", api.listen);
+    let result = tokio::select! {
+        () = stop_signal() => Ok(()),
+        Some(r) = tasks.join_next() => r.map_err(|e| e.to_string()).and_then(|r| r),
+    };
+    tracing::info!("shutting down");
+    node.shutdown();
+    // Give open connections a moment to finish, then drop them. A second Ctrl+C (or
+    // SIGTERM) skips the wait.
+    let drain = async { while tasks.join_next().await.is_some() {} };
+    tokio::select! {
+        () = drain => {}
+        () = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
+            tracing::warn!("connections still open after 3 s; closing them");
+        }
+        () = stop_signal() => {}
+    }
+    tasks.shutdown().await;
+    result
+}
+
+/// Apply edits to the configuration file while running. Polls every two seconds (no
+/// file-system notification dependency, and it copes with editors that replace the file
+/// on save). A file that does not parse is reported and the running configuration kept.
+async fn watch_config(node: Node, path: PathBuf) -> Result<(), String> {
+    let mut last = tokio::fs::read(&path).await.ok();
+    loop {
+        tokio::select! {
+            () = node.stopped() => return Ok(()),
+            () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+        }
+        let Ok(now) = tokio::fs::read(&path).await else {
+            continue; // Missing for a moment while an editor saves; keep the last state.
+        };
+        if last.as_ref() == Some(&now) {
+            continue;
+        }
+        last = Some(now);
+        let cfg = match NodeConfig::load(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("config file changed but was not applied: {e}");
+                continue;
+            }
+        };
+        let r = node.reload_config(cfg);
+        if r.is_empty() {
+            continue;
+        }
+        tracing::info!(applied = ?r.applied, "config file reloaded");
+        if !r.restart_needed.is_empty() {
+            tracing::warn!(changes = ?r.restart_needed, "these config changes need a restart");
+        }
+        for f in &r.failed {
+            tracing::warn!("config change not applied: {f}");
+        }
+    }
+}
+
+/// Resolves on Ctrl+C, or on SIGTERM where there is one (launchd, systemd and
+/// `kill` send it).
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}

@@ -1,0 +1,205 @@
+//! # am-router
+//!
+//! The live router for `am-node`: a `dtn-core` store-carry-forward engine behind the
+//! host's [`Forwarder`](am_host::Forwarder) seam, registered as the forwarder kind `dtn`.
+//!
+//! - Every link the drivers bring up (Ethernet, Wi-Fi, ad-hoc Wi-Fi, BLE, attached
+//!   radios, simulated media) carries the same router frames ([`wire`]).
+//! - Peers find each other with `Ident`, open a contact with `Hello`s that carry a Bloom
+//!   summary of what each side holds (summary-vector anti-entropy), and then offer each
+//!   other, best first, what the other lacks. Every bundle is acknowledged hop by hop, so
+//!   a copy is released only when the next node has it.
+//! - Bundles and cancels are signed with the node key; a node id is the start of its
+//!   public key, so every bundle proves its origin. Bad signatures are dropped.
+//! - Lifetimes are per class, with shorter caps for fan-out (see [`RouterConfig`]).
+//! - Held bundles are kept on disk in the state folder, so a restart loses nothing.
+//!
+//! See `docs/design/live-router.md`.
+
+#![forbid(unsafe_code)]
+
+pub mod router;
+pub mod wire;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use am_host::driver::parse_config;
+use am_host::message::MessageClass;
+use am_host::{Forwarder, HostError, Registry};
+use serde::{Deserialize, Serialize};
+
+pub use router::Router;
+
+/// Forwarding policy for unicast bundles (fan-out always uses its copy budget).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PolicyKind {
+    /// Every peer that lacks a bundle gets a copy. Best for small meshes.
+    #[default]
+    Epidemic,
+    /// Binary spray-and-wait with `copies` tokens.
+    SprayAndWait,
+}
+
+/// `[components.forwarder.config]` for `kind = "dtn"`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RouterConfig {
+    /// Unicast policy.
+    #[serde(default)]
+    pub policy: PolicyKind,
+    /// Initial tokens for `spray-and-wait`.
+    #[serde(default = "d_copies")]
+    pub copies: u16,
+    /// Copy budget of a fan-out (channel, role) bundle among non-members.
+    #[serde(default = "d_fanout")]
+    pub fanout_copies: u16,
+    /// Open channels this node subscribes to (bundles to them are delivered here).
+    #[serde(default)]
+    pub channels: Vec<String>,
+    /// Roles this node receives for (`role` destinations).
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Lifetime caps in seconds per class for unicast, overriding the class defaults
+    /// (never longer than them). Keys are class names (`chat`, `sos`, ...).
+    #[serde(default)]
+    pub lifetime_s: BTreeMap<String, u32>,
+    /// Lifetime caps in seconds per class for fan-out (channel, role, neighbourhood).
+    /// Defaults: chat 6 h, bulletin 24 h, otherwise the class default.
+    #[serde(default)]
+    pub fanout_lifetime_s: BTreeMap<String, u32>,
+    /// Most bundles held for forwarding.
+    #[serde(default = "d_store")]
+    pub store_limit: usize,
+    /// Keep held bundles on disk across restarts.
+    #[serde(default = "yes")]
+    pub persist: bool,
+    /// Seconds between refresh hellos on an open contact.
+    #[serde(default = "d_refresh")]
+    pub hello_refresh_s: u64,
+    /// This node's key holds a responder credential (until credentials exist, the
+    /// operator's say-so): responder classes keep their tier.
+    #[serde(default)]
+    pub credentialed: bool,
+    /// Run as a leaf: send and receive own bundles only, carry nothing for others.
+    #[serde(default)]
+    pub leaf: bool,
+}
+
+const fn d_copies() -> u16 {
+    8
+}
+const fn d_fanout() -> u16 {
+    32
+}
+const fn d_store() -> usize {
+    router::STORE
+}
+const fn d_refresh() -> u64 {
+    30
+}
+const fn yes() -> bool {
+    true
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        toml::from_str("").expect("defaults")
+    }
+}
+
+/// Default fan-out lifetime cap for a class, in seconds (docs/design/fanout-delivery.md).
+#[must_use]
+pub const fn default_fanout_lifetime_s(c: MessageClass) -> u32 {
+    match c {
+        MessageClass::Chat => 6 * 3600,
+        MessageClass::Bulletin => 24 * 3600,
+        other => other.default_lifetime_s(),
+    }
+}
+
+impl RouterConfig {
+    /// Check names and limits.
+    ///
+    /// # Errors
+    /// [`HostError::Config`] naming the problem.
+    pub fn validate(&self) -> Result<(), HostError> {
+        for k in self.lifetime_s.keys().chain(self.fanout_lifetime_s.keys()) {
+            if MessageClass::parse(k).is_none() {
+                return Err(HostError::Config(format!(
+                    "dtn: unknown message class '{k}' in lifetimes"
+                )));
+            }
+        }
+        let n = self.channels.len() + self.roles.len();
+        if n > dtn_core::CHANNELS - 1 {
+            return Err(HostError::Config(format!(
+                "dtn: at most {} channels and roles together (one slot is the neighbourhood)",
+                dtn_core::CHANNELS - 1
+            )));
+        }
+        if self.store_limit == 0 || self.store_limit > router::STORE {
+            return Err(HostError::Config(format!(
+                "dtn: store_limit must be 1 to {}",
+                router::STORE
+            )));
+        }
+        if self.copies == 0 || self.fanout_copies == 0 {
+            return Err(HostError::Config(
+                "dtn: copy budgets must be at least 1".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The lifetime cap for a class, in seconds.
+    #[must_use]
+    pub fn lifetime_cap_s(&self, class: MessageClass, fanout: bool) -> u32 {
+        let (table, default) = if fanout {
+            (&self.fanout_lifetime_s, default_fanout_lifetime_s(class))
+        } else {
+            (&self.lifetime_s, class.default_lifetime_s())
+        };
+        table
+            .get(class.name())
+            .copied()
+            .unwrap_or(default)
+            .min(class.default_lifetime_s())
+    }
+}
+
+/// Register the `dtn` forwarder.
+pub fn register(r: &mut Registry) {
+    r.add_forwarder(
+        "dtn",
+        Arc::new(|c| {
+            let cfg: RouterConfig = parse_config(c.config)?;
+            cfg.validate()?;
+            let key = am_host::identity::load_or_create(&c.state_dir)?;
+            let dir = cfg.persist.then(|| c.state_dir.join("router"));
+            Ok(Box::new(Router::new(key, cfg, dir)?) as Box<dyn Forwarder>)
+        }),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_defaults_and_caps() {
+        let c = RouterConfig::default();
+        assert_eq!(c.policy, PolicyKind::Epidemic);
+        assert_eq!(c.fanout_copies, 32);
+        assert_eq!(c.lifetime_cap_s(MessageClass::Chat, true), 6 * 3600);
+        assert_eq!(c.lifetime_cap_s(MessageClass::Chat, false), 24 * 3600);
+        let c: RouterConfig =
+            toml::from_str("lifetime_s = { chat = 600, sos = 999999999 }").unwrap();
+        assert_eq!(c.lifetime_cap_s(MessageClass::Chat, false), 600);
+        // Never longer than the class allows.
+        assert_eq!(c.lifetime_cap_s(MessageClass::Sos, false), 72 * 3600);
+        let bad: RouterConfig = toml::from_str("lifetime_s = { gossip = 1 }").unwrap();
+        assert!(bad.validate().is_err());
+    }
+}

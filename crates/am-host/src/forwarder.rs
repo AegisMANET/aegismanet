@@ -1,0 +1,287 @@
+//! The routing seam. Like `dtn-core`, a forwarder is sans-IO: the runtime feeds it inputs
+//! and carries out the actions it returns, after checking every transmission against the
+//! link's legal envelope. The live router (`dtn`, a `dtn-core` engine) is in the
+//! `am-router` crate and registers itself like any other component.
+//!
+//! The two builtins exist for testing the host, not as routing proposals:
+//! `local-only` never transmits; `flood-test` floods every link with a hop limit.
+
+use std::collections::{HashSet, VecDeque};
+
+use crate::caps::LinkCapabilities;
+use crate::driver::LinkId;
+use crate::message::{Destination, Flow, Lifecycle, MessageId, MessageRecord};
+use crate::policy::Envelope;
+use crate::profile::ModeProfile;
+use crate::wire::TestBundle;
+
+/// A link as the forwarder sees it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LinkView {
+    /// Id.
+    pub id: LinkId,
+    /// Capabilities reported by the driver.
+    pub caps: LinkCapabilities,
+    /// Current legal envelope.
+    pub envelope: Envelope,
+}
+
+/// What the forwarder can see when it handles an input.
+#[derive(Debug)]
+pub struct ForwarderCtx<'a> {
+    /// This node's id.
+    pub local_node: &'a str,
+    /// Links that are up.
+    pub links: &'a [LinkView],
+    /// Active mode profile (its `routing` table is for the forwarder).
+    pub profile: &'a ModeProfile,
+    /// Now, ms since the Unix epoch.
+    pub now_ms: u64,
+}
+
+/// Inputs to a forwarder.
+#[derive(Debug)]
+pub enum ForwarderInput<'a> {
+    /// A local user submitted a message (already stored, state `Queued`).
+    Submitted(&'a MessageRecord),
+    /// A frame arrived on a link.
+    Frame {
+        /// Link.
+        link: &'a LinkId,
+        /// Bytes.
+        data: &'a [u8],
+    },
+    /// A link came up.
+    LinkUp(&'a LinkId),
+    /// A link went down.
+    LinkDown(&'a LinkId),
+    /// Periodic tick (about once a second).
+    Tick,
+    /// The mode profile changed (also after the policy changed).
+    ProfileChanged,
+    /// The runtime did not send a frame the forwarder asked for: the envelope or the
+    /// policy refused it, it was larger than the MTU, or the link was busy.
+    Refused {
+        /// Link.
+        link: &'a LinkId,
+        /// Why.
+        reason: &'a str,
+    },
+}
+
+/// What a forwarder asks the runtime to do.
+#[derive(Debug, Clone)]
+pub enum Action {
+    /// Send a frame. The runtime drops it if the link's envelope refuses it or, when
+    /// `message` is given, if the policy does not admit that message to the link.
+    Transmit {
+        /// Link.
+        link: LinkId,
+        /// Bytes.
+        frame: Vec<u8>,
+        /// The message the frame carries, for admission and lifecycle.
+        message: Option<Box<MessageRecord>>,
+    },
+    /// Store a message received for this node or one of its groups.
+    Deliver(Box<MessageRecord>),
+    /// Change a stored message's state (for example on a delivery receipt).
+    SetState {
+        /// Message.
+        id: MessageId,
+        /// New state.
+        state: Lifecycle,
+    },
+}
+
+/// A pluggable forwarding strategy.
+pub trait Forwarder: Send {
+    /// Short name.
+    fn kind(&self) -> &'static str;
+
+    /// Handle one input.
+    fn handle(&mut self, ctx: &ForwarderCtx<'_>, input: ForwarderInput<'_>) -> Vec<Action>;
+
+    /// Withdraw a message this node sent (see [`crate::Node::cancel`]).
+    ///
+    /// # Errors
+    /// A reason for the user when the message cannot be cancelled.
+    fn cancel(
+        &mut self,
+        _ctx: &ForwarderCtx<'_>,
+        _rec: &MessageRecord,
+    ) -> Result<Vec<Action>, String> {
+        Err(format!(
+            "the '{}' forwarder cannot cancel messages",
+            self.kind()
+        ))
+    }
+
+    /// The forwarder's state for the management UI. `null` if it has none to show.
+    fn status(&self, _ctx: &ForwarderCtx<'_>) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+}
+
+/// Never transmits. Messages to this node are delivered locally; everything else waits.
+#[derive(Debug, Default)]
+pub struct LocalOnly;
+
+impl Forwarder for LocalOnly {
+    fn kind(&self) -> &'static str {
+        "local-only"
+    }
+
+    fn handle(&mut self, ctx: &ForwarderCtx<'_>, input: ForwarderInput<'_>) -> Vec<Action> {
+        match input {
+            ForwarderInput::Submitted(rec) if rec.is_for_node(ctx.local_node) => {
+                vec![Action::SetState {
+                    id: rec.id,
+                    state: Lifecycle::Delivered,
+                }]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Floods every message to every link, with a hop limit and duplicate suppression.
+/// For testing adapters, drivers and policies end to end. Not a routing proposal.
+#[derive(Debug)]
+pub struct FloodTest {
+    hops: u8,
+    seen: HashSet<MessageId>,
+    order: VecDeque<MessageId>,
+    waiting: Vec<TestBundle>,
+}
+
+const SEEN_CAP: usize = 4096;
+
+impl FloodTest {
+    /// A flooder with the given hop limit.
+    #[must_use]
+    pub fn new(hops: u8) -> Self {
+        Self {
+            hops,
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+            waiting: Vec::new(),
+        }
+    }
+
+    fn remember(&mut self, id: MessageId) -> bool {
+        if !self.seen.insert(id) {
+            return false;
+        }
+        self.order.push_back(id);
+        if self.order.len() > SEEN_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+        true
+    }
+
+    fn to_record(b: &TestBundle, flow: Flow, state: Lifecycle) -> MessageRecord {
+        MessageRecord {
+            id: b.id,
+            seq: 0,
+            flow,
+            source_node: b.source_node.clone(),
+            owner: None,
+            sender_name: b.sender_name.clone(),
+            message: b.message.clone(),
+            created_ms: b.created_ms,
+            updated_ms: b.created_ms,
+            state,
+        }
+    }
+
+    fn send(b: &TestBundle, links: &[LinkView], except: Option<&LinkId>) -> Vec<Action> {
+        let frame = b.encode();
+        let rec = Box::new(Self::to_record(b, Flow::Outbound, Lifecycle::Queued));
+        links
+            .iter()
+            .filter(|l| Some(&l.id) != except && l.envelope.may_transmit)
+            .map(|l| Action::Transmit {
+                link: l.id.clone(),
+                frame: frame.clone(),
+                message: Some(rec.clone()),
+            })
+            .collect()
+    }
+}
+
+impl Default for FloodTest {
+    fn default() -> Self {
+        Self::new(4)
+    }
+}
+
+impl Forwarder for FloodTest {
+    fn kind(&self) -> &'static str {
+        "flood-test"
+    }
+
+    fn handle(&mut self, ctx: &ForwarderCtx<'_>, input: ForwarderInput<'_>) -> Vec<Action> {
+        match input {
+            ForwarderInput::Submitted(rec) => {
+                self.remember(rec.id);
+                if rec.is_for_node(ctx.local_node) {
+                    return vec![Action::SetState {
+                        id: rec.id,
+                        state: Lifecycle::Delivered,
+                    }];
+                }
+                let b = TestBundle {
+                    id: rec.id,
+                    source_node: rec.source_node.clone(),
+                    sender_name: rec.sender_name.clone(),
+                    message: rec.message.clone(),
+                    created_ms: rec.created_ms,
+                    hops_left: self.hops,
+                };
+                let out = Self::send(&b, ctx.links, None);
+                if out.is_empty() {
+                    self.waiting.push(b);
+                }
+                out
+            }
+            ForwarderInput::LinkUp(_) => {
+                let waiting = std::mem::take(&mut self.waiting);
+                let mut out = Vec::new();
+                for b in waiting {
+                    let sent = Self::send(&b, ctx.links, None);
+                    if sent.is_empty() {
+                        self.waiting.push(b);
+                    }
+                    out.extend(sent);
+                }
+                out
+            }
+            ForwarderInput::Frame { link, data } => {
+                let Some(mut b) = TestBundle::decode(data) else {
+                    return Vec::new();
+                };
+                if b.source_node == ctx.local_node || !self.remember(b.id) {
+                    return Vec::new();
+                }
+                let mut out = Vec::new();
+                let for_us = match &b.message.destination {
+                    Destination::Node { id } => id.eq_ignore_ascii_case(ctx.local_node),
+                    _ => true,
+                };
+                if for_us {
+                    let rec = Self::to_record(&b, Flow::Inbound, Lifecycle::Received);
+                    out.push(Action::Deliver(Box::new(rec)));
+                }
+                let unicast_done = for_us && !b.message.destination.is_group();
+                if !unicast_done && b.hops_left > 1 {
+                    b.hops_left -= 1;
+                    out.extend(Self::send(&b, ctx.links, Some(link)));
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+}

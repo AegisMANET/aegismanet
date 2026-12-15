@@ -1,0 +1,1268 @@
+//! The running node: owns the components, carries out forwarder actions behind the
+//! legal envelope, and lets every component be swapped while it runs.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use serde::Serialize;
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use crate::auth::{Authenticator, Principal};
+use crate::config::{ComponentRef, DriverConfig, NodeConfig};
+use crate::driver::{
+    DriverContext, DriverState, DriverStatus, FrameSender, LinkEvent, LinkId, LinkSink,
+};
+use crate::error::HostError;
+use crate::forwarder::{Action, Forwarder, ForwarderCtx, ForwarderInput, LinkView};
+use crate::message::{Flow, Lifecycle, MessageId, MessageRecord, Submission};
+use crate::persons::{PersonAuth, PersonSessions, SignIn, SignedIn};
+use crate::policy::{PolicyContext, PolicyProvider};
+use crate::profile::{ModeProfile, ProfileSet};
+use crate::registry::{ComponentCtx, Registry};
+use crate::store::{MessageStore, Query};
+use crate::util;
+
+/// Something that happened, for push to clients (SSE, IMAP IDLE, the web UI).
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", rename_all = "kebab-case")]
+pub enum NodeEvent {
+    /// A message was stored (submitted or received).
+    Message {
+        /// The record.
+        record: Box<MessageRecord>,
+    },
+    /// A message changed state.
+    MessageState {
+        /// Id.
+        id: MessageId,
+        /// New state.
+        state: Lifecycle,
+    },
+    /// A frame was not sent because the envelope or policy refused it.
+    TransmitRefused {
+        /// Link.
+        link: LinkId,
+        /// Message, if known.
+        id: Option<MessageId>,
+        /// Why.
+        reason: String,
+    },
+    /// A link came up or its envelope changed.
+    Link {
+        /// The link.
+        link: Box<LinkView>,
+    },
+    /// A link went down.
+    LinkDown {
+        /// Link.
+        id: LinkId,
+    },
+    /// A driver's status changed.
+    Driver {
+        /// Instance.
+        name: String,
+        /// Status.
+        status: DriverStatus,
+    },
+    /// Profile, policy, forwarder or operator settings changed.
+    Config,
+}
+
+/// A driver instance as the operator sees it.
+#[derive(Debug, Clone, Serialize)]
+pub struct DriverInfo {
+    /// Configuration.
+    #[serde(flatten)]
+    pub config: DriverConfig,
+    /// Status.
+    pub status: DriverStatus,
+}
+
+/// What [`Node::reload_config`] did.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ReloadReport {
+    /// Changes now in effect.
+    pub applied: Vec<String>,
+    /// Changes recorded that take effect at the next start.
+    pub restart_needed: Vec<String>,
+    /// Changes that could not be applied, with the reason.
+    pub failed: Vec<String>,
+}
+
+impl ReloadReport {
+    /// Nothing differed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.applied.is_empty() && self.restart_needed.is_empty() && self.failed.is_empty()
+    }
+}
+
+/// Node summary.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeStatus {
+    /// Node id (hex).
+    pub node_id: String,
+    /// Display name.
+    pub name: String,
+    /// Daemon version.
+    pub version: &'static str,
+    /// Seconds since start.
+    pub uptime_s: u64,
+    /// Active profile id.
+    pub profile: String,
+    /// Mesh mode.
+    pub mesh_mode: crate::profile::MeshMode,
+    /// Component kinds in use.
+    pub components: BTreeMap<&'static str, String>,
+    /// Links up.
+    pub links: usize,
+    /// Operator callsign.
+    pub callsign: Option<String>,
+    /// Operator present.
+    pub attended: bool,
+    /// Amateur mode: callsign plus licence declaration on record.
+    pub amateur_mode: bool,
+    /// When the licence was declared.
+    pub licence_declared_ms: Option<u64>,
+    /// The running configuration differs from the config file (changes applied but not
+    /// saved). `None` when the node was started without a file.
+    pub config_unsaved: Option<bool>,
+}
+
+struct LinkEntry {
+    view: LinkView,
+    tx: FrameSender,
+}
+
+struct DriverInstance {
+    cfg: DriverConfig,
+    status: DriverStatus,
+    cancel: Option<CancellationToken>,
+}
+
+struct Inner {
+    node_id: String,
+    registry: Registry,
+    state_dir: PathBuf,
+    config_path: Option<PathBuf>,
+    started_ms: u64,
+    cfg: RwLock<NodeConfig>,
+    profiles: RwLock<ProfileSet>,
+    active: RwLock<Arc<ModeProfile>>,
+    policy: RwLock<Arc<dyn PolicyProvider>>,
+    forwarder: Mutex<Box<dyn Forwarder>>,
+    store: Arc<dyn MessageStore>,
+    auth: Arc<dyn Authenticator>,
+    persons: Arc<PersonSessions>,
+    links: RwLock<BTreeMap<LinkId, LinkEntry>>,
+    drivers: Mutex<BTreeMap<String, DriverInstance>>,
+    link_tx: mpsc::Sender<LinkEvent>,
+    bus: broadcast::Sender<NodeEvent>,
+    cancel: CancellationToken,
+}
+
+/// A running node. Cheap to clone.
+#[derive(Clone)]
+pub struct Node {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Node")
+            .field("id", &self.inner.node_id)
+            .finish_non_exhaustive()
+    }
+}
+
+fn check_licence(p: &ModeProfile, cfg: &NodeConfig) -> Result<(), HostError> {
+    if p.requires_licence && !cfg.operator.licensed() {
+        return Err(HostError::Refused(format!(
+            "profile '{}' needs amateur mode: an operator callsign and a licence declaration",
+            p.id
+        )));
+    }
+    Ok(())
+}
+
+impl Node {
+    /// Build every component from `cfg`, start the configured drivers, and run.
+    /// `config_path` is where [`Node::save_config`] writes.
+    ///
+    /// # Errors
+    /// Configuration errors or a component that cannot be built.
+    pub async fn start(
+        cfg: NodeConfig,
+        registry: Registry,
+        config_path: Option<PathBuf>,
+    ) -> Result<Self, HostError> {
+        cfg.validate()?;
+        let state_dir = cfg.node.state_dir.clone();
+        std::fs::create_dir_all(&state_dir)?;
+        let node_id = util::hex(&crate::identity::load_or_create(&state_dir)?.node_id());
+        let profiles = ProfileSet::load(cfg.mode.profiles_dir.as_deref())?;
+        let active = profiles
+            .get(&cfg.mode.profile)
+            .cloned()
+            .ok_or_else(|| HostError::NotFound(format!("profile '{}'", cfg.mode.profile)))?;
+        check_licence(&active, &cfg)?;
+        fn cc<'a>(dir: &Path, c: &'a ComponentRef) -> ComponentCtx<'a> {
+            ComponentCtx {
+                state_dir: dir.to_path_buf(),
+                config: &c.config,
+            }
+        }
+        let comps = cfg.components.clone();
+        let policy = registry.policy(&comps.policy.kind, &cc(&state_dir, &comps.policy))?;
+        let forwarder =
+            registry.forwarder(&comps.forwarder.kind, &cc(&state_dir, &comps.forwarder))?;
+        let store = registry.store(&comps.store.kind, &cc(&state_dir, &comps.store))?;
+        let local_auth = registry.auth(&comps.auth.kind, &cc(&state_dir, &comps.auth))?;
+        let persons = Arc::new(PersonSessions::new());
+        let auth: Arc<dyn Authenticator> = Arc::new(PersonAuth::new(local_auth, persons.clone()));
+
+        let (link_tx, link_rx) = mpsc::channel(1024);
+        let (bus, _) = broadcast::channel(1024);
+        let drivers = cfg.drivers.clone();
+        let node = Self {
+            inner: Arc::new(Inner {
+                node_id,
+                registry,
+                state_dir,
+                config_path,
+                started_ms: util::now_ms(),
+                cfg: RwLock::new(cfg),
+                profiles: RwLock::new(profiles),
+                active: RwLock::new(Arc::new(active)),
+                policy: RwLock::new(policy),
+                forwarder: Mutex::new(forwarder),
+                store,
+                auth,
+                persons,
+                links: RwLock::new(BTreeMap::new()),
+                drivers: Mutex::new(BTreeMap::new()),
+                link_tx,
+                bus,
+                cancel: CancellationToken::new(),
+            }),
+        };
+        node.spawn_loops(link_rx);
+        for d in drivers {
+            node.install_driver(d);
+        }
+        tracing::info!(node_id = %node.inner.node_id, "node started");
+        Ok(node)
+    }
+
+    fn spawn_loops(&self, mut link_rx: mpsc::Receiver<LinkEvent>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = me.inner.cancel.cancelled() => break,
+                    ev = link_rx.recv() => match ev {
+                        Some(ev) => me.on_link_event(ev),
+                        None => break,
+                    },
+                }
+            }
+        });
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    () = me.inner.cancel.cancelled() => break,
+                    _ = tick.tick() => me.on_tick(),
+                }
+            }
+        });
+    }
+
+    /// Stop drivers and background tasks.
+    pub fn shutdown(&self) {
+        self.inner.cancel.cancel();
+    }
+
+    /// Resolves when the node has been shut down.
+    pub async fn stopped(&self) {
+        self.inner.cancel.cancelled().await;
+    }
+
+    /// This node's id (hex).
+    #[must_use]
+    pub fn node_id(&self) -> &str {
+        &self.inner.node_id
+    }
+
+    /// Persons signed in at this node.
+    #[must_use]
+    pub fn persons(&self) -> Arc<PersonSessions> {
+        self.inner.persons.clone()
+    }
+
+    /// Sign a person in from their archive, checking their credentials against the
+    /// configured `[trust]` roots. Blocks for the archive's key derivation (about a
+    /// second): call it from a blocking task.
+    ///
+    /// # Errors
+    /// Bad `[trust]` configuration, or see [`PersonSessions::sign_in`].
+    pub fn sign_in(&self, req: &SignIn<'_>) -> Result<SignedIn, HostError> {
+        let trust = self.inner.cfg.read().expect("lock").trust.to_config()?;
+        let local: Vec<String> = self
+            .inner
+            .auth
+            .users()
+            .into_iter()
+            .map(|u| u.name)
+            .collect();
+        self.inner.persons.sign_in(req, &trust, &|n| {
+            local.iter().any(|l| l.eq_ignore_ascii_case(n))
+        })
+    }
+
+    /// The authenticator in use.
+    #[must_use]
+    pub fn auth(&self) -> Arc<dyn Authenticator> {
+        self.inner.auth.clone()
+    }
+
+    /// A copy of the current configuration (including run-time changes).
+    #[must_use]
+    pub fn config(&self) -> NodeConfig {
+        self.inner.cfg.read().expect("lock").clone()
+    }
+
+    /// The state directory.
+    #[must_use]
+    pub fn state_dir(&self) -> &Path {
+        &self.inner.state_dir
+    }
+
+    /// Subscribe to node events.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<NodeEvent> {
+        self.inner.bus.subscribe()
+    }
+
+    fn emit(&self, ev: NodeEvent) {
+        let _ = self.inner.bus.send(ev);
+    }
+
+    /// Summary.
+    #[must_use]
+    pub fn status(&self) -> NodeStatus {
+        let config_unsaved = self.config_unsaved();
+        let cfg = self.inner.cfg.read().expect("lock");
+        let active = self.active_profile();
+        NodeStatus {
+            node_id: self.inner.node_id.clone(),
+            name: cfg.node.name.clone(),
+            version: env!("CARGO_PKG_VERSION"),
+            uptime_s: (util::now_ms() - self.inner.started_ms) / 1000,
+            profile: active.id.clone(),
+            mesh_mode: active.mesh_mode,
+            components: BTreeMap::from([
+                ("policy", cfg.components.policy.kind.clone()),
+                ("forwarder", cfg.components.forwarder.kind.clone()),
+                ("store", self.inner.store.kind().to_string()),
+                ("auth", self.inner.auth.kind().to_string()),
+            ]),
+            links: self.inner.links.read().expect("lock").len(),
+            callsign: cfg.operator.callsign.clone(),
+            attended: cfg.operator.attended,
+            amateur_mode: cfg.operator.licensed(),
+            licence_declared_ms: cfg.operator.licence_declared_ms,
+            config_unsaved,
+        }
+    }
+
+    /// Whether the running configuration differs from the config file. A file that is
+    /// missing or does not parse counts as different. `None` without a file.
+    #[must_use]
+    pub fn config_unsaved(&self) -> Option<bool> {
+        let path = self.inner.config_path.as_ref()?;
+        Some(NodeConfig::load(path).map_or(true, |f| f != self.config()))
+    }
+
+    // ---- messages ------------------------------------------------------------------
+
+    /// Submit a message from a local user. Returns the stored record; its state then
+    /// follows the mesh (watch [`Node::subscribe`]).
+    ///
+    /// # Errors
+    /// [`HostError::Refused`] when class rules reject it, or storage failure.
+    pub fn submit(
+        &self,
+        by: &Principal,
+        sub: Submission,
+        sender_name: Option<String>,
+    ) -> Result<MessageRecord, HostError> {
+        let message = sub.normalise(by)?;
+        let now = util::now_ms();
+        let rec = MessageRecord {
+            id: MessageId::random(),
+            seq: 0,
+            flow: Flow::Outbound,
+            source_node: self.inner.node_id.clone(),
+            owner: Some(by.name.clone()),
+            sender_name,
+            message,
+            created_ms: now,
+            updated_ms: now,
+            state: Lifecycle::Queued,
+        };
+        self.inner.store.put(rec.clone())?;
+        let rec = self.inner.store.get(&rec.id).unwrap_or(rec);
+        self.emit(NodeEvent::Message {
+            record: Box::new(rec.clone()),
+        });
+        self.run_forwarder(ForwarderInput::Submitted(&rec));
+        Ok(self.inner.store.get(&rec.id).unwrap_or(rec))
+    }
+
+    /// One message.
+    #[must_use]
+    pub fn message(&self, id: &MessageId) -> Option<MessageRecord> {
+        self.inner.store.get(id)
+    }
+
+    /// Messages matching a query, oldest first.
+    #[must_use]
+    pub fn messages(&self, q: &Query) -> Vec<MessageRecord> {
+        self.inner.store.list(q)
+    }
+
+    // ---- links and forwarding --------------------------------------------------------
+
+    /// Links that are up.
+    #[must_use]
+    pub fn links(&self) -> Vec<LinkView> {
+        self.inner
+            .links
+            .read()
+            .expect("lock")
+            .values()
+            .map(|l| l.view.clone())
+            .collect()
+    }
+
+    fn envelope_for(&self, caps: &crate::caps::LinkCapabilities) -> crate::policy::Envelope {
+        let cfg = self.inner.cfg.read().expect("lock");
+        let profile = self.active_profile();
+        let ctx = PolicyContext {
+            profile: &profile,
+            callsign: cfg.operator.callsign.as_deref().filter(|c| !c.is_empty()),
+            attended: cfg.operator.attended,
+            licence_declared: cfg.operator.licensed(),
+        };
+        let policy = self.inner.policy.read().expect("lock").clone();
+        policy.envelope(&ctx, caps)
+    }
+
+    fn recompute_envelopes(&self) {
+        let ids: Vec<_> = self
+            .inner
+            .links
+            .read()
+            .expect("lock")
+            .keys()
+            .cloned()
+            .collect();
+        for id in ids {
+            let caps = match self.inner.links.read().expect("lock").get(&id) {
+                Some(l) => l.view.caps.clone(),
+                None => continue,
+            };
+            let env = self.envelope_for(&caps);
+            let view = {
+                let mut links = self.inner.links.write().expect("lock");
+                let Some(l) = links.get_mut(&id) else {
+                    continue;
+                };
+                l.view.envelope = env;
+                l.view.clone()
+            };
+            self.emit(NodeEvent::Link {
+                link: Box::new(view),
+            });
+        }
+        self.run_forwarder(ForwarderInput::ProfileChanged);
+    }
+
+    fn on_link_event(&self, ev: LinkEvent) {
+        match ev {
+            LinkEvent::Up { id, caps, tx } => {
+                let envelope = self.envelope_for(&caps);
+                if !envelope.reasons.is_empty() {
+                    tracing::info!(link = %id, reasons = ?envelope.reasons, "link restricted");
+                }
+                let view = LinkView {
+                    id: id.clone(),
+                    caps,
+                    envelope,
+                };
+                self.inner.links.write().expect("lock").insert(
+                    id.clone(),
+                    LinkEntry {
+                        view: view.clone(),
+                        tx,
+                    },
+                );
+                self.emit(NodeEvent::Link {
+                    link: Box::new(view),
+                });
+                self.run_forwarder(ForwarderInput::LinkUp(&id));
+            }
+            LinkEvent::Down { id } => {
+                if self
+                    .inner
+                    .links
+                    .write()
+                    .expect("lock")
+                    .remove(&id)
+                    .is_some()
+                {
+                    self.emit(NodeEvent::LinkDown { id: id.clone() });
+                    self.run_forwarder(ForwarderInput::LinkDown(&id));
+                }
+            }
+            LinkEvent::Frame { id, data } => {
+                let ok = self
+                    .inner
+                    .links
+                    .read()
+                    .expect("lock")
+                    .get(&id)
+                    .is_some_and(|l| l.view.envelope.may_receive);
+                if ok {
+                    self.run_forwarder(ForwarderInput::Frame {
+                        link: &id,
+                        data: &data,
+                    });
+                }
+            }
+            LinkEvent::Status { instance, status } => {
+                if let Some(d) = self.inner.drivers.lock().expect("lock").get_mut(&instance) {
+                    d.status = status.clone();
+                }
+                self.emit(NodeEvent::Driver {
+                    name: instance,
+                    status,
+                });
+            }
+        }
+    }
+
+    fn on_tick(&self) {
+        self.run_forwarder(ForwarderInput::Tick);
+        let now = util::now_ms();
+        let q = Query {
+            flow: Some(Flow::Outbound),
+            ..Query::default()
+        };
+        for r in self.inner.store.list(&q) {
+            if r.state.is_pending() && r.expires_ms() <= now {
+                self.set_state(&r.id, Lifecycle::Expired);
+            }
+        }
+    }
+
+    fn set_state(&self, id: &MessageId, state: Lifecycle) {
+        if let Ok(r) = self
+            .inner
+            .store
+            .set_state(id, state.clone(), util::now_ms())
+        {
+            self.emit(NodeEvent::MessageState { id: r.id, state });
+        }
+    }
+
+    fn with_forwarder<T>(&self, f: impl FnOnce(&mut dyn Forwarder, &ForwarderCtx<'_>) -> T) -> T {
+        let links = self.links();
+        let profile = self.active_profile();
+        let ctx = ForwarderCtx {
+            local_node: &self.inner.node_id,
+            links: &links,
+            profile: &profile,
+            now_ms: util::now_ms(),
+        };
+        let mut fwd = self.inner.forwarder.lock().expect("lock");
+        f(fwd.as_mut(), &ctx)
+    }
+
+    fn run_forwarder(&self, input: ForwarderInput<'_>) {
+        let actions = self.with_forwarder(|f, ctx| f.handle(ctx, input));
+        self.apply(actions);
+    }
+
+    /// Withdraw a message `by` sent from this node: the forwarder drops it and spreads a
+    /// signed cancel, and the message moves to [`Lifecycle::Cancelled`]. Copies already
+    /// delivered cannot be recalled.
+    ///
+    /// # Errors
+    /// No such message, not the sender's, no longer pending, or a forwarder that
+    /// cannot cancel.
+    pub fn cancel(&self, by: &Principal, id: &MessageId) -> Result<MessageRecord, HostError> {
+        let rec = self
+            .inner
+            .store
+            .get(id)
+            .ok_or_else(|| HostError::NotFound(format!("message {id}")))?;
+        if rec.flow != Flow::Outbound || !(by.admin || rec.owner.as_deref() == Some(&by.name)) {
+            return Err(HostError::Refused(
+                "only the sender (or an admin) can cancel a message sent from this node".into(),
+            ));
+        }
+        if !rec.state.is_pending() {
+            return Err(HostError::Refused(format!(
+                "the message is no longer pending ({:?})",
+                rec.state
+            )));
+        }
+        let actions = self
+            .with_forwarder(|f, ctx| f.cancel(ctx, &rec))
+            .map_err(HostError::Refused)?;
+        self.apply(actions);
+        Ok(self.inner.store.get(id).unwrap_or(rec))
+    }
+
+    /// The forwarder's own state, for the management UI (`null` if it shows none).
+    #[must_use]
+    pub fn forwarder_status(&self) -> serde_json::Value {
+        self.with_forwarder(|f, ctx| f.status(ctx))
+    }
+
+    fn apply(&self, actions: Vec<Action>) {
+        let mut sent: HashMap<MessageId, u32> = HashMap::new();
+        let mut refused: Vec<(LinkId, String)> = Vec::new();
+        for a in actions {
+            match a {
+                Action::Transmit {
+                    link,
+                    frame,
+                    message,
+                } => {
+                    let id = message.as_ref().map(|m| m.id);
+                    match self.transmit(&link, frame, message.as_deref()) {
+                        Ok(()) => {
+                            if let Some(id) = id {
+                                *sent.entry(id).or_default() += 1;
+                            }
+                        }
+                        Err(reason) => {
+                            tracing::debug!(%link, %reason, "transmit refused");
+                            refused.push((link.clone(), reason.clone()));
+                            self.emit(NodeEvent::TransmitRefused { link, id, reason });
+                        }
+                    }
+                }
+                Action::Deliver(rec) => {
+                    let id = rec.id;
+                    match self.inner.store.put(*rec) {
+                        Ok(true) => {
+                            if let Some(r) = self.inner.store.get(&id) {
+                                self.emit(NodeEvent::Message {
+                                    record: Box::new(r),
+                                });
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => tracing::warn!(error = %e, "could not store received message"),
+                    }
+                }
+                Action::SetState { id, state } => self.set_state(&id, state),
+            }
+        }
+        for (id, n) in sent {
+            if let Some(r) = self.inner.store.get(&id) {
+                if r.flow == Flow::Outbound && r.state.is_pending() {
+                    let before = if let Lifecycle::Forwarded { links } = r.state {
+                        links
+                    } else {
+                        0
+                    };
+                    self.set_state(&id, Lifecycle::Forwarded { links: before + n });
+                }
+            }
+        }
+        for (link, reason) in refused {
+            self.run_forwarder(ForwarderInput::Refused {
+                link: &link,
+                reason: &reason,
+            });
+        }
+    }
+
+    fn transmit(
+        &self,
+        link: &LinkId,
+        frame: Vec<u8>,
+        msg: Option<&MessageRecord>,
+    ) -> Result<(), String> {
+        let links = self.inner.links.read().expect("lock");
+        let l = links.get(link).ok_or("no such link")?;
+        if !l.view.envelope.may_transmit {
+            return Err(l.view.envelope.reasons.join("; "));
+        }
+        if let Some(m) = msg {
+            self.inner
+                .policy
+                .read()
+                .expect("lock")
+                .admit(&l.view.envelope, m)?;
+        }
+        if frame.len() > l.view.caps.mtu {
+            return Err(format!(
+                "frame of {} bytes exceeds MTU {}",
+                frame.len(),
+                l.view.caps.mtu
+            ));
+        }
+        l.tx.try_send(frame).map_err(|e| format!("link busy: {e}"))
+    }
+
+    // ---- profiles, policy, forwarder, operator ---------------------------------------
+
+    /// The active profile.
+    #[must_use]
+    pub fn active_profile(&self) -> Arc<ModeProfile> {
+        self.inner.active.read().expect("lock").clone()
+    }
+
+    /// Every available profile.
+    #[must_use]
+    pub fn profiles(&self) -> Vec<ModeProfile> {
+        self.inner
+            .profiles
+            .read()
+            .expect("lock")
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Switch profile; every link's envelope is recomputed at once.
+    ///
+    /// # Errors
+    /// Unknown profile, or a licensed profile without a callsign.
+    pub fn set_profile(&self, id: &str) -> Result<(), HostError> {
+        let p = self
+            .inner
+            .profiles
+            .read()
+            .expect("lock")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| HostError::NotFound(format!("profile '{id}'")))?;
+        check_licence(&p, &self.inner.cfg.read().expect("lock"))?;
+        *self.inner.active.write().expect("lock") = Arc::new(p);
+        self.inner.cfg.write().expect("lock").mode.profile = id.to_string();
+        tracing::info!(profile = id, "mode profile changed");
+        self.recompute_envelopes();
+        self.emit(NodeEvent::Config);
+        Ok(())
+    }
+
+    /// Add or replace a profile at run time (not persisted to the profiles directory).
+    ///
+    /// # Errors
+    /// Replacing the active profile with one the operator's licence does not allow.
+    pub fn put_profile(&self, p: ModeProfile) -> Result<(), HostError> {
+        let is_active = self.active_profile().id == p.id;
+        if is_active {
+            check_licence(&p, &self.inner.cfg.read().expect("lock"))?;
+            *self.inner.active.write().expect("lock") = Arc::new(p.clone());
+        }
+        self.inner.profiles.write().expect("lock").insert(p);
+        if is_active {
+            self.recompute_envelopes();
+        }
+        self.emit(NodeEvent::Config);
+        Ok(())
+    }
+
+    /// Swap the policy provider.
+    ///
+    /// # Errors
+    /// Unknown kind or bad configuration.
+    pub fn set_policy(&self, c: ComponentRef) -> Result<(), HostError> {
+        let ctx = ComponentCtx {
+            state_dir: self.inner.state_dir.clone(),
+            config: &c.config,
+        };
+        let p = self.inner.registry.policy(&c.kind, &ctx)?;
+        *self.inner.policy.write().expect("lock") = p;
+        self.inner.cfg.write().expect("lock").components.policy = c;
+        self.recompute_envelopes();
+        self.emit(NodeEvent::Config);
+        Ok(())
+    }
+
+    /// Swap the forwarder. The old forwarder's state (queues, seen sets) is dropped.
+    ///
+    /// # Errors
+    /// Unknown kind or bad configuration.
+    pub fn set_forwarder(&self, c: ComponentRef) -> Result<(), HostError> {
+        let ctx = ComponentCtx {
+            state_dir: self.inner.state_dir.clone(),
+            config: &c.config,
+        };
+        let f = self.inner.registry.forwarder(&c.kind, &ctx)?;
+        *self.inner.forwarder.lock().expect("lock") = f;
+        self.inner.cfg.write().expect("lock").components.forwarder = c;
+        let ids: Vec<_> = self
+            .inner
+            .links
+            .read()
+            .expect("lock")
+            .keys()
+            .cloned()
+            .collect();
+        for id in &ids {
+            self.run_forwarder(ForwarderInput::LinkUp(id));
+        }
+        self.emit(NodeEvent::Config);
+        Ok(())
+    }
+
+    /// Set whether an operator is present; envelopes are recomputed.
+    pub fn set_attended(&self, attended: bool) {
+        self.inner.cfg.write().expect("lock").operator.attended = attended;
+        self.recompute_envelopes();
+        self.emit(NodeEvent::Config);
+    }
+
+    /// Enter amateur mode: record the callsign and the operator's declaration that they
+    /// hold a licence for it, then activate `profile` (normally `licensed`), which must
+    /// be a profile that requires a licence.
+    ///
+    /// # Errors
+    /// No declaration, a bad callsign, or an unknown or unlicensed profile.
+    pub fn enable_amateur(
+        &self,
+        callsign: &str,
+        declared: bool,
+        profile: &str,
+    ) -> Result<(), HostError> {
+        if !declared {
+            return Err(HostError::Refused(format!(
+                "amateur mode needs the licence declaration: {}",
+                crate::config::LICENCE_DECLARATION
+            )));
+        }
+        let call = crate::config::normalise_callsign(callsign)?;
+        let p = self
+            .inner
+            .profiles
+            .read()
+            .expect("lock")
+            .get(profile)
+            .cloned()
+            .ok_or_else(|| HostError::NotFound(format!("profile '{profile}'")))?;
+        if !p.requires_licence {
+            return Err(HostError::Refused(format!(
+                "profile '{profile}' is not an amateur profile"
+            )));
+        }
+        {
+            let mut cfg = self.inner.cfg.write().expect("lock");
+            cfg.operator.callsign = Some(call.clone());
+            cfg.operator.licence_declared_ms = Some(util::now_ms());
+        }
+        tracing::warn!(callsign = %call, "amateur mode enabled on operator self-declaration");
+        self.set_profile(profile)
+    }
+
+    /// Leave amateur mode: clear the declaration (the callsign is kept for next time)
+    /// and, if a licensed profile is active, switch to `fallback` (normally `unlicensed`).
+    ///
+    /// # Errors
+    /// The fallback profile is unknown or itself needs a licence.
+    pub fn disable_amateur(&self, fallback: &str) -> Result<(), HostError> {
+        let fb = self
+            .inner
+            .profiles
+            .read()
+            .expect("lock")
+            .get(fallback)
+            .cloned()
+            .ok_or_else(|| HostError::NotFound(format!("profile '{fallback}'")))?;
+        if fb.requires_licence {
+            return Err(HostError::Refused(format!(
+                "profile '{fallback}' needs a licence"
+            )));
+        }
+        self.inner
+            .cfg
+            .write()
+            .expect("lock")
+            .operator
+            .licence_declared_ms = None;
+        if self.active_profile().requires_licence {
+            self.set_profile(fallback)?;
+        } else {
+            self.recompute_envelopes();
+            self.emit(NodeEvent::Config);
+        }
+        tracing::info!("amateur mode disabled");
+        Ok(())
+    }
+
+    /// Registered component kinds, for the management UI.
+    #[must_use]
+    pub fn component_kinds(&self) -> BTreeMap<&'static str, Vec<&'static str>> {
+        self.inner.registry.component_kinds()
+    }
+
+    /// Write the current configuration (with run-time changes) back to its file.
+    ///
+    /// # Errors
+    /// No file was given at start, or I/O failure.
+    pub fn save_config(&self) -> Result<PathBuf, HostError> {
+        let path = self.inner.config_path.clone().ok_or_else(|| {
+            HostError::Unsupported("node was started without a config file".into())
+        })?;
+        let text =
+            toml::to_string_pretty(&self.config()).map_err(|e| HostError::Config(e.to_string()))?;
+        // Write a sibling file and rename it over the original, so a reader (the config
+        // watcher, an editor) never sees half a file.
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(path)
+    }
+
+    // ---- reloading the configuration file ---------------------------------------------
+
+    /// Apply a configuration that was edited outside the node (normally the config file
+    /// changed on disk), changing only what differs:
+    ///
+    /// - drivers are added, removed, or restarted with their new settings;
+    /// - the policy and forwarder are swapped; the operator section, node name and mode
+    ///   profile take effect at once;
+    /// - the API and mail listeners, the store, the authenticator, the state folder and
+    ///   the profiles folder are recorded but need a restart.
+    ///
+    /// Each change that fails is reported and the rest still apply.
+    pub fn reload_config(&self, new: NodeConfig) -> ReloadReport {
+        let mut r = ReloadReport::default();
+        let old = self.config();
+        let note = |res: Result<(), HostError>, what: String, r: &mut ReloadReport| match res {
+            Ok(()) => r.applied.push(what),
+            Err(e) => r.failed.push(format!("{what}: {e}")),
+        };
+
+        // Sections only a restart can apply: record them so a later save keeps them.
+        {
+            let mut cfg = self.inner.cfg.write().expect("lock");
+            for (changed, what) in [
+                (old.api != new.api, "[api]"),
+                (old.mail != new.mail, "[mail]"),
+                (
+                    old.components.store != new.components.store,
+                    "store component",
+                ),
+                (old.components.auth != new.components.auth, "auth component"),
+                (old.node.state_dir != new.node.state_dir, "node.state_dir"),
+                (
+                    old.mode.profiles_dir != new.mode.profiles_dir,
+                    "mode.profiles_dir",
+                ),
+            ] {
+                if changed {
+                    r.restart_needed.push(what.to_string());
+                }
+            }
+            cfg.api = new.api.clone();
+            cfg.mail = new.mail.clone();
+            cfg.components.store = new.components.store.clone();
+            cfg.components.auth = new.components.auth.clone();
+            cfg.node.state_dir = new.node.state_dir.clone();
+            cfg.mode.profiles_dir = new.mode.profiles_dir.clone();
+            if cfg.node.name != new.node.name {
+                cfg.node.name = new.node.name.clone();
+                r.applied.push("node.name".into());
+            }
+        }
+
+        if old.operator != new.operator {
+            // Refuse an operator change that would leave a licensed profile active
+            // without a licence, unless the same edit also leaves that profile.
+            let target = self
+                .inner
+                .profiles
+                .read()
+                .expect("lock")
+                .get(&new.mode.profile)
+                .cloned();
+            let needs = target.as_ref().map_or_else(
+                || self.active_profile().requires_licence,
+                |p| p.requires_licence,
+            );
+            if needs && !new.operator.licensed() {
+                r.failed.push(
+                    "[operator]: the active profile needs a callsign and licence declaration"
+                        .into(),
+                );
+            } else {
+                self.inner.cfg.write().expect("lock").operator = new.operator.clone();
+                r.applied.push("[operator]".into());
+                self.recompute_envelopes();
+            }
+        }
+        if old.mode.profile != new.mode.profile {
+            note(
+                self.set_profile(&new.mode.profile),
+                format!("mode.profile = {}", new.mode.profile),
+                &mut r,
+            );
+        }
+        if old.components.policy != new.components.policy {
+            note(
+                self.set_policy(new.components.policy.clone()),
+                "policy component".into(),
+                &mut r,
+            );
+        }
+        if old.components.forwarder != new.components.forwarder {
+            note(
+                self.set_forwarder(new.components.forwarder.clone()),
+                "forwarder component".into(),
+                &mut r,
+            );
+        }
+
+        for d in &old.drivers {
+            if !new.drivers.iter().any(|n| n.name == d.name) {
+                note(
+                    self.remove_driver(&d.name),
+                    format!("driver '{}' removed", d.name),
+                    &mut r,
+                );
+            }
+        }
+        for d in &new.drivers {
+            match old.drivers.iter().find(|o| o.name == d.name) {
+                None => note(
+                    self.add_driver(d.clone()),
+                    format!("driver '{}' added", d.name),
+                    &mut r,
+                ),
+                Some(o) if o != d => note(
+                    self.replace_driver(&d.name, d.clone()),
+                    format!("driver '{}' restarted", d.name),
+                    &mut r,
+                ),
+                Some(_) => {}
+            }
+        }
+        self.emit(NodeEvent::Config);
+        r
+    }
+
+    // ---- drivers ---------------------------------------------------------------------
+
+    /// Driver kinds in this build: (kind, interface, summary).
+    #[must_use]
+    pub fn driver_kinds(&self) -> Vec<(&'static str, crate::caps::InterfaceKind, &'static str)> {
+        self.inner
+            .registry
+            .driver_kinds()
+            .map(|k| (k.kind, k.interface, k.summary))
+            .collect()
+    }
+
+    /// Look for attachable devices with every registered detector. Each suggestion
+    /// gets a driver name not yet in use; a device already used by a driver instance
+    /// keeps its suggestion but says so in its note.
+    pub async fn detect_devices(&self) -> Vec<crate::registry::DetectedDevice> {
+        let reg = self.inner.registry.clone();
+        let mut found = tokio::task::spawn_blocking(move || reg.detect())
+            .await
+            .unwrap_or_default();
+        let existing: Vec<DriverConfig> = self.drivers().into_iter().map(|d| d.config).collect();
+        let mut taken: Vec<String> = existing.iter().map(|d| d.name.clone()).collect();
+        for dev in &mut found {
+            let Some(drv) = dev.driver.as_mut() else {
+                continue;
+            };
+            if let Some(user) = existing
+                .iter()
+                .find(|e| e.kind == drv.kind && e.config.get("link") == drv.config.get("link"))
+            {
+                let used = format!("Already used by driver '{}'.", user.name);
+                dev.note = Some(match dev.note.take() {
+                    Some(n) => format!("{used} {n}"),
+                    None => used,
+                });
+            }
+            let base = drv.name.clone();
+            let mut n = 1;
+            while taken.contains(&drv.name) {
+                n += 1;
+                drv.name = format!("{base}-{n}");
+            }
+            taken.push(drv.name.clone());
+        }
+        found
+    }
+
+    /// Driver instances.
+    #[must_use]
+    pub fn drivers(&self) -> Vec<DriverInfo> {
+        self.inner
+            .drivers
+            .lock()
+            .expect("lock")
+            .values()
+            .map(|d| DriverInfo {
+                config: d.cfg.clone(),
+                status: d.status.clone(),
+            })
+            .collect()
+    }
+
+    fn install_driver(&self, cfg: DriverConfig) {
+        let name = cfg.name.clone();
+        let mut inst = DriverInstance {
+            cfg: cfg.clone(),
+            status: DriverStatus::new(DriverState::Stopped, "disabled"),
+            cancel: None,
+        };
+        if cfg.enabled {
+            match self
+                .inner
+                .registry
+                .driver(&cfg.kind)
+                .and_then(|k| (k.factory)(&cfg.config))
+            {
+                Ok(driver) => {
+                    let cancel = self.inner.cancel.child_token();
+                    let ctx = DriverContext {
+                        sink: LinkSink::new(name.clone(), self.inner.link_tx.clone()),
+                        cancel: cancel.clone(),
+                        node_id: util::unhex::<16>(&self.inner.node_id).unwrap_or_default(),
+                    };
+                    inst.status = match driver.start(ctx) {
+                        Ok(()) => {
+                            inst.cancel = Some(cancel);
+                            DriverStatus::new(DriverState::Starting, "")
+                        }
+                        Err(HostError::Unsupported(m)) => {
+                            DriverStatus::new(DriverState::Unsupported, m)
+                        }
+                        Err(e) => DriverStatus::new(DriverState::Failed, e.to_string()),
+                    };
+                }
+                Err(e) => inst.status = DriverStatus::new(DriverState::Failed, e.to_string()),
+            }
+        }
+        if matches!(
+            inst.status.state,
+            DriverState::Failed | DriverState::Unsupported
+        ) {
+            tracing::warn!(driver = %name, detail = %inst.status.detail, "driver not running");
+        }
+        let status = inst.status.clone();
+        self.inner
+            .drivers
+            .lock()
+            .expect("lock")
+            .insert(name.clone(), inst);
+        self.emit(NodeEvent::Driver { name, status });
+    }
+
+    fn stop_driver(&self, name: &str) -> Option<DriverInstance> {
+        let inst = self.inner.drivers.lock().expect("lock").remove(name)?;
+        if let Some(c) = &inst.cancel {
+            c.cancel();
+        }
+        // Drop the instance's links now rather than waiting for its Down events.
+        let prefix = format!("{name}/");
+        let gone: Vec<_> = {
+            let mut links = self.inner.links.write().expect("lock");
+            let ids: Vec<_> = links
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            for id in &ids {
+                links.remove(id);
+            }
+            ids
+        };
+        for id in gone {
+            self.emit(NodeEvent::LinkDown { id: id.clone() });
+            self.run_forwarder(ForwarderInput::LinkDown(&id));
+        }
+        Some(inst)
+    }
+
+    fn sync_driver_config(&self) {
+        let list: Vec<_> = self
+            .inner
+            .drivers
+            .lock()
+            .expect("lock")
+            .values()
+            .map(|d| d.cfg.clone())
+            .collect();
+        self.inner.cfg.write().expect("lock").drivers = list;
+    }
+
+    /// Add and start a driver instance.
+    ///
+    /// # Errors
+    /// Name in use or invalid.
+    pub fn add_driver(&self, cfg: DriverConfig) -> Result<(), HostError> {
+        if cfg.name.is_empty() || cfg.name.contains('/') {
+            return Err(HostError::Config(
+                "driver name must be non-empty without '/'".into(),
+            ));
+        }
+        if self
+            .inner
+            .drivers
+            .lock()
+            .expect("lock")
+            .contains_key(&cfg.name)
+        {
+            return Err(HostError::Conflict(format!("driver '{}' exists", cfg.name)));
+        }
+        self.install_driver(cfg);
+        self.sync_driver_config();
+        self.emit(NodeEvent::Config);
+        Ok(())
+    }
+
+    /// Stop a driver instance and start it again with new settings (possibly a different
+    /// kind), for example to swap a simulated radio for a real one.
+    ///
+    /// # Errors
+    /// No such driver.
+    pub fn replace_driver(&self, name: &str, mut cfg: DriverConfig) -> Result<(), HostError> {
+        self.stop_driver(name)
+            .ok_or_else(|| HostError::NotFound(format!("driver '{name}'")))?;
+        cfg.name = name.to_string();
+        self.install_driver(cfg);
+        self.sync_driver_config();
+        self.emit(NodeEvent::Config);
+        Ok(())
+    }
+
+    /// Stop and remove a driver instance.
+    ///
+    /// # Errors
+    /// No such driver.
+    pub fn remove_driver(&self, name: &str) -> Result<(), HostError> {
+        self.stop_driver(name)
+            .ok_or_else(|| HostError::NotFound(format!("driver '{name}'")))?;
+        self.sync_driver_config();
+        self.emit(NodeEvent::Config);
+        Ok(())
+    }
+}

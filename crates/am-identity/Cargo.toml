@@ -1,0 +1,35 @@
+[package]
+name = "am-identity"
+description = "Person identities: identity ids, handles, identity documents, device certificates, board author certificates, succession, recovery cards and the password-protected identity archive."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+am-types = { workspace = true }
+ed25519-dalek = { workspace = true, features = ["zeroize"] }
+x25519-dalek = { workspace = true, features = ["static_secrets", "zeroize"] }
+blake3 = { version = "1.8", default-features = false }
+hkdf = { version = "0.13", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+# The archive (std only).
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"], optional = true }
+chacha20poly1305 = { workspace = true, features = ["alloc"], optional = true }
+getrandom = { workspace = true, optional = true }
+# Blue Oak Model License 1.0.0, allowed for this crate only (Martin, 2026-12-14).
+minicbor = { version = "2.3", default-features = false, features = ["alloc"], optional = true }
+
+[features]
+default = []
+std = [
+  "am-types/std",
+  "blake3/std",
+  "dep:argon2",
+  "dep:chacha20poly1305",
+  "dep:getrandom",
+  "dep:minicbor",
+  "minicbor/std",
+]

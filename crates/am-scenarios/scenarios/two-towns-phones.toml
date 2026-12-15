@@ -1,0 +1,63 @@
+# two-towns-ham plus phones. Nodes and phones talk over Bluetooth LE / Wi-Fi
+# (the "proximity" carrier): licence-free, so encryption is allowed, but short range.
+# Phones move like everyone else: 49 % in each town and 2 % roaming between them.
+# The handset count is 0 here; experiments set it with --set handsets=... .
+# Proximity link: 50 m (between BLE's ~30 m and Wi-Fi Direct's ~100 m outdoors) at an
+# effective 500 kbit/s. Phones get a 10 % airtime budget as a stand-in for battery.
+# Numbers are illustrative, not measured.
+name = "two-towns-phones"
+duration_s = 86400
+step_s = 2.0
+area_m = [20000.0, 4000.0]
+nodes = 600
+store_bundles = 128
+control_airtime = true
+hello_interval_s = 300.0
+mesh_mode = "emergency"
+amateur_fraction = 0.10
+bridge_fraction = 0.0
+law = "filtered"
+
+[mobility]
+static_fraction = 0.1
+speed_mps = [0.5, 1.5]
+pause_s = [0.0, 600.0]
+groups = [
+  { fraction = 0.49, area_m = [0.0, 0.0, 4000.0, 4000.0] },
+  { fraction = 0.49, area_m = [16000.0, 0.0, 20000.0, 4000.0] },
+]  # the remaining 2 % roam the whole area
+
+[[radios]]                  # LoRa-class, EU 868 MHz SRD, 1 % duty cycle
+carrier = "licence-free"
+range_m = 500.0
+bitrate_bps = 5470
+duty_cycle_permille = 10
+
+[[radios]]                  # 9600 bd packet between licensed stations
+carrier = "amateur"
+range_m = 20000.0
+bitrate_bps = 9600
+
+[[radios]]                  # Bluetooth LE / Wi-Fi Direct; every node and phone
+carrier = "proximity"
+range_m = 50.0
+bitrate_bps = 500000
+handsets = true
+handset_duty_cycle_permille = 100
+
+[traffic]
+msgs_per_hour = 300
+start_s = 0
+end_s = 43200
+mix = [
+  { class = "sos",           protection = "signed-only",      size = 200,  weight = 0.05 },
+  { class = "responder-ops", protection = "bridge-encrypted", size = 1024, weight = 0.15 },
+  { class = "triage",        protection = "end-to-end",       size = 1024, weight = 0.05 },
+  { class = "reunification", protection = "end-to-end",       size = 512,  weight = 0.25 },
+  { class = "chat",          protection = "end-to-end",       size = 256,  weight = 0.40 },
+  { class = "bulletin",      protection = "signed-only",      size = 1024, weight = 0.10 },
+]
+
+[routing]
+kind = "spray-and-focus"
+copies = 8

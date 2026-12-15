@@ -1,0 +1,240 @@
+//! The legal envelope of a link, and admission of a message to a link.
+//!
+//! ```text
+//! envelope = driver capabilities
+//!          ∩ legal rules of the active mode profile (regional tables later: am-regulatory)
+//!          ∩ operator licence (amateur mode: callsign and self-declaration)
+//!          ∩ attended / automatic operation
+//! ```
+//!
+//! The runtime checks every transmission against the envelope before a driver sees it,
+//! whatever the forwarder asked for. Policies are pluggable so a region, a deployment or
+//! an experiment can bring its own; none of them can be bypassed by a driver.
+
+use serde::{Deserialize, Serialize};
+
+use crate::caps::{CarrierClass, Certification, LinkCapabilities};
+use crate::message::{MessageRecord, Protection};
+use crate::profile::ModeProfile;
+
+/// What a link may be used for right now.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Envelope {
+    /// May transmit on this link.
+    pub may_transmit: bool,
+    /// May receive on this link.
+    pub may_receive: bool,
+    /// Encrypted payloads may leave on it.
+    pub allows_encrypted: bool,
+    /// Public broadcasts (bulletins) may leave on it.
+    pub allows_public_broadcast: bool,
+    /// Every transmission must identify the station.
+    pub station_id_required: bool,
+    /// Duty-cycle cap in permille.
+    pub duty_cycle_cap_permille: u16,
+    /// Why anything is restricted, for the operator.
+    pub reasons: Vec<String>,
+}
+
+/// Facts about the operator and the build that the policy needs.
+#[derive(Debug, Clone, Copy)]
+pub struct PolicyContext<'a> {
+    /// Active profile.
+    pub profile: &'a ModeProfile,
+    /// Operator callsign, if any.
+    pub callsign: Option<&'a str>,
+    /// An operator is present (attended operation).
+    pub attended: bool,
+    /// The operator has declared a licence for `callsign` (amateur mode).
+    pub licence_declared: bool,
+}
+
+/// Computes envelopes and admits messages to links.
+pub trait PolicyProvider: Send + Sync {
+    /// Short name.
+    fn kind(&self) -> &'static str;
+
+    /// The envelope for a link with these capabilities.
+    fn envelope(&self, ctx: &PolicyContext<'_>, caps: &LinkCapabilities) -> Envelope;
+
+    /// Whether `msg` may leave on a link with envelope `env`.
+    ///
+    /// # Errors
+    /// The reason it may not.
+    fn admit(&self, env: &Envelope, msg: &MessageRecord) -> Result<(), String> {
+        if !env.may_transmit {
+            return Err("link may not transmit".into());
+        }
+        if msg.message.protection == Protection::Encrypted && !env.allows_encrypted {
+            return Err("encrypted payloads are not allowed on this link".into());
+        }
+        if msg.message.class == crate::message::MessageClass::Bulletin
+            && !env.allows_public_broadcast
+        {
+            return Err("public broadcasts are not allowed on this link".into());
+        }
+        Ok(())
+    }
+}
+
+/// The default policy: the profile's legal table, intersected with capabilities,
+/// licence and attendance. Unknowns take the most restrictive reading.
+#[derive(Debug, Default)]
+pub struct BaselinePolicy;
+
+impl PolicyProvider for BaselinePolicy {
+    fn kind(&self) -> &'static str {
+        "baseline"
+    }
+
+    fn envelope(&self, ctx: &PolicyContext<'_>, caps: &LinkCapabilities) -> Envelope {
+        let rule = ctx.profile.legal_rule(caps.carrier);
+        let mut reasons = Vec::new();
+        let mut tx = caps.direction.can_tx();
+        if !tx {
+            reasons.push("hardware is receive-only".into());
+        }
+        if tx && !rule.permitted {
+            tx = false;
+            reasons.push(format!(
+                "profile '{}' does not permit {} transmission",
+                ctx.profile.id,
+                caps.carrier.key()
+            ));
+        }
+        let amateur =
+            caps.carrier == CarrierClass::Amateur || caps.certification == Certification::Amateur;
+        let needs_licence = rule.requires_licence || amateur;
+        if tx && needs_licence {
+            if ctx.callsign.is_none() {
+                tx = false;
+                reasons.push("amateur transmission needs an operator callsign".into());
+            } else if !ctx.licence_declared {
+                tx = false;
+                reasons.push("amateur mode is off: no licence declaration".into());
+            }
+        }
+        if tx
+            && caps.certification == Certification::Unverified
+            && caps.carrier != CarrierClass::Amateur
+        {
+            tx = false;
+            reasons.push("unverified transmitters may only be used on amateur bands".into());
+        }
+        if tx && amateur && !ctx.attended {
+            // Automatic operation is limited to certain segments (US 47 CFR 97.221);
+            // the segment check needs am-regulatory, so refuse until then.
+            tx = false;
+            reasons.push("unattended amateur operation is not supported yet".into());
+        }
+        if tx && amateur && !caps.station_id {
+            tx = false;
+            reasons.push("driver cannot identify the station on air".into());
+        }
+        let allows_encrypted =
+            rule.allows_encrypted && caps.carrier.permits_encryption() && !amateur;
+        Envelope {
+            may_transmit: tx,
+            may_receive: caps.direction.can_rx(),
+            allows_encrypted,
+            allows_public_broadcast: rule.allows_public_broadcast,
+            station_id_required: amateur,
+            duty_cycle_cap_permille: rule.duty_cycle_cap_permille,
+            reasons,
+        }
+    }
+}
+
+/// Listen-only: nothing transmits. For a listener or witness node, and for testing what
+/// a node hears without putting anything on air.
+#[derive(Debug, Default)]
+pub struct ReceiveOnlyPolicy;
+
+impl PolicyProvider for ReceiveOnlyPolicy {
+    fn kind(&self) -> &'static str {
+        "receive-only"
+    }
+
+    fn envelope(&self, _ctx: &PolicyContext<'_>, caps: &LinkCapabilities) -> Envelope {
+        Envelope {
+            may_transmit: false,
+            may_receive: caps.direction.can_rx(),
+            reasons: vec!["receive-only policy".into()],
+            ..Envelope::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::caps::{Attestation, Direction, InterfaceKind, Tuning};
+    use crate::profile::ProfileSet;
+
+    fn handheld() -> LinkCapabilities {
+        LinkCapabilities {
+            interface: InterfaceKind::AttachedRadio,
+            carrier: CarrierClass::Amateur,
+            direction: Direction::HalfDuplex,
+            tuning: Tuning::Operator,
+            frequencies: vec![],
+            mtu: 256,
+            bitrate_bps: Some(1200),
+            certification: Certification::Amateur,
+            station_id: true,
+            attestation: Attestation::Declared,
+            leaf: false,
+        }
+    }
+
+    fn ctx<'a>(p: &'a ModeProfile, call: Option<&'a str>, build: bool) -> PolicyContext<'a> {
+        PolicyContext {
+            profile: p,
+            callsign: call,
+            attended: true,
+            licence_declared: build,
+        }
+    }
+
+    #[test]
+    fn amateur_needs_profile_callsign_and_build() {
+        let set = ProfileSet::builtin();
+        let free = set.get("unlicensed").unwrap();
+        let ham = set.get("licensed").unwrap();
+        let p = BaselinePolicy;
+        assert!(
+            !p.envelope(&ctx(free, Some("EA4XX"), true), &handheld())
+                .may_transmit
+        );
+        assert!(!p.envelope(&ctx(ham, None, true), &handheld()).may_transmit);
+        assert!(
+            !p.envelope(&ctx(ham, Some("EA4XX"), false), &handheld())
+                .may_transmit
+        );
+        let env = p.envelope(&ctx(ham, Some("EA4XX"), true), &handheld());
+        assert!(env.may_transmit && !env.allows_encrypted && env.station_id_required);
+        let mut away = ctx(ham, Some("EA4XX"), true);
+        away.attended = false;
+        assert!(!p.envelope(&away, &handheld()).may_transmit);
+    }
+
+    #[test]
+    fn lan_open_under_unlicensed() {
+        let set = ProfileSet::builtin();
+        let env = BaselinePolicy.envelope(
+            &ctx(set.get("unlicensed").unwrap(), None, false),
+            &LinkCapabilities::ip_lan(InterfaceKind::Ethernet),
+        );
+        assert!(env.may_transmit && env.allows_encrypted && env.reasons.is_empty());
+    }
+
+    #[test]
+    fn receive_only_never_transmits() {
+        let set = ProfileSet::builtin();
+        let env = ReceiveOnlyPolicy.envelope(
+            &ctx(set.get("unlicensed").unwrap(), None, false),
+            &LinkCapabilities::ip_lan(InterfaceKind::Wifi),
+        );
+        assert!(!env.may_transmit && env.may_receive);
+    }
+}

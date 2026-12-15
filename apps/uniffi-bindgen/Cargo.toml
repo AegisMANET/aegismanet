@@ -1,0 +1,13 @@
+[package]
+name = "uniffi-bindgen"
+description = "UniFFI's bindings generator, pinned to the version am-phone uses. A build tool for the phone apps: it writes the Swift and Kotlin bindings and is never shipped."
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+# Must match the uniffi version in crates/am-phone/Cargo.toml.
+uniffi = { version = "=0.33.0", features = ["cli"] }

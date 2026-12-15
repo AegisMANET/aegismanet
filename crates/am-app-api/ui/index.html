@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AegisMANET node</title>
+<style>
+  :root { color-scheme: light dark; --b: #8884; --accent: #2563eb; }
+  body { font: 15px/1.45 system-ui, sans-serif; margin: 0; }
+  header { display: flex; gap: 1rem; align-items: center; padding: .6rem 1rem; border-bottom: 1px solid var(--b); }
+  header h1 { font-size: 1.05rem; margin: 0; }
+  nav button { background: none; border: 0; padding: .4rem .6rem; cursor: pointer; font: inherit; color: inherit; border-radius: 6px; }
+  nav button.on { background: var(--b); }
+  main { padding: 1rem; max-width: 1100px; }
+  table { border-collapse: collapse; width: 100%; margin: .5rem 0 1rem; }
+  th, td { text-align: left; padding: .3rem .5rem; border-bottom: 1px solid var(--b); vertical-align: top; }
+  th { font-weight: 600; font-size: .85rem; }
+  .muted { opacity: .7; font-size: .85rem; }
+  .ok { color: #16a34a; } .bad { color: #dc2626; } .warn { color: #d97706; }
+  input, select, textarea { font: inherit; padding: .25rem .4rem; }
+  textarea { width: 100%; min-height: 7rem; font-family: ui-monospace, monospace; font-size: .85rem; }
+  button.act { padding: .3rem .7rem; cursor: pointer; }
+  fieldset { border: 1px solid var(--b); border-radius: 8px; margin: 0 0 1rem; }
+  #log { font-family: ui-monospace, monospace; font-size: .8rem; white-space: pre-wrap; max-height: 16rem; overflow: auto; }
+  #toast { position: fixed; bottom: 1rem; right: 1rem; color: #fff; padding: .5rem .8rem; border-radius: 6px; display: none; }
+  #toast.error { background: #dc2626; } #toast.success { background: #16a34a; }
+  .hidden { display: none; }
+  #unsaved { background: #d977061f; border-bottom: 1px solid #d97706; padding: .45rem 1rem; display: flex; gap: .8rem; align-items: center; }
+  #applybar { position: sticky; bottom: 0; background: Canvas; border-top: 2px solid var(--accent); padding: .6rem 1rem; display: flex; gap: .6rem; align-items: center; }
+  #applybar span { flex: 1; font-weight: 600; }
+  /* The id rules above set display, which would beat the plain .hidden class. */
+  #unsaved.hidden, #applybar.hidden { display: none; }
+  tr.removed td { text-decoration: line-through; opacity: .6; }
+  .changed { outline: 2px solid var(--accent); outline-offset: 1px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>AegisMANET node</h1>
+  <span id="who" class="muted"></span>
+  <nav id="tabs"></nav>
+</header>
+<div id="unsaved" class="hidden" role="status">
+  <span>Applied changes are not saved: the node will start without them next time.</span>
+  <button class="act" id="save-now">Save to file</button>
+</div>
+<main>
+  <section id="login">
+    <p>Paste an access token. The first run puts the admin token in <code>users.toml</code> in the node's state folder (<code>am-node token</code> prints it).</p>
+    <input id="tok" type="password" size="52" autocomplete="off"> <button class="act" id="go">Sign in</button>
+  </section>
+  <section id="v-status" class="view hidden"></section>
+  <section id="v-router" class="view hidden"></section>
+  <section id="v-links" class="view hidden"></section>
+  <section id="v-drivers" class="view hidden"></section>
+  <section id="v-mode" class="view hidden"></section>
+  <section id="v-messages" class="view hidden"></section>
+  <section id="v-users" class="view hidden"></section>
+  <section id="v-events" class="view hidden"><div id="log"></div></section>
+</main>
+<div id="applybar" class="hidden">
+  <span>Unapplied changes on this page</span>
+  <button class="act" id="discard">Discard</button>
+  <button class="act" id="apply">Apply</button>
+  <button class="act" id="apply-save">Apply and Save</button>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>

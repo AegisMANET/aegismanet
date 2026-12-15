@@ -1,0 +1,32 @@
+[package]
+name = "am-phone"
+description = "Shared core of the AegisMANET phone app (iOS and Android): the leaf side of the leaf protocol, signed bundles for the live router, the phone's node key and the person identity. Exposed to Swift and Kotlin with UniFFI; Bluetooth, storage and UI stay native."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+# lib: Rust tests and tools. staticlib: the iOS XCFramework. cdylib: Android (JNA) and
+# the bindings generator, which reads the metadata from the built library.
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[dependencies]
+am-leaf = { workspace = true, features = ["std"] }
+am-identity = { workspace = true, features = ["std"] }
+am-crypto = { workspace = true, features = ["std", "suite-default"] }
+am-types = { workspace = true, features = ["std"] }
+getrandom = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+# MPL-2.0 (allowed in deny.toml). Only the scaffolding is linked into the app; the
+# bindings generator is a separate tool outside the workspace (apps/uniffi-bindgen).
+uniffi = { version = "0.33" }
+
+[dev-dependencies]
+am-host = { workspace = true }
+am-host-iface = { workspace = true }
+am-router = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+toml = { workspace = true }

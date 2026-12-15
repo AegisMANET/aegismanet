@@ -1,0 +1,62 @@
+# Running am-node as a service
+
+`am-node` is a per-user daemon: it keeps its state (node id, users and tokens,
+messages) in the user's application data folder and listens on localhost only.
+
+```sh
+am-node init              # writes am-node.toml into the state folder
+am-node token             # prints the admin token for the web UI
+am-node                   # runs; open http://127.0.0.1:8470/
+```
+
+| OS | State folder | Service |
+| --- | --- | --- |
+| macOS | `~/Library/Application Support/AegisMANET` | `launchd/org.aegismanet.node.plist` → `~/Library/LaunchAgents/`, then `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.aegismanet.node.plist` |
+| Linux | `$XDG_STATE_HOME/aegismanet` (`~/.local/state/aegismanet`) | `systemd/am-node.service` → `~/.config/systemd/user/`, then `systemctl --user enable --now am-node` |
+| Windows | `%LOCALAPPDATA%\AegisMANET` | Task Scheduler, "At log on", action `am-node.exe run`. A native Windows service needs the Service Control Manager handshake (the `windows-service` crate, MIT/Apache-2.0); not done yet |
+
+Bluetooth and serial-port access: on macOS the first BLE use prompts for Bluetooth
+permission. The binary embeds an Info.plist with `NSBluetoothAlwaysUsageDescription`
+(`packaging/macos/Info.plist`, linked in by `build.rs`). macOS asks on behalf of the
+*responsible* process: under launchd that is `am-node` itself, but when started from a
+terminal or another app it is that app, and if that app has no Bluetooth usage
+description macOS kills `am-node` (SIGABRT, a TCC crash report) as soon as the `ble`
+driver starts. Terminal.app and iTerm2 are fine; run it as the launchd agent otherwise. On
+Linux add the user to `dialout` (serial); the `ble` driver talks to BlueZ over the system D-Bus, which current BlueZ allows for any local user (older policies want the `bluetooth` group), and the adapter must be powered (`bluetoothctl power on`); on Windows no extra
+setup is expected.
+
+## Installer packages
+
+Building installers is optional and separate from the normal build. Each script
+leaves its package in `target/packages/`.
+
+| Package | Build on | Command | Installs |
+| --- | --- | --- | --- |
+| `.deb` | Debian or Ubuntu, with `cargo install cargo-deb --locked` | `crates/am-node/packaging/linux/build-deb.sh` | `/usr/bin/am-node` and the per-user unit `/usr/lib/systemd/user/am-node.service` |
+| `.dmg` | macOS with Xcode command-line tools | `crates/am-node/packaging/macos/build-dmg.sh` (`--native` for this Mac's architecture only) | A disk image with a universal binary and `install.command`, which copies it to `/usr/local/bin` and loads the launchd agent |
+| `.msix` | Windows with the Windows SDK | `crates\am-node\packaging\windows\build-msix.ps1` (`-Target aarch64-pc-windows-msvc` for Arm) | `am-node.exe` on PATH (app execution alias), a log-on startup task that is off by default, and a firewall rule for UDP 4717 on private networks |
+
+The `Packages` GitHub workflow builds all of them. It runs when started by hand, on
+`v*` tags, and on pull requests that change this folder. It also installs the `.deb`
+and the x64 `.msix` on the runner and runs them.
+
+Signing:
+
+- **macOS.** Set `AM_CODESIGN_IDENTITY` to a Developer ID Application identity, and
+  optionally `AM_NOTARY_PROFILE` to a `notarytool` keychain profile. Without them the
+  binary is only ad-hoc signed, and Gatekeeper blocks it on other Macs.
+- **Windows.** Windows installs only signed MSIX packages, and the certificate subject
+  must match `-Publisher`. Pass `-CertPath` and `-CertPassword` for a real
+  certificate, or `-DevCert` for a self-signed one for local testing. In CI, set the
+  `MSIX_PFX_BASE64` and `MSIX_PFX_PASSWORD` secrets and the `MSIX_PUBLISHER` variable.
+  Without them, CI signs with a throwaway self-signed certificate.
+- **Debian.** The package is not signed. Sign it if it goes into an apt repository.
+
+Packaged behaviour to know about:
+
+- **Windows.** Packaged desktop apps get their `%LOCALAPPDATA%` redirected into the
+  package. The MSIX build therefore keeps its state under
+  `%LOCALAPPDATA%\Packages\AegisMANET.Node_…\LocalCache\Local\AegisMANET`, and
+  uninstalling the package deletes it. The startup task runs `am-node` in a console
+  window. A windowless service needs the native Windows service work above.
+- **Logos.** The MSIX logos in `windows/Assets` are placeholders.

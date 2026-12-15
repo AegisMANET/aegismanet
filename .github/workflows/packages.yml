@@ -1,0 +1,123 @@
+name: Packages
+
+# Optional: builds the am-node installers (.deb, .dmg, .msix). Not part of normal CI.
+# Pull requests that touch the packaging build the Linux .deb only. macOS and Windows
+# runners cost more and run only on demand, on version tags, and on main.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/am-node/packaging/**"
+      - ".github/workflows/packages.yml"
+  push:
+    tags: ["v*"]
+    branches: [main]
+    paths:
+      - "crates/am-node/packaging/**"
+      - ".github/workflows/packages.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  deb:
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - run: cargo install cargo-deb --locked
+      - run: crates/am-node/packaging/linux/build-deb.sh
+      - name: Install and smoke-test
+        run: |
+          sudo apt-get install -y ./target/packages/am-node_*.deb
+          am-node --version
+          am-node init
+          am-node token > /dev/null
+          systemd-analyze verify /usr/lib/systemd/user/am-node.service
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: am-node-deb-${{ runner.arch }}
+          path: target/packages/*.deb
+
+  dmg:
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - run: crates/am-node/packaging/macos/build-dmg.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: am-node-dmg
+          path: target/packages/*.dmg
+
+  msix:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      HAS_CERT: ${{ secrets.MSIX_PFX_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Build (release certificate if configured, else self-signed)
+        shell: pwsh
+        env:
+          MSIX_PFX_BASE64: ${{ secrets.MSIX_PFX_BASE64 }}
+          MSIX_PFX_PASSWORD: ${{ secrets.MSIX_PFX_PASSWORD }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+        run: |
+          $p = @{ Target = "${{ matrix.target }}" }
+          if ($env:MSIX_PFX_BASE64) {
+            $pfx = Join-Path $env:RUNNER_TEMP "msix.pfx"
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:MSIX_PFX_BASE64))
+            $p.CertPath = $pfx
+            $p.CertPassword = $env:MSIX_PFX_PASSWORD
+            $p.Publisher = $env:MSIX_PUBLISHER
+          } else {
+            $p.DevCert = $true
+          }
+          crates/am-node/packaging/windows/build-msix.ps1 @p
+      - name: Install and smoke-test (x64, self-signed build)
+        if: matrix.target == 'x86_64-pc-windows-msvc' && env.HAS_CERT != 'true'
+        shell: pwsh
+        run: |
+          Import-Certificate -FilePath target\packages\am-node-dev.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          Add-AppxPackage -Path (Get-ChildItem target\packages\*.msix).FullName
+          Get-AppxPackage AegisMANET.Node | Format-List Name, Version, InstallLocation
+          & "$env:LOCALAPPDATA\Microsoft\WindowsApps\am-node.exe" --version
+          if ($LASTEXITCODE) { throw "am-node --version failed" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: am-node-msix-${{ matrix.target }}
+          path: |
+            target/packages/*.msix
+            target/packages/*.cer

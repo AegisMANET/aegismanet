@@ -1,0 +1,22 @@
+[package]
+name = "am-trust"
+description = "Level 2 of the trust model: role credentials, chain verification to configured roots, revocation, and device certificates of person keys. no_std, sans-IO."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+am-types = { workspace = true }
+am-identity = { workspace = true }
+am-geo = { workspace = true }
+ed25519-dalek = { workspace = true }
+blake3 = { version = "1.8", default-features = false }
+
+[dev-dependencies]
+am-identity = { workspace = true, features = ["std"] }
+
+[features]
+default = []
+std = ["am-types/std", "am-identity/std"]

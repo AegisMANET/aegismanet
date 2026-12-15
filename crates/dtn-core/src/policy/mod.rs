@@ -1,0 +1,130 @@
+//! Forwarding policies: who gets a copy of what.
+//!
+//! The engine handles everything that is not a routing choice: admission against the
+//! legal envelope, direct delivery to the destination, ordering by tier, and copy
+//! accounting. A policy only answers "should this peer get a copy, and how many
+//! replication tokens should go with it?".
+
+use am_types::{CarrierClass, NodeId, Timestamp};
+
+use crate::bundle::BundleMeta;
+use crate::law::Envelope;
+
+pub mod backbone;
+pub mod encounter;
+pub mod epidemic;
+pub mod law_aware;
+pub mod prophet;
+pub mod spray;
+pub mod spray_focus;
+
+pub use backbone::{Backbone, BackboneGossip, BackboneParams, ExitRoute};
+pub use encounter::{EncounterParams, EncounterWeighted};
+pub use epidemic::Epidemic;
+pub use law_aware::LawAwareProphet;
+pub use prophet::{Prophet, ProphetParams};
+pub use spray::SprayAndWait;
+pub use spray_focus::SprayAndFocus;
+
+/// Context for one forwarding decision.
+#[derive(Debug, Clone, Copy)]
+pub struct Ctx<'a> {
+    /// This node.
+    pub me: NodeId,
+    /// The peer being considered.
+    pub peer: NodeId,
+    /// Legal envelope of the link to the peer.
+    pub env: &'a Envelope,
+    /// Current time.
+    pub now: Timestamp,
+}
+
+/// A policy's verdict for one bundle and one peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forward {
+    /// Do not send.
+    No,
+    /// Send a copy carrying `give` replication tokens
+    /// ([`crate::UNLIMITED_COPIES`] for unlimited replication).
+    Replicate {
+        /// Tokens handed to the peer.
+        give: u16,
+    },
+    /// Move this copy, with all its tokens, to the peer and drop it here once sent
+    /// (single-copy forwarding, as in the focus phase of spray-and-focus).
+    Handoff,
+}
+
+/// A routing scheme plugged into the engine.
+pub trait ForwardingPolicy {
+    /// Routing state exchanged in the hello at contact start.
+    type Gossip: Clone;
+
+    /// Short name for logs and result files.
+    fn name(&self) -> &'static str;
+
+    /// Replication tokens a newly originated bundle starts with.
+    fn initial_copies(&self, _meta: &BundleMeta) -> u16 {
+        crate::UNLIMITED_COPIES
+    }
+
+    /// Routing state to put in the hello, if any.
+    fn gossip(&mut self, _now: Timestamp) -> Option<Self::Gossip> {
+        None
+    }
+
+    /// Encoded size of `gossip` in bytes, for overhead accounting.
+    fn gossip_wire_len(&self, _gossip: &Self::Gossip) -> usize {
+        0
+    }
+
+    /// A link to `peer` opened. `env` is the union of the envelopes of all open links
+    /// to that peer and `before` the union before this link opened (`None` if it is
+    /// the first). Called only when that union changes, so an encounter is counted
+    /// once however many parallel links it uses.
+    fn on_contact_up(
+        &mut self,
+        _peer: NodeId,
+        _env: &Envelope,
+        _before: Option<&Envelope>,
+        _now: Timestamp,
+    ) {
+    }
+
+    /// The peer's hello carried this routing state (first link to the peer only).
+    fn on_gossip(&mut self, _peer: NodeId, _gossip: &Self::Gossip, _now: Timestamp) {}
+
+    /// The last link to `peer` closed.
+    fn on_contact_down(&mut self, _peer: NodeId, _now: Timestamp) {}
+
+    /// Turn this node into a misbehaving one that advertises maximal routing utility
+    /// (simulation of a lying node; policies without utility ignore it).
+    fn overclaim(&mut self) {}
+
+    /// The node's own estimate of how much it moves, in `0..=1` (below 1 when it knows
+    /// it is parked). Policies that do not use it ignore it.
+    fn set_mobility_hint(&mut self, _factor: f32) {}
+
+    /// This node's region (H3 resolution-3 cell index) and whether it is a backbone
+    /// gateway with a working uplink. Policies without backbone routing ignore it.
+    fn set_backbone(&mut self, _region: Option<u64>, _gateway: bool) {}
+
+    /// Exit gateways per region, from the host's catalog (gateways only). Policies
+    /// without backbone routing ignore it.
+    fn set_exits(&mut self, _routes: &[backbone::ExitRoute]) {}
+
+    /// A copy of bundle `id` reached `peer` over `carrier`. Policies that do not need
+    /// to remember what they sent ignore it.
+    fn on_sent(
+        &mut self,
+        _id: &crate::bundle::BundleId,
+        _peer: NodeId,
+        _carrier: CarrierClass,
+        _now: Timestamp,
+    ) {
+    }
+
+    /// Should `peer` get a copy of `meta`? Called only for admissible bundles the peer
+    /// does not already hold and is not the destination of.
+    fn decide(&self, meta: &BundleMeta, ctx: &Ctx<'_>) -> Forward;
+}

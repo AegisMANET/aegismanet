@@ -1,0 +1,287 @@
+//! The `dtn` router end to end: whole nodes over the simulated medium.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use am_host::auth::Principal;
+use am_host::config::{ComponentRef, DriverConfig, NodeConfig};
+use am_host::message::{Destination, Flow, MessageClass, Protection};
+use am_host::store::Query;
+use am_host::{Lifecycle, MessageRecord, Node, Registry, Submission};
+use serde_json::Value;
+
+fn temp_dir() -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "am-router-test-{}",
+        am_host::util::hex(&am_host::util::random_bytes::<8>())
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn sim(name: &str, medium: &str) -> DriverConfig {
+    DriverConfig {
+        name: name.into(),
+        kind: "sim".into(),
+        enabled: true,
+        config: toml::from_str(&format!("medium = '{medium}'")).unwrap(),
+    }
+}
+
+async fn node_in(dir: PathBuf, media: &[&str], router: &str) -> Node {
+    let mut cfg = NodeConfig::default();
+    cfg.node.state_dir = dir;
+    cfg.components.forwarder = ComponentRef {
+        kind: "dtn".into(),
+        config: toml::from_str(router).unwrap(),
+    };
+    cfg.components.store = ComponentRef {
+        kind: "memory".into(),
+        config: toml::Table::new(),
+    };
+    for (i, m) in media.iter().enumerate() {
+        cfg.drivers.push(sim(&format!("air{i}"), m));
+    }
+    let mut r = Registry::with_builtins();
+    am_router::register(&mut r);
+    Node::start(cfg, r, None).await.unwrap()
+}
+
+async fn node(media: &[&str], router: &str) -> Node {
+    node_in(temp_dir(), media, router).await
+}
+
+fn unique(m: &str) -> String {
+    format!(
+        "{m}-{}",
+        am_host::util::hex(&am_host::util::random_bytes::<4>())
+    )
+}
+
+async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..400 {
+        if let Some(v) = f() {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn open_contacts(n: &Node) -> usize {
+    n.forwarder_status()["contacts"]
+        .as_array()
+        .map_or(0, |a| a.iter().filter(|c| c["state"] == "open").count())
+}
+
+fn inbox(n: &Node) -> Vec<MessageRecord> {
+    n.messages(&Query {
+        flow: Some(Flow::Inbound),
+        ..Query::default()
+    })
+}
+
+fn msg(dest: Destination, body: &str) -> Submission {
+    Submission {
+        class: MessageClass::Chat,
+        priority: None,
+        destination: dest,
+        lifetime_s: None,
+        protection: Protection::Signed,
+        content_type: "text/plain".into(),
+        body: body.into(),
+    }
+}
+
+fn to_node(n: &Node, body: &str) -> Submission {
+    msg(
+        Destination::Node {
+            id: n.node_id().into(),
+        },
+        body,
+    )
+}
+
+fn held(n: &Node) -> u64 {
+    n.forwarder_status()["store"]["held"].as_u64().unwrap()
+}
+
+fn status(n: &Node) -> Value {
+    n.forwarder_status()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unicast_between_two_nodes_is_acknowledged() {
+    let m = unique("pair");
+    let a = node(&[&m], "").await;
+    let b = node(&[&m], "").await;
+    until("contacts", || {
+        (open_contacts(&a) == 1 && open_contacts(&b) == 1).then_some(())
+    })
+    .await;
+    let rec = a
+        .submit(&Principal::user("alice"), to_node(&b, "hello b"), None)
+        .unwrap();
+    let got = until("delivery", || inbox(&b).into_iter().next()).await;
+    assert_eq!(got.id, rec.id);
+    assert_eq!(got.message.body, "hello b");
+    assert_eq!(got.source_node, a.node_id());
+    until("delivered state", || {
+        (a.message(&rec.id)?.state == Lifecycle::Delivered).then_some(())
+    })
+    .await;
+    // The delivered copy is released at the sender.
+    until("release", || (held(&a) == 0).then_some(())).await;
+    a.shutdown();
+    b.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_carries_to_a_node_out_of_range() {
+    let (m1, m2) = (unique("west"), unique("east"));
+    let a = node(&[&m1], "").await;
+    let b = node(&[&m1, &m2], "").await;
+    let c = node(&[&m2], "").await;
+    until("b's contacts", || (open_contacts(&b) == 2).then_some(())).await;
+    a.submit(&Principal::user("alice"), to_node(&c, "via b"), None)
+        .unwrap();
+    let got = until("relay", || inbox(&c).into_iter().next()).await;
+    assert_eq!(got.message.body, "via b");
+    assert!(inbox(&b).is_empty(), "the relay must not deliver to itself");
+    for n in [a, b, c] {
+        n.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn store_carry_forward_after_the_sender_leaves() {
+    let m = unique("scf");
+    let a = node(&[&m], "").await;
+    let b = node(&[&m], "").await;
+    // C exists (so it has an id) but is not on the medium yet.
+    let c = node(&[], "").await;
+    until("contacts", || (open_contacts(&a) == 1).then_some(())).await;
+    a.submit(&Principal::user("alice"), to_node(&c, "later"), None)
+        .unwrap();
+    until("b holds it", || (held(&b) == 1).then_some(())).await;
+    a.shutdown();
+    c.add_driver(sim("air", &m)).unwrap();
+    let got = until("late delivery", || inbox(&c).into_iter().next()).await;
+    assert_eq!(got.message.body, "later");
+    b.shutdown();
+    c.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_reaches_members_only_and_keeps_its_copy_budget() {
+    let m = unique("chan");
+    let a = node(&[&m], "").await;
+    let b = node(&[&m], "channels = ['village']").await;
+    let c = node(&[&m], "").await;
+    until("contacts", || (open_contacts(&a) == 2).then_some(())).await;
+    a.submit(
+        &Principal::user("alice"),
+        msg(
+            Destination::Channel {
+                name: "Village".into(),
+            },
+            "water at the school",
+        ),
+        None,
+    )
+    .unwrap();
+    let got = until("member delivery", || inbox(&b).into_iter().next()).await;
+    assert_eq!(got.message.body, "water at the school");
+    // The non-member carries a copy but does not deliver it to its users.
+    until("non-member carries", || (held(&c) == 1).then_some(())).await;
+    assert!(inbox(&c).is_empty());
+    let bundle = &status(&a)["store"]["bundles"][0];
+    assert_eq!(bundle["to"], "channel Village");
+    assert!(
+        bundle["expires_in_s"].as_u64().unwrap() <= 6 * 3600,
+        "fan-out chat lives 6 h"
+    );
+    for n in [a, b, c] {
+        n.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_cancel_stops_a_message_that_has_not_arrived() {
+    let m = unique("cancel");
+    let a = node(&[&m], "").await;
+    let b = node(&[&m], "").await;
+    let c = node(&[], "channels = ['village']").await;
+    until("contacts", || (open_contacts(&a) == 1).then_some(())).await;
+    let rec = a
+        .submit(
+            &Principal::user("alice"),
+            msg(
+                Destination::Channel {
+                    name: "village".into(),
+                },
+                "meet at noon",
+            ),
+            None,
+        )
+        .unwrap();
+    until("b carries it", || (held(&b) == 1).then_some(())).await;
+    // Only the sender may cancel.
+    assert!(a.cancel(&Principal::user("mallory"), &rec.id).is_err());
+    let r = a.cancel(&Principal::user("alice"), &rec.id).unwrap();
+    assert_eq!(r.state, Lifecycle::Cancelled);
+    until("b drops it", || {
+        (held(&b) == 0 && status(&b)["tombstones"].as_array()?.len() == 1).then_some(())
+    })
+    .await;
+    // A member that turns up afterwards never gets it.
+    c.add_driver(sim("air", &m)).unwrap();
+    until("c's contacts", || (open_contacts(&c) == 2).then_some(())).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(inbox(&c).is_empty());
+    assert_eq!(status(&c)["tombstones"].as_array().unwrap().len(), 1);
+    for n in [a, b, c] {
+        n.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn held_messages_survive_a_restart() {
+    let m = unique("restart");
+    let dir = temp_dir();
+    let a = node_in(dir.clone(), &[&m], "").await;
+    let c = node(&[], "").await;
+    a.submit(&Principal::user("alice"), to_node(&c, "kept"), None)
+        .unwrap();
+    assert_eq!(held(&a), 1);
+    let seq = status(&a)["next_seq"].as_u64().unwrap();
+    a.shutdown();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let a = node_in(dir, &[&m], "").await;
+    assert_eq!(held(&a), 1);
+    assert_eq!(status(&a)["next_seq"].as_u64().unwrap(), seq);
+    c.add_driver(sim("air", &m)).unwrap();
+    let got = until("delivery after restart", || inbox(&c).into_iter().next()).await;
+    assert_eq!(got.message.body, "kept");
+    a.shutdown();
+    c.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn area_addressing_is_refused_with_a_reason() {
+    let a = node(&[], "").await;
+    let r = a
+        .submit(
+            &Principal::user("alice"),
+            msg(
+                Destination::Area {
+                    cell: "8539540bfffffff".into(),
+                },
+                "x",
+            ),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(r.state, Lifecycle::Refused { .. }));
+    a.shutdown();
+}

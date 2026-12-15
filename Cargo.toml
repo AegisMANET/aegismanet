@@ -1,0 +1,69 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+# Build tool for the phone app, with its own lock file; never linked into anything.
+exclude = ["apps/uniffi-bindgen"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AegisMANET/aegismanet"
+
+[workspace.dependencies]
+# Third-party (no_std-friendly; default features off)
+heapless = { version = "0.9", default-features = false }
+ed25519-dalek = { version = "3", default-features = false }
+x25519-dalek = { version = "3", default-features = false }
+chacha20poly1305 = { version = "0.11", default-features = false }
+embedded-storage = "0.3"
+defmt = "1"
+log = "0.4"
+serde = { version = "1", default-features = false, features = ["derive"] }
+serde_json = "1"
+toml = "1"
+rayon = "1"
+
+# Host daemon (std only)
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
+tokio-util = "0.7"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4.6", features = ["derive"] }
+getrandom = "0.4"
+base64 = "0.23"
+socket2 = { version = "0.6", features = ["all"] }
+if-addrs = { version = "0.16", features = ["link-local"] }
+tokio-serial = { version = "5.5", default-features = false }
+futures-util = { version = "0.3", default-features = false }
+
+# Internal crates
+am-types = { path = "crates/am-types", version = "0.1.0" }
+am-wire = { path = "crates/am-wire", version = "0.1.0" }
+am-crypto = { path = "crates/am-crypto", version = "0.1.0", default-features = false }
+am-identity = { path = "crates/am-identity", version = "0.1.0" }
+am-geo = { path = "crates/am-geo", version = "0.1.0" }
+am-trust = { path = "crates/am-trust", version = "0.1.0" }
+am-catalog = { path = "crates/am-catalog", version = "0.1.0" }
+am-platform = { path = "crates/am-platform", version = "0.1.0" }
+dtn-core = { path = "crates/dtn-core", version = "0.1.0" }
+am-transport-udp = { path = "crates/am-transport-udp", version = "0.1.0" }
+am-host = { path = "crates/am-host", version = "0.1.0" }
+am-app-api = { path = "crates/am-app-api", version = "0.1.0" }
+am-mail = { path = "crates/am-mail", version = "0.1.0" }
+am-host-iface = { path = "crates/am-host-iface", version = "0.1.0" }
+am-ble = { path = "crates/am-ble", version = "0.1.0" }
+am-leaf = { path = "crates/am-leaf", version = "0.1.0" }
+am-transport-kiss = { path = "crates/am-transport-kiss", version = "0.1.0" }
+am-router = { path = "crates/am-router", version = "0.1.0" }
+disaster-sim = { path = "crates/disaster-sim", version = "0.1.0", default-features = false }
+
+# Argon2id at the archive's default 256 MiB takes many seconds unoptimised; build it
+# optimised in dev and test builds too, so signing in from a debug build stays usable.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

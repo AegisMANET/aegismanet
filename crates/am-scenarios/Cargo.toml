@@ -1,0 +1,12 @@
+[package]
+name = "am-scenarios"
+description = "Reusable disaster scenarios (floods, earthquakes, shelters) for disaster-sim."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+disaster-sim = { workspace = true }
+

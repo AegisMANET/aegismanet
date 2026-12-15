@@ -1,0 +1,15 @@
+[package]
+name = "am-geo"
+description = "Geographic cells for AegisMANET: H3 hexagonal cells for area addresses, credential and board scopes, and Maidenhead locators for display. no_std."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+h3o = { version = "0.11", default-features = false }
+
+[features]
+default = []
+std = []

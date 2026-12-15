@@ -1,0 +1,73 @@
+# Five towns 150 km apart along a valley, each 4 x 4 km, after a regional disaster.
+# Inside a town, people carry LoRa-class nodes (licence-free, 1 % duty cycle) and
+# gather at shelters. Between towns there is no walking traffic; the only radio path is
+# HF between licensed amateurs (NVIS, about 200 km, so neighbouring towns only), which
+# carries no encrypted payloads. A few fixed sites per town kept an internet uplink
+# ("super" nodes): the `internet` radio below, fitted with `per_group`. Set its
+# `per_group` to 0 (or remove the radio) for the no-backbone baseline. Towns are
+# farther apart than an H3 resolution-3 region is wide, so each is its own region.
+# Numbers are illustrative, not measured.
+name = "five-towns-backbone"
+duration_s = 86400
+step_s = 2.0
+area_m = [604000.0, 4000.0]
+nodes = 1000
+store_bundles = 128
+control_airtime = true
+hello_interval_s = 300.0
+mesh_mode = "emergency"
+amateur_fraction = 0.05
+bridge_fraction = 0.0
+law = "filtered"
+
+[mobility]
+static_fraction = 0.1
+speed_mps = [0.5, 1.5]
+pause_s = [0.0, 600.0]
+groups = [
+  { fraction = 0.2, area_m = [0.0, 0.0, 4000.0, 4000.0] },
+  { fraction = 0.2, area_m = [150000.0, 0.0, 154000.0, 4000.0] },
+  { fraction = 0.2, area_m = [300000.0, 0.0, 304000.0, 4000.0] },
+  { fraction = 0.2, area_m = [450000.0, 0.0, 454000.0, 4000.0] },
+  { fraction = 0.2, area_m = [600000.0, 0.0, 604000.0, 4000.0] },
+]
+
+[mobility.hotspots]         # shelters, water points, clinics
+per_group = 4
+radius_m = 150.0
+prob = 0.5
+static_at = true
+
+[[radios]]                  # LoRa-class, EU 868 MHz SRD, 1 % duty cycle
+carrier = "licence-free"
+range_m = 500.0
+bitrate_bps = 5470
+duty_cycle_permille = 10
+
+[[radios]]                  # HF NVIS between licensed stations, 1200 bit/s net
+carrier = "amateur"
+range_m = 200000.0
+bitrate_bps = 1200
+
+[[radios]]                  # surviving internet uplinks at fixed sites
+carrier = "internet"
+range_m = 1.0e7
+bitrate_bps = 1000000
+per_group = 2
+
+[traffic]
+msgs_per_hour = 500
+start_s = 0
+end_s = 43200
+local_fraction = 0.7
+mix = [
+  { class = "sos",           protection = "signed-only",      size = 200,  weight = 0.05 },
+  { class = "responder-ops", protection = "bridge-encrypted", size = 1024, weight = 0.15 },
+  { class = "triage",        protection = "end-to-end",       size = 1024, weight = 0.05 },
+  { class = "reunification", protection = "end-to-end",       size = 512,  weight = 0.25 },
+  { class = "chat",          protection = "end-to-end",       size = 256,  weight = 0.40 },
+  { class = "bulletin",      protection = "signed-only",      size = 1024, weight = 0.10 },
+]
+
+[routing]
+kind = "prophet"

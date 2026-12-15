@@ -1,0 +1,15 @@
+# Per-user unit installed by the am-node .deb package.
+# Enable with: systemctl --user enable --now am-node
+[Unit]
+Description=AegisMANET host daemon
+After=network-online.target bluetooth.target
+
+[Service]
+ExecStart=/usr/bin/am-node run
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

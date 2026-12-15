@@ -1,0 +1,23 @@
+[package]
+name = "am-host-iface"
+description = "Onboard Ethernet, Wi-Fi and Bluetooth LE drivers for the AegisMANET host daemon on macOS, Linux and Windows."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+am-host = { workspace = true }
+am-leaf = { workspace = true, features = ["std"] }
+am-ble = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+socket2 = { workspace = true }
+if-addrs = { workspace = true }
+
+[dev-dependencies]
+toml = { workspace = true }

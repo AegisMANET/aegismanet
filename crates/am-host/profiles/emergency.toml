@@ -1,0 +1,38 @@
+# Declared emergency, licence-free. Same legal limits as `unlicensed`: emergency mode
+# changes message handling (airtime shares, throttling), not what the law allows.
+# Amateur emergency provisions (47 CFR 97.403) belong in a licensed emergency profile.
+id = "emergency"
+title = "Emergency (licence-free)"
+description = "Mesh emergency mode under licence-free limits: SOS and Responder traffic first."
+mesh_mode = "emergency"
+requires_licence = false
+
+[legal.internet]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.telephony]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.licence-free]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.wired]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.proximity]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.amateur]
+permitted = false
+
+[routing]

@@ -1,0 +1,48 @@
+[package]
+name = "am-node"
+description = "AegisMANET host daemon for macOS, Linux and Windows."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "am-node"
+path = "src/main.rs"
+
+[dependencies]
+am-host = { workspace = true }
+am-app-api = { workspace = true }
+am-mail = { workspace = true }
+am-host-iface = { workspace = true }
+am-router = { workspace = true }
+am-transport-kiss = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+default = ["serial"]
+serial = ["am-transport-kiss/serial"]
+
+# Debian package, built by `packaging/linux/build-deb.sh` (needs `cargo install cargo-deb`).
+[package.metadata.deb]
+name = "am-node"
+maintainer = "AegisMANET maintainers <https://github.com/AegisMANET/aegismanet/issues>"
+copyright = "AegisMANET contributors"
+section = "net"
+priority = "optional"
+depends = "$auto"
+extended-description = """\
+Headless AegisMANET node: the node runtime, a localhost web management UI and REST \
+API, and SMTP and IMAP adapters. Runs as a per-user systemd service."""
+assets = [
+    ["target/release/am-node", "usr/bin/", "755"],
+    ["packaging/linux/am-node.service", "usr/lib/systemd/user/am-node.service", "644"],
+    ["../am-host/am-node.example.toml", "usr/share/doc/am-node/examples/am-node.toml", "644"],
+    ["packaging/README.md", "usr/share/doc/am-node/README.md", "644"],
+]

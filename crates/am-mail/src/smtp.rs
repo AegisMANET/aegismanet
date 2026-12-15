@@ -1,0 +1,253 @@
+//! SMTP submission (RFC 6409 subset): EHLO, AUTH PLAIN/LOGIN, MAIL, RCPT, DATA, RSET,
+//! NOOP, QUIT. Each recipient becomes one mesh message.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use am_host::auth::Principal;
+use am_host::message::{Destination, MessageClass, Protection};
+use am_host::{Node, Submission};
+use base64::Engine as _;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::address::{parse_address, parse_mail, payload, MAIL_CONTENT_TYPE};
+
+/// Largest raw message accepted, before the class limit is applied to the text.
+pub const MAX_RAW: usize = 64 * 1024;
+const MAX_RCPT: usize = 16;
+const IDLE: Duration = Duration::from_secs(300);
+
+/// Serve SMTP submission until the node stops.
+///
+/// # Errors
+/// The address cannot be bound.
+pub async fn serve(node: Node, addr: SocketAddr, domain: String) -> std::io::Result<()> {
+    let l = TcpListener::bind(addr).await?;
+    tracing::info!(%addr, "SMTP submission listening");
+    run(node, l, domain).await
+}
+
+/// Serve on an already bound listener until the node stops.
+///
+/// # Errors
+/// Accept failures.
+pub async fn run(node: Node, l: TcpListener, domain: String) -> std::io::Result<()> {
+    loop {
+        tokio::select! {
+            () = node.stopped() => return Ok(()),
+            acc = l.accept() => {
+                let (sock, peer) = acc?;
+                let (node, domain) = (node.clone(), domain.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = session(node, sock, &domain).await {
+                        tracing::debug!(%peer, error = %e, "smtp session ended");
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn b64(s: &str) -> Option<String> {
+    base64::engine::general_purpose::STANDARD
+        .decode(s.trim())
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+}
+
+struct Conn {
+    r: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    w: tokio::net::tcp::OwnedWriteHalf,
+}
+
+impl Conn {
+    async fn line(&mut self) -> std::io::Result<Option<String>> {
+        let mut buf = Vec::new();
+        let n = tokio::time::timeout(IDLE, (&mut self.r).take(4096).read_until(b'\n', &mut buf))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "idle"))??;
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(Some(
+            String::from_utf8_lossy(&buf)
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
+        ))
+    }
+
+    async fn say(&mut self, s: &str) -> std::io::Result<()> {
+        self.w.write_all(s.as_bytes()).await?;
+        self.w.write_all(b"\r\n").await
+    }
+}
+
+use tokio::io::AsyncReadExt as _;
+
+async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<()> {
+    let (r, w) = sock.into_split();
+    let mut c = Conn {
+        r: BufReader::new(r),
+        w,
+    };
+    let name = node.config().node.name;
+    c.say(&format!("220 {name} AegisMANET ESMTP")).await?;
+    let mut user: Option<Principal> = None;
+    let mut from: Option<String> = None;
+    let mut rcpts: Vec<Destination> = Vec::new();
+    let max = MessageClass::ALL
+        .iter()
+        .map(|c| c.max_size())
+        .max()
+        .unwrap_or(4096);
+    while let Some(line) = c.line().await? {
+        let (verb, arg) = line.split_once(' ').unwrap_or((&line, ""));
+        match verb.to_ascii_uppercase().as_str() {
+            "EHLO" => {
+                c.say(&format!("250-{name}\r\n250-SIZE {MAX_RAW}\r\n250-8BITMIME\r\n250-ENHANCEDSTATUSCODES\r\n250-AUTH PLAIN LOGIN\r\n250 HELP")).await?;
+            }
+            "HELO" => c.say(&format!("250 {name}")).await?,
+            "AUTH" => {
+                let (mech, initial) = arg.split_once(' ').unwrap_or((arg, ""));
+                let creds = match mech.to_ascii_uppercase().as_str() {
+                    "PLAIN" => {
+                        let resp = if initial.is_empty() {
+                            c.say("334 ").await?;
+                            c.line().await?.unwrap_or_default()
+                        } else {
+                            initial.to_string()
+                        };
+                        b64(&resp).and_then(|s| {
+                            let mut it = s.split('\0');
+                            let _authz = it.next()?;
+                            Some((it.next()?.to_string(), it.next()?.to_string()))
+                        })
+                    }
+                    "LOGIN" => {
+                        c.say("334 VXNlcm5hbWU6").await?;
+                        let u = c.line().await?.and_then(|l| b64(&l));
+                        c.say("334 UGFzc3dvcmQ6").await?;
+                        let p = c.line().await?.and_then(|l| b64(&l));
+                        u.zip(p)
+                    }
+                    _ => {
+                        c.say("504 5.5.4 unsupported mechanism").await?;
+                        continue;
+                    }
+                };
+                user = creds.and_then(|(u, p)| node.auth().by_password(&u, &p));
+                if user.is_some() {
+                    c.say("235 2.7.0 authenticated").await?;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    c.say("535 5.7.8 bad credentials").await?;
+                }
+            }
+            "MAIL" => {
+                if user.is_none() {
+                    c.say("530 5.7.0 authentication required").await?;
+                } else {
+                    from = Some(arg.to_string());
+                    rcpts.clear();
+                    c.say("250 2.1.0 ok").await?;
+                }
+            }
+            "RCPT" => {
+                let addr = arg
+                    .split_once(':')
+                    .map_or("", |(_, a)| a.split_whitespace().next().unwrap_or(""));
+                if from.is_none() {
+                    c.say("503 5.5.1 MAIL first").await?;
+                } else if rcpts.len() >= MAX_RCPT {
+                    c.say("452 4.5.3 too many recipients").await?;
+                } else if let Some(d) = parse_address(addr, domain) {
+                    rcpts.push(d);
+                    c.say("250 2.1.5 ok").await?;
+                } else {
+                    c.say(&format!("550 5.1.1 not a mesh address (use ...@{domain}, @channel.{domain}, @area.{domain}, @role.{domain})")).await?;
+                }
+            }
+            "DATA" => {
+                let Some(p) = user.clone().filter(|_| !rcpts.is_empty()) else {
+                    c.say("503 5.5.1 RCPT first").await?;
+                    continue;
+                };
+                c.say("354 end with <CRLF>.<CRLF>").await?;
+                let mut raw = String::new();
+                let mut too_big = false;
+                loop {
+                    let Some(l) = c.line().await? else {
+                        return Ok(());
+                    };
+                    if l == "." {
+                        break;
+                    }
+                    let l = l.strip_prefix('.').unwrap_or(&l);
+                    if raw.len() + l.len() > MAX_RAW {
+                        too_big = true;
+                    } else {
+                        raw.push_str(l);
+                        raw.push_str("\r\n");
+                    }
+                }
+                let reply = if too_big {
+                    format!("552 5.3.4 message too large; mesh messages are at most {max} bytes of text")
+                } else {
+                    deliver(&node, &p, &raw, std::mem::take(&mut rcpts))
+                };
+                from = None;
+                c.say(&reply).await?;
+            }
+            "RSET" => {
+                from = None;
+                rcpts.clear();
+                c.say("250 2.0.0 ok").await?;
+            }
+            "NOOP" => c.say("250 2.0.0 ok").await?,
+            "VRFY" => c.say("252 2.5.0 cannot verify").await?,
+            "QUIT" => {
+                c.say("221 2.0.0 bye").await?;
+                return Ok(());
+            }
+            "STARTTLS" => c.say("454 4.7.0 TLS not available yet").await?,
+            _ => c.say("500 5.5.2 unrecognised command").await?,
+        }
+    }
+    Ok(())
+}
+
+fn deliver(node: &Node, p: &Principal, raw: &str, rcpts: Vec<Destination>) -> String {
+    let m = match parse_mail(raw) {
+        Ok(m) => m,
+        Err(e) => return format!("554 5.6.1 {e}"),
+    };
+    let mut ids = Vec::new();
+    for d in rcpts {
+        let protection = m.protection.unwrap_or(if d.is_group() {
+            Protection::Signed
+        } else {
+            Protection::Encrypted
+        });
+        let sub = Submission {
+            class: m.class,
+            priority: None,
+            destination: d,
+            lifetime_s: None,
+            protection,
+            content_type: MAIL_CONTENT_TYPE.into(),
+            body: payload(&m),
+        };
+        match node.submit(p, sub, m.from_name.clone()) {
+            Ok(r) => ids.push(r.id.to_string()),
+            Err(e) if ids.is_empty() => return format!("554 5.7.1 {e}"),
+            Err(e) => {
+                return format!(
+                    "250 2.0.0 queued as {} (later recipients refused: {e})",
+                    ids.join(",")
+                )
+            }
+        }
+    }
+    format!("250 2.0.0 queued as {}", ids.join(","))
+}

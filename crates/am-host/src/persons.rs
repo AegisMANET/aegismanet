@@ -1,0 +1,494 @@
+//! Persons signed in at this node (see `docs/design/person-identity.md`, "Shared
+//! terminals" and "Credentials bind to people").
+//!
+//! A person signs in by handing the node their archive and password (and recovery card,
+//! if the archive needs it). The node opens the archive in memory, has the root certify
+//! a fresh **session device key** for a few hours, and then forgets the root. The session
+//! keeps the identity document, the session key and certificate, the archive key (so
+//! mail wrapped to it can be read) and the person's credential chains. Signing out, or
+//! the session certificate expiring, erases all of it.
+//!
+//! A signed-in person is a [`Principal`] named by their handle, with a random session
+//! secret as their token, so REST, SMTP and IMAP work unchanged. Their responder role
+//! comes from a verified credential chain naming their root key, not from a local flag.
+
+use std::sync::{Mutex, RwLock};
+
+use am_identity::archive::{self, ReadPolicy};
+use am_identity::{
+    recipient_tags, utc_day, ArchiveKey, DeviceFlags, DeviceKey, DeviceSigner, IdentityDoc,
+    RecipientTag, RecoveryCard, TERMINAL_CERT_LIFETIME,
+};
+use am_trust::{Credential, Request, Revocations, Role, TrustConfig};
+use serde::{Deserialize, Serialize};
+
+use crate::auth::{new_token, Authenticator, Principal};
+use crate::error::HostError;
+use crate::util;
+
+/// The person behind a [`Principal`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonRef {
+    /// Identity id, 32 hex digits.
+    pub identity_id: String,
+    /// Person address, `<handle>@user.aegis.mesh`.
+    pub address: String,
+    /// Reference of the session's device certificate, 16 hex digits.
+    pub device: String,
+    /// When the session ends, unix minutes.
+    pub expires_min: u32,
+}
+
+/// How long held mail is matched back: the longest class lifetime is 14 days.
+pub const TAG_DAYS_BACK: u32 = 14;
+
+/// A sign-in request.
+pub struct SignIn<'a> {
+    /// The archive file.
+    pub archive: &'a [u8],
+    /// Its password.
+    pub password: &'a [u8],
+    /// The recovery card code, if the archive needs it.
+    pub card: Option<&'a str>,
+}
+
+/// A successful sign-in.
+#[derive(Debug, Clone, Serialize)]
+pub struct SignedIn {
+    /// Who signed in.
+    pub principal: Principal,
+    /// The session secret: the bearer token, and the password for SMTP and IMAP.
+    pub token: String,
+}
+
+struct Session {
+    token: String,
+    principal: Principal,
+    doc: IdentityDoc,
+    signer: DeviceSigner,
+    // Held so mail wrapped to the archive key can be read during the session.
+    #[allow(dead_code, reason = "read by person mail delivery, which comes next")]
+    archive_key: ArchiveKey,
+    expires: u32,
+}
+
+/// The node's signed-in persons.
+#[derive(Default)]
+pub struct PersonSessions {
+    sessions: RwLock<Vec<Session>>,
+    // Argon2id at 256 MiB per attempt: one sign-in at a time, so a flood of attempts
+    // cannot exhaust memory.
+    gate: Mutex<()>,
+}
+
+impl std::fmt::Debug for PersonSessions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersonSessions")
+            .field("signed_in", &self.sessions.read().expect("lock").len())
+            .finish()
+    }
+}
+
+fn now_min() -> u32 {
+    u32::try_from(util::now_ms() / 60_000).unwrap_or(u32::MAX)
+}
+
+impl PersonSessions {
+    /// No one signed in.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sign a person in from their archive. Blocks for the archive's key derivation
+    /// (about a second); call it off the async runtime.
+    ///
+    /// `taken` says whether a local account already uses a name, so a person cannot
+    /// sign in as, say, `admin`.
+    ///
+    /// # Errors
+    /// [`HostError::Unauthorized`] for a wrong password or card, [`HostError::Refused`]
+    /// for an archive that needs the card or cannot be read, [`HostError::Conflict`] if
+    /// the handle is in use by a local account or another person.
+    pub fn sign_in(
+        &self,
+        req: &SignIn<'_>,
+        trust: &TrustConfig,
+        taken: &dyn Fn(&str) -> bool,
+    ) -> Result<SignedIn, HostError> {
+        self.sign_in_with(req, trust, taken, &ReadPolicy::default(), now_min())
+    }
+
+    fn sign_in_with(
+        &self,
+        req: &SignIn<'_>,
+        trust: &TrustConfig,
+        taken: &dyn Fn(&str) -> bool,
+        policy: &ReadPolicy,
+        now: u32,
+    ) -> Result<SignedIn, HostError> {
+        let card = req
+            .card
+            .map(RecoveryCard::parse)
+            .transpose()
+            .map_err(|_| HostError::Refused("the recovery code is mistyped".into()))?;
+        let contents = {
+            let _one = self.gate.lock().expect("lock");
+            archive::open(req.archive, req.password, card.as_ref(), policy)
+        }
+        .map_err(|e| match e {
+            am_identity::Error::ArchiveLocked => HostError::Unauthorized,
+            am_identity::Error::CardRequired => {
+                HostError::Refused("this archive also needs its recovery card".into())
+            }
+            other => HostError::Refused(format!("archive: {other}")),
+        })?;
+        let doc = contents.identity.clone();
+        if doc.successor().is_some() {
+            return Err(HostError::Refused(
+                "this identity has moved to a successor".into(),
+            ));
+        }
+        let handle = doc.handle().as_str().to_string();
+        if taken(&handle) {
+            return Err(HostError::Conflict(format!(
+                "a local account is named {handle}"
+            )));
+        }
+
+        // A session key for a few hours; the root is dropped (and zeroed) at the end of
+        // this function.
+        let key = DeviceKey::from_seed(&util::random_bytes::<32>());
+        let cert = contents.root.certify_device(
+            &key,
+            now,
+            now.saturating_add(TERMINAL_CERT_LIFETIME),
+            DeviceFlags::SHARED_TERMINAL,
+        );
+        let signer = DeviceSigner::new(key, cert.clone())
+            .map_err(|e| HostError::Refused(format!("session key: {e}")))?;
+
+        let responder = verified_role(
+            &contents.credentials,
+            trust,
+            Role::Responder,
+            doc.root(),
+            now,
+        );
+        let principal = Principal {
+            name: handle.clone(),
+            admin: false,
+            responder,
+            person: Some(PersonRef {
+                identity_id: util::hex(&doc.identity_id().0),
+                address: doc.handle().address(),
+                device: util::hex(&cert.reference().0),
+                expires_min: cert.not_after(),
+            }),
+        };
+        let token = new_token();
+        let session = Session {
+            token: token.clone(),
+            principal: principal.clone(),
+            doc,
+            signer,
+            archive_key: contents.archive_key.clone(),
+            expires: cert.not_after(),
+        };
+        let mut sessions = self.sessions.write().expect("lock");
+        sessions.retain(|s| s.expires >= now);
+        let id = session.doc.identity_id();
+        if sessions
+            .iter()
+            .any(|s| s.principal.name == handle && s.doc.identity_id() != id)
+        {
+            return Err(HostError::Conflict(format!(
+                "another person with handle {handle} is signed in here"
+            )));
+        }
+        // Signing in again replaces the earlier session of the same person.
+        sessions.retain(|s| s.doc.identity_id() != id);
+        sessions.push(session);
+        tracing::info!(person = %handle, "person signed in");
+        Ok(SignedIn { principal, token })
+    }
+
+    /// The person whose session secret this is.
+    #[must_use]
+    pub fn by_token(&self, token: &str) -> Option<Principal> {
+        let now = now_min();
+        let sessions = self.sessions.read().expect("lock");
+        let mut found = None;
+        for s in sessions.iter() {
+            if util::ct_eq(s.token.as_bytes(), token.as_bytes()) && s.expires >= now {
+                found = Some(s.principal.clone());
+            }
+        }
+        found
+    }
+
+    /// Sign out: erase the session. Returns whether there was one.
+    pub fn sign_out(&self, token: &str) -> bool {
+        let mut sessions = self.sessions.write().expect("lock");
+        let before = sessions.len();
+        sessions.retain(|s| !util::ct_eq(s.token.as_bytes(), token.as_bytes()));
+        before != sessions.len()
+    }
+
+    /// Persons signed in now.
+    #[must_use]
+    pub fn signed_in(&self) -> Vec<Principal> {
+        let now = now_min();
+        self.sessions
+            .read()
+            .expect("lock")
+            .iter()
+            .filter(|s| s.expires >= now)
+            .map(|s| s.principal.clone())
+            .collect()
+    }
+
+    /// The signed-in person a recipient tag belongs to, checking each person's tags for
+    /// today and the [`TAG_DAYS_BACK`] days before.
+    #[must_use]
+    pub fn match_tag(&self, tag: &RecipientTag) -> Option<Principal> {
+        let today = utc_day(util::now_ms() / 1000);
+        self.sessions
+            .read()
+            .expect("lock")
+            .iter()
+            .find(|s| recipient_tags(&s.doc.identity_id(), today, TAG_DAYS_BACK).contains(tag))
+            .map(|s| s.principal.clone())
+    }
+
+    /// The session's signer, for statements the person makes through this node.
+    #[must_use]
+    pub fn signer(&self, token: &str) -> Option<DeviceSigner> {
+        self.sessions
+            .read()
+            .expect("lock")
+            .iter()
+            .find(|s| util::ct_eq(s.token.as_bytes(), token.as_bytes()))
+            .map(|s| s.signer.clone())
+    }
+
+    /// The signed-in person's identity document, to hand to someone (QR code, first
+    /// message).
+    #[must_use]
+    pub fn identity_doc(&self, token: &str) -> Option<IdentityDoc> {
+        self.sessions
+            .read()
+            .expect("lock")
+            .iter()
+            .find(|s| util::ct_eq(s.token.as_bytes(), token.as_bytes()))
+            .map(|s| s.doc.clone())
+    }
+}
+
+/// Whether one of the archive's credential chains gives `root` `role` at `now`.
+fn verified_role(
+    chains: &[Vec<u8>],
+    trust: &TrustConfig,
+    role: Role,
+    root: &[u8; 32],
+    now: u32,
+) -> bool {
+    let req = Request {
+        role,
+        cell: None,
+        incident: None,
+        now,
+    };
+    chains.iter().any(|b| {
+        Credential::decode_chain(b)
+            .ok()
+            .and_then(|chain| am_trust::verify_chain(trust, &chain, &req, &Revocations::new()).ok())
+            .is_some_and(|v| &v.subject == root)
+    })
+}
+
+/// An [`Authenticator`] that knows signed-in persons as well as the local accounts of
+/// the configured authenticator.
+pub struct PersonAuth {
+    inner: std::sync::Arc<dyn Authenticator>,
+    persons: std::sync::Arc<PersonSessions>,
+}
+
+impl PersonAuth {
+    /// Wrap `inner`.
+    #[must_use]
+    pub fn new(
+        inner: std::sync::Arc<dyn Authenticator>,
+        persons: std::sync::Arc<PersonSessions>,
+    ) -> Self {
+        Self { inner, persons }
+    }
+}
+
+impl Authenticator for PersonAuth {
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+    fn by_token(&self, token: &str) -> Option<Principal> {
+        self.persons
+            .by_token(token)
+            .or_else(|| self.inner.by_token(token))
+    }
+    fn by_password(&self, user: &str, password: &str) -> Option<Principal> {
+        self.persons
+            .by_token(password)
+            .filter(|p| {
+                p.name.eq_ignore_ascii_case(user)
+                    || p.person
+                        .as_ref()
+                        .is_some_and(|x| x.address.eq_ignore_ascii_case(user))
+            })
+            .or_else(|| self.inner.by_password(user, password))
+    }
+    fn users(&self) -> Vec<Principal> {
+        self.inner.users()
+    }
+    fn add_user(&self, user: Principal) -> Result<String, HostError> {
+        if am_identity::Handle::parse(&user.name).is_ok() {
+            return Err(HostError::Refused(
+                "local account names may not look like person handles (name-NNNNNN)".into(),
+            ));
+        }
+        self.inner.add_user(user)
+    }
+    fn update_user(&self, user: Principal) -> Result<(), HostError> {
+        self.inner.update_user(user)
+    }
+    fn remove_user(&self, name: &str) -> Result<(), HostError> {
+        self.inner.remove_user(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use am_identity::archive::{Contents, KdfParams};
+    use am_identity::RootKey;
+    use am_trust::{CredentialBody, RoleSet, Root};
+
+    const FAST: KdfParams = KdfParams {
+        m_kib: 64,
+        t: 1,
+        p: 1,
+    };
+    const LAX: ReadPolicy = ReadPolicy {
+        min_m_kib: 8,
+        max_m_kib: 1 << 20,
+        min_t: 1,
+        max_t: 64,
+    };
+
+    fn sign_in(
+        p: &PersonSessions,
+        a: &[u8],
+        pw: &[u8],
+        trust: &TrustConfig,
+    ) -> Result<SignedIn, HostError> {
+        let req = SignIn {
+            archive: a,
+            password: pw,
+            card: None,
+        };
+        p.sign_in_with(&req, trust, &|n| n == "admin", &LAX, now_min())
+    }
+
+    #[test]
+    fn archive_sign_in_and_out() {
+        let (c, _) = Contents::create("jane", now_min()).unwrap();
+        let a = archive::seal(&c, b"pw", false, FAST).unwrap();
+        let p = PersonSessions::new();
+        let trust = TrustConfig::default();
+        assert!(matches!(
+            sign_in(&p, &a, b"nope", &trust),
+            Err(HostError::Unauthorized)
+        ));
+        let s = sign_in(&p, &a, b"pw", &trust).unwrap();
+        assert_eq!(s.principal.name, c.identity.handle().as_str());
+        assert!(!s.principal.responder && !s.principal.admin);
+        let person = s.principal.person.clone().unwrap();
+        assert!(person.address.ends_with("@user.aegis.mesh"));
+        assert_eq!(p.by_token(&s.token).unwrap(), s.principal);
+        // The session key acts for the person.
+        let signer = p.signer(&s.token).unwrap();
+        assert_eq!(
+            am_identity::PersonKey::person(&signer),
+            c.identity.identity_id()
+        );
+        let tag = am_identity::recipient_tag(
+            &c.identity.identity_id(),
+            utc_day(util::now_ms() / 1000) - 3,
+        );
+        assert_eq!(p.match_tag(&tag).unwrap().name, s.principal.name);
+        // Signing in again replaces the session.
+        let s2 = sign_in(&p, &a, b"pw", &trust).unwrap();
+        assert!(p.by_token(&s.token).is_none());
+        assert_eq!(p.signed_in().len(), 1);
+        assert!(p.sign_out(&s2.token));
+        assert!(p.by_token(&s2.token).is_none());
+        assert!(p.match_tag(&tag).is_none());
+    }
+
+    #[test]
+    fn responder_role_from_credential() {
+        let (mut c, _) = Contents::create("medic", now_min()).unwrap();
+        let org = RootKey::from_seed(&[42; 32]);
+        let cred = CredentialBody {
+            serial: [1; 8],
+            issuer: org.public(),
+            subject: c.root.public(),
+            subject_x25519: None,
+            roles: RoleSet::of(&[Role::Responder]),
+            incident: None,
+            cells: vec![],
+            not_before: 0,
+            not_after: u32::MAX,
+            depth: 0,
+            org: *b"FIRE",
+        }
+        .sign(|m| am_identity::PersonKey::sign(&org, m))
+        .unwrap();
+        c.credentials.push(Credential::encode_chain(&[cred]));
+        let a = archive::seal(&c, b"pw", false, FAST).unwrap();
+        let p = PersonSessions::new();
+        // No configured root: no role.
+        assert!(
+            !sign_in(&p, &a, b"pw", &TrustConfig::default())
+                .unwrap()
+                .principal
+                .responder
+        );
+        let trust = TrustConfig {
+            roots: vec![Root {
+                key: org.public(),
+                roles: RoleSet::of(&[Role::Responder]),
+            }],
+        };
+        assert!(sign_in(&p, &a, b"pw", &trust).unwrap().principal.responder);
+    }
+
+    #[test]
+    fn auth_wrapper() {
+        let inner = std::sync::Arc::new(crate::auth::TokenFileAuth::in_memory(&[(
+            "admin", "tok", true, false,
+        )]));
+        let persons = std::sync::Arc::new(PersonSessions::new());
+        let auth = PersonAuth::new(inner, persons.clone());
+        let (c, _) = Contents::create("jane", now_min()).unwrap();
+        let a = archive::seal(&c, b"pw", false, FAST).unwrap();
+        let s = sign_in(&persons, &a, b"pw", &TrustConfig::default()).unwrap();
+        let handle = c.identity.handle();
+        assert_eq!(
+            auth.by_password(handle.as_str(), &s.token).unwrap().name,
+            handle.as_str()
+        );
+        assert!(auth.by_password(&handle.address(), &s.token).is_some());
+        assert!(auth.by_password("admin", &s.token).is_none());
+        assert!(auth.by_token("tok").unwrap().admin);
+        assert!(auth.add_user(Principal::user("jane-123456")).is_err());
+    }
+}

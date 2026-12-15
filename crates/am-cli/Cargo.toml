@@ -1,0 +1,14 @@
+[package]
+name = "am-cli"
+description = "Command-line tool for operating and inspecting AegisMANET nodes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+am-types = { workspace = true, features = ["std"] }
+dtn-core = { workspace = true, features = ["std"] }
+am-transport-udp = { workspace = true }
+

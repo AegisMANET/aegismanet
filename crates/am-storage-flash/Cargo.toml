@@ -1,0 +1,22 @@
+[package]
+name = "am-storage-flash"
+description = "am-platform Storage implementation over embedded-storage NOR flash."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+defmt = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+am-platform = { workspace = true }
+embedded-storage = { workspace = true }
+[features]
+default = []
+std = ["am-platform/std"]
+defmt = ["dep:defmt"]
+log = ["dep:log"]
+serde = ["dep:serde"]
+

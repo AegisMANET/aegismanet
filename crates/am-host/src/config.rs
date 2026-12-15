@@ -1,0 +1,453 @@
+//! Daemon configuration (`am-node.toml`).
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::HostError;
+
+/// The whole configuration file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NodeConfig {
+    /// Node identity and storage.
+    #[serde(default)]
+    pub node: NodeSection,
+    /// The operator: licence and presence.
+    #[serde(default)]
+    pub operator: OperatorSection,
+    /// REST API and web management UI.
+    #[serde(default)]
+    pub api: ApiSection,
+    /// SMTP and IMAP adapters.
+    #[serde(default)]
+    pub mail: MailSection,
+    /// Mode profile selection.
+    #[serde(default)]
+    pub mode: ModeSection,
+    /// Swappable components.
+    #[serde(default)]
+    pub components: Components,
+    /// Driver instances.
+    #[serde(default)]
+    pub drivers: Vec<DriverConfig>,
+    /// Credential roots (trust model level 2).
+    #[serde(default)]
+    pub trust: TrustSection,
+}
+
+/// `[trust]`: the deployment's credential roots. Without any, no role credential
+/// verifies, and signed-in persons get only the roles a local account gives them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TrustSection {
+    /// Roots, each scoped by role.
+    #[serde(default)]
+    pub roots: Vec<TrustRoot>,
+}
+
+/// One `[[trust.roots]]` entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TrustRoot {
+    /// Who it is, for people ("Spanish Red Cross").
+    pub name: String,
+    /// Ed25519 public key, 64 hex digits.
+    pub key: String,
+    /// Roles it may issue, by registry name (`responder`, `reunif.desk`, ...).
+    pub roles: Vec<String>,
+}
+
+impl TrustSection {
+    /// The roots as `am-trust` takes them.
+    ///
+    /// # Errors
+    /// A key that is not 64 hex digits, or an unknown role name.
+    pub fn to_config(&self) -> Result<am_trust::TrustConfig, crate::HostError> {
+        let mut roots = Vec::with_capacity(self.roots.len());
+        for r in &self.roots {
+            let key = crate::util::unhex::<32>(&r.key).ok_or_else(|| {
+                crate::HostError::Config(format!("trust root {}: key is not 64 hex digits", r.name))
+            })?;
+            let mut roles = am_trust::RoleSet::EMPTY;
+            for name in &r.roles {
+                let role = am_types::Role::ALL
+                    .into_iter()
+                    .find(|x| x.name() == name)
+                    .ok_or_else(|| {
+                        crate::HostError::Config(format!(
+                            "trust root {}: unknown role '{name}'",
+                            r.name
+                        ))
+                    })?;
+                roles = am_trust::RoleSet(roles.0 | am_trust::RoleSet::of(&[role]).0);
+            }
+            roots.push(am_trust::Root { key, roles });
+        }
+        Ok(am_trust::TrustConfig { roots })
+    }
+}
+
+/// `[node]`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NodeSection {
+    /// Display name.
+    #[serde(default = "default_name")]
+    pub name: String,
+    /// Where identity, users and messages live.
+    #[serde(default = "default_state_dir")]
+    pub state_dir: PathBuf,
+}
+
+impl Default for NodeSection {
+    fn default() -> Self {
+        Self {
+            name: default_name(),
+            state_dir: default_state_dir(),
+        }
+    }
+}
+
+fn default_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "aegismanet-node".into())
+}
+
+/// The per-user state directory for this platform.
+#[must_use]
+pub fn default_state_dir() -> PathBuf {
+    let home = || {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    if cfg!(target_os = "macos") {
+        home().join("Library/Application Support/AegisMANET")
+    } else if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map_or_else(|| PathBuf::from("."), PathBuf::from)
+            .join("AegisMANET")
+    } else {
+        std::env::var_os("XDG_STATE_HOME")
+            .map_or_else(|| home().join(".local/state"), PathBuf::from)
+            .join("aegismanet")
+    }
+}
+
+/// `[operator]`
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorSection {
+    /// Amateur callsign, if the operator holds a licence.
+    #[serde(default)]
+    pub callsign: Option<String>,
+    /// When the operator declared that they hold a licence for `callsign` (ms since the
+    /// Unix epoch). Amateur mode needs both; changing the callsign clears it.
+    #[serde(default)]
+    pub licence_declared_ms: Option<u64>,
+    /// An operator is present. Amateur transmission needs it until automatic-operation
+    /// segments are modelled.
+    #[serde(default)]
+    pub attended: bool,
+}
+
+impl OperatorSection {
+    /// Amateur mode is available: a callsign and a self-declaration of licence.
+    #[must_use]
+    pub fn licensed(&self) -> bool {
+        self.callsign.as_deref().is_some_and(|c| !c.is_empty())
+            && self.licence_declared_ms.is_some()
+    }
+}
+
+/// The statement an operator accepts to enable amateur mode.
+pub const LICENCE_DECLARATION: &str = "I hold a valid amateur radio licence for this callsign. I will operate this station only within the privileges of that licence and the rules of the country where it transmits, and I am responsible for its transmissions.";
+
+/// Normalise and check a callsign: 3-10 characters of A-Z, 0-9 and '/', with a digit.
+///
+/// # Errors
+/// [`HostError::Refused`] for anything that cannot be a callsign.
+pub fn normalise_callsign(c: &str) -> Result<String, HostError> {
+    let c = c.trim().to_ascii_uppercase();
+    let ok = (3..=10).contains(&c.len())
+        && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '/')
+        && c.chars().any(|ch| ch.is_ascii_digit());
+    if ok {
+        Ok(c)
+    } else {
+        Err(HostError::Refused(format!("'{c}' is not a valid callsign")))
+    }
+}
+
+/// `[api]`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ApiSection {
+    /// Listen address.
+    #[serde(default = "default_api")]
+    pub listen: SocketAddr,
+    /// Permit a non-loopback listen address. There is no TLS yet, so this exposes
+    /// tokens to the LAN; for lab use only.
+    #[serde(default)]
+    pub allow_remote: bool,
+}
+
+impl Default for ApiSection {
+    fn default() -> Self {
+        Self {
+            listen: default_api(),
+            allow_remote: false,
+        }
+    }
+}
+
+fn default_api() -> SocketAddr {
+    ([127, 0, 0, 1], 8470).into()
+}
+
+/// `[mail]`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MailSection {
+    /// Run the SMTP and IMAP adapters.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// SMTP submission listen address.
+    #[serde(default = "default_smtp")]
+    pub smtp_listen: SocketAddr,
+    /// IMAP listen address.
+    #[serde(default = "default_imap")]
+    pub imap_listen: SocketAddr,
+    /// Mail domain for mesh addresses.
+    #[serde(default = "default_domain")]
+    pub domain: String,
+}
+
+impl Default for MailSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            smtp_listen: default_smtp(),
+            imap_listen: default_imap(),
+            domain: default_domain(),
+        }
+    }
+}
+
+const fn yes() -> bool {
+    true
+}
+fn default_smtp() -> SocketAddr {
+    ([127, 0, 0, 1], 2525).into()
+}
+fn default_imap() -> SocketAddr {
+    ([127, 0, 0, 1], 1143).into()
+}
+fn default_domain() -> String {
+    "aegis.mesh".into()
+}
+
+/// `[mode]`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModeSection {
+    /// Active profile id.
+    #[serde(default = "default_profile")]
+    pub profile: String,
+    /// Extra or overriding profiles (`*.toml`).
+    #[serde(default)]
+    pub profiles_dir: Option<PathBuf>,
+}
+
+impl Default for ModeSection {
+    fn default() -> Self {
+        Self {
+            profile: default_profile(),
+            profiles_dir: None,
+        }
+    }
+}
+
+fn default_profile() -> String {
+    "unlicensed".into()
+}
+
+/// A component choice: kind plus its own config table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentRef {
+    /// Registered kind.
+    pub kind: String,
+    /// Kind-specific settings.
+    #[serde(default)]
+    pub config: toml::Table,
+}
+
+impl ComponentRef {
+    fn of(kind: &str) -> Self {
+        Self {
+            kind: kind.into(),
+            config: toml::Table::new(),
+        }
+    }
+}
+
+/// `[components]`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Components {
+    /// Legal envelope policy.
+    #[serde(default = "policy_default")]
+    pub policy: ComponentRef,
+    /// Routing seam.
+    #[serde(default = "forwarder_default")]
+    pub forwarder: ComponentRef,
+    /// Message store.
+    #[serde(default = "store_default")]
+    pub store: ComponentRef,
+    /// Authenticator.
+    #[serde(default = "auth_default")]
+    pub auth: ComponentRef,
+}
+
+impl Default for Components {
+    fn default() -> Self {
+        Self {
+            policy: policy_default(),
+            forwarder: forwarder_default(),
+            store: store_default(),
+            auth: auth_default(),
+        }
+    }
+}
+
+fn policy_default() -> ComponentRef {
+    ComponentRef::of("baseline")
+}
+fn forwarder_default() -> ComponentRef {
+    ComponentRef::of("local-only")
+}
+fn store_default() -> ComponentRef {
+    ComponentRef::of("file")
+}
+fn auth_default() -> ComponentRef {
+    ComponentRef::of("token-file")
+}
+
+/// `[[drivers]]`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DriverConfig {
+    /// Instance name, unique in the node; prefixes its link ids.
+    pub name: String,
+    /// Registered driver kind.
+    pub kind: String,
+    /// Start it.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Kind-specific settings.
+    #[serde(default)]
+    pub config: toml::Table,
+}
+
+impl NodeConfig {
+    /// Load and validate a configuration file.
+    ///
+    /// # Errors
+    /// I/O, parse or validation errors.
+    pub fn load(path: &Path) -> Result<Self, HostError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| HostError::Config(format!("{}: {e}", path.display())))?;
+        let cfg: Self = toml::from_str(&text)
+            .map_err(|e| HostError::Config(format!("{}: {e}", path.display())))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Check rules that serde cannot.
+    ///
+    /// # Errors
+    /// [`HostError::Config`].
+    pub fn validate(&self) -> Result<(), HostError> {
+        let lan = [
+            ("api.listen", self.api.listen, self.api.allow_remote),
+            (
+                "mail.smtp_listen",
+                self.mail.smtp_listen,
+                self.api.allow_remote,
+            ),
+            (
+                "mail.imap_listen",
+                self.mail.imap_listen,
+                self.api.allow_remote,
+            ),
+        ];
+        for (field, addr, allowed) in lan {
+            if !addr.ip().is_loopback() && !allowed {
+                return Err(HostError::Config(format!(
+                    "{field} = {addr} is not a loopback address. There is no TLS yet; set api.allow_remote = true only on a trusted lab network"
+                )));
+            }
+        }
+        let mut names = std::collections::HashSet::new();
+        for d in &self.drivers {
+            if d.name.is_empty() || d.name.contains('/') {
+                return Err(HostError::Config(format!(
+                    "driver name '{}' must be non-empty without '/'",
+                    d.name
+                )));
+            }
+            if !names.insert(&d.name) {
+                return Err(HostError::Config(format!(
+                    "driver name '{}' is used twice",
+                    d.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// A commented starting configuration.
+    #[must_use]
+    pub fn template() -> &'static str {
+        include_str!("../am-node.example.toml")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trust_roots() {
+        let key = "11".repeat(32);
+        let c: NodeConfig = toml::from_str(&format!(
+            "[[trust.roots]]\nname = \"Fire\"\nkey = \"{key}\"\nroles = [\"responder\", \"triage\"]\n"
+        ))
+        .unwrap();
+        let t = c.trust.to_config().unwrap();
+        assert_eq!(t.roots.len(), 1);
+        assert!(t.roots[0].roles.has(am_types::Role::Triage));
+        let mut bad = c.clone();
+        bad.trust.roots[0].roles.push("boss".into());
+        assert!(bad.trust.to_config().is_err());
+        bad.trust.roots[0].key = "xyz".into();
+        assert!(bad.trust.to_config().is_err());
+    }
+
+    #[test]
+    fn template_parses() {
+        let cfg: NodeConfig = toml::from_str(NodeConfig::template()).unwrap();
+        cfg.validate().unwrap();
+        assert!(!cfg.drivers.is_empty());
+    }
+
+    #[test]
+    fn remote_listen_needs_opt_in() {
+        let cfg: NodeConfig = toml::from_str("[api]\nlisten = '0.0.0.0:8470'\n").unwrap();
+        assert!(cfg.validate().is_err());
+    }
+}

@@ -1,0 +1,550 @@
+"use strict";
+// Everything from the API is inserted with textContent: message bodies come from the mesh.
+const $ = (s) => document.querySelector(s);
+let token = sessionStorage.getItem("am-token") || "";
+let me = null;
+
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "on") for (const [ev, f] of Object.entries(v)) e.addEventListener(ev, f);
+    else if (k === "class") e.className = v;
+    else e.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) if (k != null) e.append(k instanceof Node ? k : String(k));
+  return e;
+}
+function table(head, rows) {
+  return el("table", {}, el("tr", {}, head.map((h) => el("th", {}, h))), rows.map((r) => el("tr", {}, r.map((c) => el("td", {}, c)))));
+}
+function dur(s) {
+  if (s == null) return "";
+  if (s < 90) return s + " s";
+  if (s < 5400) return Math.round(s / 60) + " min";
+  if (s < 172800) return (s / 3600).toFixed(1) + " h";
+  return (s / 86400).toFixed(1) + " d";
+}
+// Replace a view's content, keeping any <details> the user opened (or closed) open (or
+// closed): matched by summary text, so a page that redraws on a timer does not fold up.
+function redraw(v, ...kids) {
+  const was = new Map([...v.querySelectorAll("details")].map((d) => [d.querySelector("summary")?.textContent, d.open]));
+  v.replaceChildren(...kids);
+  for (const d of v.querySelectorAll("details")) {
+    const k = d.querySelector("summary")?.textContent;
+    if (was.has(k)) d.open = was.get(k);
+  }
+}
+const shortId = (h) => (h ? h.slice(0, 8) : "");
+let refreshTimer = null;
+let toastTimer;
+function toast(m, kind) {
+  const e = $("#toast");
+  e.textContent = m;
+  e.className = kind;
+  e.style.display = "block";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (e.style.display = "none"), 6000);
+}
+function showErr(m) { toast(m, "error"); }
+function showOk(m) { toast(m, "success"); }
+
+async function api(method, path, body, raw) {
+  const opt = { method, headers: { Authorization: "Bearer " + token } };
+  if (body !== undefined) {
+    opt.body = raw ? body : JSON.stringify(body);
+    opt.headers["Content-Type"] = raw ? "text/plain" : "application/json";
+  }
+  const r = await fetch("/api/v1" + path, opt);
+  const text = await r.text();
+  let data; try { data = JSON.parse(text); } catch { data = text; }
+  if (!r.ok) { const m = (data && data.error) || r.statusText; showErr(m); throw new Error(m); }
+  return data;
+}
+
+// ---- pending changes ---------------------------------------------------------------
+// A page with settings stages edits and registers how to apply them; nothing changes on the
+// node until Apply. Applied-but-unsaved state comes from the node (status.config_unsaved).
+let pending = null; // { dirty: () => bool, apply: async () => void }
+let current = null;
+function setPending(p) { pending = p; updateBar(); }
+function updateBar() { $("#applybar").classList.toggle("hidden", !(pending && pending.dirty())); }
+const isDirty = () => !!(pending && pending.dirty());
+async function refreshSaved() {
+  if (!me || !me.admin) return;
+  try {
+    const s = await api("GET", "/status");
+    $("#unsaved").classList.toggle("hidden", s.config_unsaved !== true);
+  } catch { /* shown by api() */ }
+}
+async function saveFile() {
+  const r = await api("POST", "/config/save");
+  showOk("Saved to " + r.saved);
+  refreshSaved();
+}
+async function applyPending(save) {
+  if (!isDirty()) return;
+  try { await pending.apply(); } catch (e) { if (e && e.message) showErr(e.message); show(current, true); refreshSaved(); return; }
+  if (save) await saveFile(); else { showOk("Applied"); refreshSaved(); }
+  show(current, true);
+}
+$("#apply").addEventListener("click", () => applyPending(false));
+$("#apply-save").addEventListener("click", () => applyPending(true));
+$("#discard").addEventListener("click", () => show(current, true));
+$("#save-now").addEventListener("click", () => saveFile().catch(() => {}));
+window.addEventListener("beforeunload", (e) => { if (isDirty()) { e.preventDefault(); e.returnValue = ""; } });
+
+// The host's own network hardware (GET /interfaces), shown on the Drivers page next to the
+// drivers that use it. Use puts a driver for that interface in the editor.
+function hostHardware(p, instances, open) {
+  const usedBy = (name) => instances.filter((i) => i.config && i.config.interface === name).map((i) => i.name);
+  const wifi = new Map((p.wifi || []).map((w) => [w.interface, w]));
+  const wifiText = (name) => {
+    const w = wifi.get(name);
+    if (!w) return "";
+    if (w.error) return el("span", { class: "muted" }, w.error);
+    const s = w.status;
+    const can = [s.can_host_ap && "can host an access point", s.wifi_direct && "Wi-Fi Direct", s.wifi_aware && "Wi-Fi Aware"].filter(Boolean);
+    return (s.ssid ? "on " + s.ssid : "not associated") + (can.length ? "; " + can.join(", ") : "");
+  };
+  const driverKind = { ethernet: "ethernet", wifi: "wifi" };
+  const ifs = (p.interfaces || []).filter((i) => !i.loopback)
+    .sort((a, b) => (b.up - a.up) || (a.kind === "other") - (b.kind === "other") || a.name.localeCompare(b.name));
+  const rows = ifs.map((i) => {
+    const used = usedBy(i.name);
+    const addrs = [...i.addrs].sort((a, b) => a.includes(":") - b.includes(":"));
+    const kind = driverKind[i.kind] || "lan-udp";
+    // Offer a driver only where one could carry traffic: up, unused, with an IPv4 address
+    // (link-local-only tunnels and peer-to-peer interfaces would discover nobody).
+    const use = i.up && !used.length && addrs.some((a) => !a.includes(":") && !a.startsWith("169.254."))
+      ? el("button", { class: "act", on: { click: () => open(null, JSON.stringify({ name: i.name, kind, enabled: true, config: { interface: i.name } }, null, 2), false) } }, "Use")
+      : "";
+    return [i.name, i.kind, el("span", { class: i.up ? "ok" : "muted" }, i.up ? "up" : "down"),
+      addrs.length ? addrs.join(", ") : el("span", { class: "muted" }, "none"), wifiText(i.name), used.join(", "), use];
+  });
+  const ble = p.ble || {};
+  return [
+    el("h3", {}, "This computer's network hardware"),
+    table(["", ""], [
+      ["Operating system", p.os || "unknown"],
+      ["Bluetooth LE", ble.backend && ble.backend !== "none"
+        ? ble.backend + (ble.implemented ? " (the ble driver can use it)" : " (not supported by this build yet)")
+        : el("span", { class: "muted" }, "no Bluetooth LE support on this platform")],
+    ]),
+    rows.length
+      ? table(["Interface", "Type", "State", "Addresses", "Wi-Fi", "Used by", ""], rows)
+      : el("p", { class: "muted" }, "No network interfaces found."),
+  ];
+}
+
+// Peers added by address: nodes multicast discovery cannot reach, across a router or a VPN
+// tunnel. Each lives in a LAN driver's config.peers. Edits are staged with the rest of the
+// Drivers page; whether each peer answers is redrawn from GET /drivers every 3 s.
+const LAN_KINDS = ["lan-udp", "ethernet", "wifi"];
+const PEER_STATE = {
+  answering: ["ok", "answering"],
+  waiting: ["warn", "no answer yet"],
+  silent: ["bad", "stopped answering"],
+  resolving: ["muted", "looking up the name"],
+  unresolved: ["bad", "cannot use this address"],
+};
+function peerSection(d) {
+  const NEW = "\u0000new";
+  const lans = d.instances.filter((i) => LAN_KINDS.includes(i.kind));
+  const saved = (n) => (n === NEW ? [] : (lans.find((i) => i.name === n).config || {}).peers || []);
+  const edits = new Map(); // instance -> staged address list
+  const list = (n) => (edits.has(n) ? edits.get(n) : saved(n));
+  const same = (a, b) => a.length === b.length && a.every((x, k) => x === b[k]);
+  const changed = () => [...edits.keys()].filter((n) => !same(edits.get(n), saved(n)) && !(n === NEW && !edits.get(n).length));
+  let live = new Map();
+  const setLive = (instances) => {
+    live = new Map();
+    for (const i of instances) for (const p of i.status.peers || []) live.set(i.name + "\u0000" + p.address, { p, running: i.status.state });
+  };
+  setLive(d.instances);
+  let newName = "peers";
+  for (let k = 2; d.instances.some((i) => i.name === newName); k++) newName = "peers-" + k;
+  const label = (n) => (n === NEW ? "new lan-udp driver '" + newName + "'" : n);
+
+  const rowsBody = el("tbody");
+  const draw = () => {
+    const rows = [];
+    for (const n of [...lans.map((i) => i.name), ...(edits.has(NEW) ? [NEW] : [])]) {
+      const was = saved(n), now = list(n);
+      for (const a of [...new Set([...was, ...now])]) {
+        const added = !was.includes(a), gone = !now.includes(a);
+        let state, node = "";
+        if (added) state = el("span", { class: "muted" }, "added; Apply to start");
+        else if (gone) state = el("span", { class: "muted" }, "removed; Apply to stop");
+        else {
+          const l = live.get(n + "\u0000" + a);
+          if (!l) state = el("span", { class: "muted" }, "driver not running");
+          else {
+            const [cls, txt] = PEER_STATE[l.p.state] || ["muted", l.p.state];
+            const extra = l.p.state === "unresolved" ? ": " + (l.p.detail || "") : l.p.resolved && l.p.resolved !== a ? " (" + l.p.resolved + ")" : "";
+            state = el("span", { class: cls }, txt + extra);
+            if (l.p.node) node = el("span", { title: l.p.node }, shortId(l.p.node));
+          }
+        }
+        const btn = el("button", { class: "act", on: { click: () => {
+          const cur = list(n);
+          edits.set(n, gone ? [...cur, a] : cur.filter((x) => x !== a));
+          draw(); updateBar();
+        } } }, gone ? "Undo remove" : "Remove");
+        const tr = el("tr", {}, [label(n), a, state, node, btn].map((c) => el("td", {}, c)));
+        if (gone) tr.classList.add("removed");
+        if (added) tr.classList.add("changed");
+        rows.push(tr);
+      }
+    }
+    rowsBody.replaceChildren(...(rows.length ? rows : [el("tr", {}, el("td", { colspan: 5, class: "muted" }, "None yet."))]));
+  };
+  draw();
+
+  const sel = el("select", { "aria-label": "driver" },
+    lans.map((i) => el("option", { value: i.name }, i.name + " (" + i.kind + (i.config && i.config.interface ? " on " + i.config.interface : "") + ")")),
+    el("option", { value: NEW }, label(NEW)));
+  const addr = el("input", { placeholder: "10.0.0.5 or node.example.net:4717", size: 30, "aria-label": "peer address" });
+  const add = () => {
+    const a = addr.value.trim();
+    if (!a) { addr.focus(); return; }
+    if (/\s/.test(a)) { showErr("An address has no spaces: an IP address or host name, optionally with :port"); return; }
+    const n = sel.value;
+    if (list(n).includes(a)) { showErr(a + " is already a peer of " + label(n)); return; }
+    edits.set(n, [...list(n), a]);
+    addr.value = ""; draw(); updateBar();
+  };
+  addr.addEventListener("keydown", (e) => { if (e.key === "Enter") add(); });
+  const section = el("fieldset", {}, el("legend", {}, "Peers by address"),
+    el("p", { class: "muted" }, "Discovery only finds nodes on the same network segment. A node across a router or a VPN tunnel is added here by its IP address or host name (port 4717 unless you give one). This node then keeps sending to it, and shows it as answering once it replies."),
+    el("table", {}, el("thead", {}, el("tr", {}, ["Driver", "Address", "State", "Node", ""].map((h) => el("th", {}, h)))), rowsBody),
+    el("div", {}, "Add ", addr, " to ", sel, " ", el("button", { class: "act", on: { click: add } }, "Add peer")));
+
+  return {
+    section,
+    changed,
+    dirty: () => changed().length > 0,
+    refresh: (instances) => { setLive(instances); draw(); },
+    // Before anything is sent: the JSON editor must not hold the same driver.
+    check: (edited) => {
+      for (const n of changed()) if (edited && edited.name === n) throw new Error("Driver '" + n + "' has peer changes and is open in the editor: apply one, then the other.");
+    },
+    apply: async (body, toggled, removed) => {
+      for (const n of changed()) {
+        if (removed.has(n)) continue;
+        if (n === NEW) {
+          await api("POST", "/drivers", { name: newName, kind: "lan-udp", enabled: true, config: { discovery: false, peers: edits.get(NEW) } });
+          continue;
+        }
+        const i = d.instances.find((x) => x.name === n);
+        const b = body(i);
+        await api("PUT", "/drivers/" + encodeURIComponent(n), { ...b, enabled: toggled.has(n) ? toggled.get(n) : b.enabled, config: { ...(b.config || {}), peers: edits.get(n) } });
+      }
+    },
+  };
+}
+
+const views = {
+  async status(v) {
+    const s = await api("GET", "/status");
+    v.replaceChildren(table(["", ""], [
+      ["Node", s.name + " (" + s.node_id + ")"], ["Version", s.version], ["Up", s.uptime_s + " s"],
+      ["Profile", s.profile + " / " + s.mesh_mode], ["Links up", s.links],
+      ["Policy", s.components.policy], ["Forwarder", s.components.forwarder], ["Store", s.components.store],
+      ["Amateur mode", s.amateur_mode ? "on, " + s.callsign + " (declared " + new Date(s.licence_declared_ms).toLocaleString() + ")" : "off"],
+      ["Operator", s.attended ? "attended" : "unattended"],
+    ]));
+  },
+  async links(v) {
+    const [ls, r] = await Promise.all([api("GET", "/links"), api("GET", "/router")]);
+    // Peers heard comes from the forwarder; a forwarder with no status leaves the column out.
+    const heard = r ? new Map(r.links.map((l) => [l.id, l.peers])) : null;
+    const peers = (id) => { const p = heard.get(id) || []; return p.length ? p.map((x) => el("span", { title: x }, shortId(x))).flatMap((e, i) => i ? [", ", e] : [e]) : el("span", { class: "muted" }, "none"); };
+    v.replaceChildren(table(["Link", "Interface", "Carrier", "Direction", "MTU", "Transmit", "Encrypted", "Why restricted"].concat(heard ? ["Peers heard"] : []),
+      ls.map((l) => [l.id, l.caps.interface, l.caps.carrier, l.caps.direction, l.caps.mtu,
+        el("span", { class: l.envelope.may_transmit ? "ok" : "bad" }, l.envelope.may_transmit ? "yes" : "no"),
+        l.envelope.allows_encrypted ? "yes" : "no", l.envelope.reasons.join("; ")].concat(heard ? [peers(l.id)] : []))));
+    if (me.admin) v.append(el("p", { class: "muted" }, "A node across a router or a VPN tunnel is not discovered. Add it by address on the ",
+      el("a", { href: "#", on: { click: (e) => { e.preventDefault(); show("drivers"); } } }, "Drivers page"), ", under Peers by address."));
+  },
+  async drivers(v) {
+    const d = await api("GET", "/drivers");
+    const blank = JSON.stringify({ name: "sim1", kind: "sim", enabled: true, config: { medium: "lab" } }, null, 2);
+    const body = (i) => ({ name: i.name, kind: i.kind, enabled: i.enabled, config: i.config });
+    // Staged state: enabled toggles, removals, and the editor's text against what was loaded.
+    const toggled = new Map(); const removed = new Set();
+    const statusCells = new Map(); // instance -> redraw its state and detail
+    let editing = null, loaded = blank;
+    const ta = el("textarea", { rows: 10, spellcheck: "false" }); ta.value = blank;
+    const legend = el("legend", {});
+    const label = () => { legend.textContent = editing ? "Edit driver '" + editing + "' (JSON)" : "Add a driver (JSON)"; };
+    const load = (name, text, fresh) => { editing = name; ta.value = text; loaded = fresh ? text : blank; label(); updateBar(); };
+    const open = (name, text, fresh) => {
+      if (ta.value !== loaded && !confirm("Discard the edits in the driver editor?")) return;
+      load(name, text, fresh); ta.scrollIntoView({ block: "center", behavior: "smooth" }); ta.focus();
+    };
+    ta.addEventListener("input", updateBar);
+    label();
+    const rows = d.instances.map((i) => {
+      const on = el("input", { type: "checkbox", "aria-label": "enable " + i.name });
+      on.checked = i.enabled; on.disabled = !me.admin;
+      on.addEventListener("change", () => {
+        if (on.checked === i.enabled) toggled.delete(i.name); else toggled.set(i.name, on.checked);
+        on.classList.toggle("changed", toggled.has(i.name)); updateBar();
+      });
+      const rm = el("button", { class: "act" }, "Remove");
+      const st = el("span"), det = el("span");
+      const setStatus = (x) => { st.className = x.state === "running" ? "ok" : x.state === "failed" ? "bad" : "warn"; st.textContent = x.state; det.textContent = x.detail; };
+      setStatus(i.status); statusCells.set(i.name, setStatus);
+      const tr = [i.name, i.kind, on, st, det, me.admin ? [el("button", { class: "act", on: { click: () => open(i.name, JSON.stringify(body(i), null, 2), true) } }, "Edit"), " ", rm] : ""];
+      rm.addEventListener("click", () => {
+        if (removed.has(i.name)) removed.delete(i.name); else removed.add(i.name);
+        rm.textContent = removed.has(i.name) ? "Undo remove" : "Remove";
+        rm.closest("tr").classList.toggle("removed", removed.has(i.name)); updateBar();
+      });
+      return tr;
+    });
+    const peers = peerSection(d);
+    setPending({
+      dirty: () => toggled.size > 0 || removed.size > 0 || ta.value !== loaded || peers.dirty(),
+      apply: async () => {
+        let edited = null;
+        if (ta.value !== loaded) {
+          try { edited = JSON.parse(ta.value); } catch (e) { throw new Error("Driver editor: not valid JSON: " + e.message); }
+        }
+        peers.check(edited);
+        const viaPeers = new Set(peers.changed());
+        for (const n of removed) await api("DELETE", "/drivers/" + encodeURIComponent(n));
+        for (const [n, en] of toggled) {
+          if (removed.has(n) || viaPeers.has(n) || (edited && edited.name === n)) continue;
+          await api("PUT", "/drivers/" + encodeURIComponent(n), { ...body(d.instances.find((i) => i.name === n)), enabled: en });
+        }
+        if (edited) {
+          if (editing && editing === edited.name) await api("PUT", "/drivers/" + encodeURIComponent(editing), edited);
+          else await api("POST", "/drivers", edited);
+        }
+        await peers.apply(body, toggled, removed);
+      },
+    });
+    // Attached-device detection: Use puts a suggestion in the editor as a new driver.
+    const found = el("div");
+    const detect = async () => {
+      found.replaceChildren(el("p", { class: "muted" }, "Looking…"));
+      const ds = await api("GET", "/drivers/detect");
+      if (!ds.length) { found.replaceChildren(el("p", { class: "muted" }, "Nothing found. Plug the radio or TNC in, or start Direwolf, and try again.")); return; }
+      const cls = { likely: "ok", possible: "warn", unlikely: "muted" };
+      found.replaceChildren(table(["Device", "Where", "Match", "Note", ""], ds.map((x) => [x.label, x.detail,
+        el("span", { class: cls[x.confidence] }, x.confidence), x.note || "",
+        x.driver ? el("button", { class: "act", on: { click: () => open(null, JSON.stringify(x.driver, null, 2), false) } }, "Use") : ""])));
+    };
+    v.replaceChildren(
+      table(["Instance", "Kind", "Enabled", "State", "Detail", ""], rows),
+      me.admin ? peers.section : "",
+      me.admin ? el("fieldset", {}, legend, ta, el("button", { class: "act", on: { click: () => load(null, blank, true) } }, "Clear editor")) : "",
+      me.admin ? el("fieldset", {}, el("legend", {}, "Attached radios and TNCs"),
+        el("button", { class: "act", on: { click: detect } }, "Detect"), found) : "",
+      el("h3", {}, "Driver kinds in this build"),
+      table(["Kind", "Interface", ""], d.kinds.map((k) => [k.kind, k.interface, k.summary])));
+    if (me.admin) v.append(...hostHardware(await api("GET", "/interfaces"), d.instances, open));
+    if (me.admin && current === "drivers") refreshTimer = setInterval(() => {
+      if (current === "drivers" && !document.hidden) api("GET", "/drivers").then((x) => {
+        for (const i of x.instances) statusCells.get(i.name)?.(i.status);
+        peers.refresh(x.instances);
+      }).catch(() => {});
+    }, 3000);
+  },
+  async mode(v) {
+    const p = await api("GET", "/profiles");
+    const c = await api("GET", "/components");
+    const s = await api("GET", "/status");
+    const sel = el("select", {}, p.profiles.map((x) => { const o = el("option", { value: x.id }, x.title + " (" + x.id + ")"); if (x.id === p.active) o.selected = true; return o; }));
+    const am = await api("GET", "/amateur");
+    const call = el("input", { value: am.callsign || "", placeholder: "callsign", size: 10 });
+    const decl = el("input", { type: "checkbox" });
+    const att = el("input", { type: "checkbox" }); att.checked = s.attended;
+    const amateur = am.enabled
+      ? el("fieldset", {}, el("legend", {}, "Amateur mode"),
+          el("p", {}, "On for " + am.callsign + ", declared " + new Date(am.declared_ms).toLocaleString() + "."),
+          el("button", { class: "act", on: { click: async () => { await api("DELETE", "/amateur"); show("mode", true); refreshSaved(); } } }, "Turn amateur mode off"))
+      : el("fieldset", {}, el("legend", {}, "Amateur mode"),
+          el("p", { class: "muted" }, "Amateur radios can transmit only in amateur mode. Traffic on amateur links is never encrypted and carries your callsign."),
+          call, el("p", {}, el("label", {}, decl, " " + am.declaration)),
+          el("button", { class: "act", on: { click: async () => { await api("PUT", "/amateur", { callsign: call.value, declaration: decl.checked }); show("mode", true); refreshSaved(); } } }, "Turn amateur mode on"));
+    // Staged settings: profile, attended, policy, forwarder. Amateur mode has its own
+    // buttons because turning it on needs the declaration.
+    const pick = (which) => el("select", { "aria-label": which }, c.available[which].map((k) => { const o = el("option", { value: k }, k); if (k === c.active[which].kind) o.selected = true; return o; }));
+    const pol = pick("policy"), fwd = pick("forwarder");
+    const was = { profile: sel.value, attended: att.checked, policy: pol.value, forwarder: fwd.value };
+    const now = () => ({ profile: sel.value, attended: att.checked, policy: pol.value, forwarder: fwd.value });
+    const mark = () => {
+      const n = now();
+      sel.classList.toggle("changed", n.profile !== was.profile); att.classList.toggle("changed", n.attended !== was.attended);
+      pol.classList.toggle("changed", n.policy !== was.policy); fwd.classList.toggle("changed", n.forwarder !== was.forwarder);
+      updateBar();
+    };
+    for (const x of [sel, att, pol, fwd]) x.addEventListener("change", mark);
+    setPending({
+      dirty: () => JSON.stringify(now()) !== JSON.stringify(was),
+      apply: async () => {
+        const n = now();
+        if (n.policy !== was.policy) await api("PUT", "/components/policy", { kind: n.policy, config: {} });
+        if (n.forwarder !== was.forwarder) await api("PUT", "/components/forwarder", { kind: n.forwarder, config: {} });
+        if (n.attended !== was.attended) await api("PUT", "/operator", { attended: n.attended });
+        if (n.profile !== was.profile) await api("PUT", "/profile", { id: n.profile });
+      },
+    });
+    v.replaceChildren(
+      el("fieldset", {}, el("legend", {}, "Mode profile"), sel,
+        table(["Id", "Description", "Mesh mode", "Licence"], p.profiles.map((x) => [x.id, x.description, x.mesh_mode, x.requires_licence ? "required" : "none"]))),
+      amateur,
+      el("fieldset", {}, el("legend", {}, "Operator"), el("label", {}, att, " an operator is present (attended operation)")),
+      el("fieldset", {}, el("legend", {}, "Components"), el("div", {}, "policy ", pol), el("div", {}, "forwarder ", fwd)));
+  },
+  async messages(v) {
+    const inbox = await api("GET", "/messages?view=inbox&limit=100");
+    const sent = await api("GET", "/messages?view=sent&limit=100");
+    const cls = el("select", {}, ["chat", "reunification", "status", "experiment", "sos", "triage", "bulletin", "responder-ops", "sos-ack"].map((x) => el("option", {}, x)));
+    const kind = el("select", {}, ["node", "channel", "area", "role", "neighbourhood"].map((x) => el("option", {}, x)));
+    const to = el("input", { placeholder: "node id / channel / H3 cell / role / hops", size: 36 });
+    const body = el("textarea", { placeholder: "Message" });
+    const send = async () => {
+      const k = kind.value, t = to.value.trim();
+      const dest = k === "node" ? { kind: k, id: t } : k === "channel" ? { kind: k, name: t } : k === "area" ? { kind: k, cell: t }
+        : k === "role" ? { kind: k, role: t } : { kind: k, hops: Number(t) || 1 };
+      await api("POST", "/messages", { class: cls.value, destination: dest, body: body.value });
+      body.value = ""; show("messages");
+    };
+    const fmt = (m) => [new Date(m.created_ms).toLocaleString(), m.message.class, m.source_node.slice(0, 8), m.state.state, m.message.body];
+    const dest = (d) => d.kind === "node" ? "node " + shortId(d.id) : d.kind === "channel" ? "#" + d.name : d.kind === "role" ? "role " + d.role
+      : d.kind === "area" ? "area " + d.cell : "neighbourhood (" + d.hops + " hops)";
+    const pending = (m) => m.state.state === "queued" || m.state.state === "forwarded";
+    const state = (m) => m.state.state + (m.state.state === "forwarded" ? " (" + m.state.links + ")" : m.state.reason ? ": " + m.state.reason : "");
+    const cancel = (m) => pending(m) && m.message.class !== "sos"
+      ? el("button", { class: "act", on: { click: async () => {
+          if (!confirm("Withdraw this message? Copies already delivered stay delivered.")) return;
+          await api("POST", "/messages/" + m.id + "/cancel"); showOk("Cancelled; the cancel is spreading"); show("messages", true);
+        } } }, "Cancel") : "";
+    v.replaceChildren(
+      el("fieldset", {}, el("legend", {}, "Send"), cls, " ", kind, " ", to, body, el("button", { class: "act", on: { click: send } }, "Send")),
+      el("h3", {}, "Inbox"), table(["When", "Class", "From", "State", "Body"], inbox.reverse().map(fmt)),
+      el("h3", {}, "Sent"), table(["When", "Class", "To", "State", "Body", ""],
+        sent.reverse().map((m) => [new Date(m.created_ms).toLocaleString(), m.message.class, dest(m.message.destination), state(m), m.message.body, cancel(m)])));
+  },
+  async router(v) {
+    const draw = async () => {
+      const r = await api("GET", "/router");
+      if (!r) { v.replaceChildren(el("p", {}, "The active forwarder has no status to show. Choose the 'dtn' forwarder on the Mode page.")); return; }
+      const c = r.counters;
+      const tiers = Object.entries(r.store.by_tier).map(([k, n]) => k + " " + n).join(", ");
+      const kv = (pairs) => table(["", ""], pairs);
+      redraw(v,
+        el("p", { class: "muted" }, "Refreshes every 2 s. Node " + r.node_id + ", " + r.policy + " routing, " + r.mode + " mode, up " + dur(r.uptime_s) + "."),
+        el("h3", {}, "Contacts"),
+        r.contacts.length ? table(["Peer", "Carrier", "Link", "State", "Open for", "Last heard", "Sent", "Received", "In flight", "Retries"],
+          r.contacts.map((x) => [el("span", { title: x.peer }, shortId(x.peer)) , x.carrier, x.link,
+            el("span", { class: x.state === "open" ? "ok" : "warn" }, x.state + (x.peer_is_leaf ? " (leaf)" : "")),
+            dur(x.since_s), dur(x.last_heard_s) + " ago", x.bundles_sent, x.bundles_received, x.in_flight || "", x.retries]))
+          : el("p", { class: "muted" }, "No contacts. Peers appear here when a link reaches another node."),
+        el("h3", {}, "Held messages (" + r.store.held + " of " + r.store.limit + "; " + tiers + ")"),
+        r.store.bundles.length ? table(["Id", "Origin", "Class", "To", "Tier", "Copies", "Hops", "Age", "Expires in"],
+          r.store.bundles.map((b) => [b.id, b.own ? "this node" : "carried", b.class, b.to, b.tier, b.copies,
+            b.hop_limit ? b.hops + " of " + b.hop_limit : b.hops, dur(b.age_s), dur(b.expires_in_s)]))
+          : el("p", { class: "muted" }, "Nothing held."),
+        el("h3", {}, "Cancels (" + r.tombstones.length + "; " + r.tombstones_refused + " refused for a bad signature)"),
+        r.tombstones.length ? table(["Message", "Origin", "Lapses in"], r.tombstones.map((t) => [t.id, t.own ? "this node" : "relayed", dur(t.expires_in_s)]))
+          : el("p", { class: "muted" }, "None."),
+        el("h3", {}, "Traffic"),
+        kv([["Originated here", c.originated], ["Delivered here", c.delivered_here], ["Stored to carry", c.stored_for_others],
+          ["Sent / acknowledged", c.bundles_sent + " / " + c.bundles_acked], ["Ack time-outs", c.ack_timeouts],
+          ["Duplicates / rejected / arrived expired", c.duplicates + " / " + c.rejected + " / " + c.arrived_expired],
+          ["Bad signatures (bundles / cancels)", c.invalid + " / " + c.bad_cancel_signatures], ["Expired and dropped", c.expired_dropped],
+          ["Cancels sent", c.cancels_sent], ["Refused by the link policy", c.refused_by_host],
+          ["Frames in / out", c.frames_in + " / " + c.frames_out], ["Bytes in / out", c.bytes_in + " / " + c.bytes_out]]),
+        el("h3", {}, "Settings"),
+        kv([["Channels received", r.channels.map((x) => x.name).join(", ")], ["Fan-out copy budget", r.fanout_copies],
+          ["Hello refresh", r.hello_refresh_s + " s"], ["Next sequence number", r.next_seq], ["Kept on disk", r.persist ? "yes" : "no"],
+          ["Policing", "demoted " + (r.policing.demoted_unsigned + r.policing.demoted_uncredentialed + r.policing.demoted_rate) + ", quota evictions " + r.policing.quota_evictions]]),
+        el("details", {}, el("summary", {}, "Lifetimes per class"),
+          table(["Class", "Unicast", "Fan-out"], r.lifetimes.map((x) => [x.class, dur(x.unicast_s), dur(x.fanout_s)]))));
+    };
+    await draw();
+    refreshTimer = setInterval(() => { if (current === "router" && !document.hidden) draw().catch(() => {}); }, 2000);
+  },
+  async users(v) {
+    const list = el("div");
+    const refresh = async () => {
+      const us = await api("GET", "/users");
+      // Ticking a box saves at once. On a refused change (last admin) the list is reloaded.
+      const role = (u, key) => {
+        const box = el("input", { type: "checkbox", "aria-label": key + " " + u.name });
+        box.checked = u[key];
+        box.addEventListener("change", async () => {
+          const roles = { admin: u.admin, responder: u.responder, [key]: box.checked };
+          try {
+            await api("PUT", "/users/" + encodeURIComponent(u.name), roles);
+          } catch { refresh(); return; }
+          if (u.name === me.name && !roles.admin) { location.reload(); return; }
+          showOk((box.checked ? "Granted " : "Removed ") + key + (box.checked ? " to " : " from ") + u.name);
+          refresh();
+        });
+        return box;
+      };
+      list.replaceChildren(table(["User", "Admin", "Responder", ""], us.map((u) => [u.name, role(u, "admin"), role(u, "responder"),
+        el("button", { class: "act", on: { click: async () => { await api("DELETE", "/users/" + encodeURIComponent(u.name)); refresh(); } } }, "Remove")])));
+    };
+    const name = el("input", { placeholder: "name" });
+    const adm = el("input", { type: "checkbox" }), resp = el("input", { type: "checkbox" });
+    const out = el("p", { class: "muted" });
+    v.replaceChildren(list,
+      el("fieldset", {}, el("legend", {}, "Add user"), name, " ", el("label", {}, adm, " admin"), " ", el("label", {}, resp, " responder"), " ",
+        el("button", { class: "act", on: { click: async () => {
+          const r = await api("POST", "/users", { name: name.value, admin: adm.checked, responder: resp.checked });
+          out.textContent = "Token for " + name.value + " (shown once; also the mail password): " + r.token;
+          name.value = ""; adm.checked = false; resp.checked = false;
+          refresh();
+        } } }, "Add"), out));
+    await refresh();
+  },
+  async events() {},
+};
+
+function show(name, force) {
+  if (!force && isDirty() && !confirm("This page has changes that are not applied. Leave and discard them?")) return;
+  setPending(null);
+  clearInterval(refreshTimer); refreshTimer = null;
+  current = name;
+  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.v === name);
+  for (const s of document.querySelectorAll(".view")) s.classList.add("hidden");
+  const v = $("#v-" + name); v.classList.remove("hidden");
+  views[name](v).catch(() => {});
+}
+
+let savedTimer;
+async function events() {
+  // EventSource cannot send an Authorization header, so read the SSE stream with fetch.
+  const r = await fetch("/api/v1/events", { headers: { Authorization: "Bearer " + token } });
+  const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
+  for (;;) {
+    const { value, done } = await rd.read(); if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i; while ((i = buf.indexOf("\n\n")) >= 0) {
+      const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+      const data = chunk.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).join("\n");
+      if (data && /"event":"(config|driver)"/.test(data)) { clearTimeout(savedTimer); savedTimer = setTimeout(refreshSaved, 300); }
+      if (data) { const log = $("#log"); log.textContent = new Date().toLocaleTimeString() + " " + data + "\n" + log.textContent.slice(0, 20000); }
+    }
+  }
+}
+
+async function start() {
+  try { me = await api("GET", "/whoami"); } catch { $("#login").classList.remove("hidden"); return; }
+  sessionStorage.setItem("am-token", token);
+  $("#login").classList.add("hidden");
+  $("#who").textContent = me.name + (me.admin ? " (admin)" : "");
+  const tabs = ["status", "router", "links", "drivers", "mode", "messages"].concat(me.admin ? ["users", "events"] : []);
+  $("#tabs").replaceChildren(...tabs.map((t) => el("button", { "data-v": t, on: { click: () => show(t) } }, t[0].toUpperCase() + t.slice(1))));
+  show("status");
+  refreshSaved();
+  events().catch(() => {});
+}
+$("#go").addEventListener("click", () => { token = $("#tok").value.trim(); start(); });
+if (token) start();

@@ -1,0 +1,235 @@
+//! End-to-end tests of the runtime with simulated drivers.
+
+use std::time::Duration;
+
+use am_host::auth::Principal;
+use am_host::config::{ComponentRef, DriverConfig, NodeConfig};
+use am_host::message::{Destination, Flow, MessageClass, Protection};
+use am_host::node::NodeEvent;
+use am_host::store::Query;
+use am_host::{Lifecycle, Node, Registry, Submission};
+
+fn temp_dir() -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "am-node-test-{}",
+        am_host::util::hex(&am_host::util::random_bytes::<8>())
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn sim(name: &str, medium: &str, extra: &str) -> DriverConfig {
+    let config: toml::Table = toml::from_str(&format!("medium = '{medium}'\n{extra}")).unwrap();
+    DriverConfig {
+        name: name.into(),
+        kind: "sim".into(),
+        enabled: true,
+        config,
+    }
+}
+
+async fn node(medium: &str) -> Node {
+    let mut cfg = NodeConfig::default();
+    cfg.node.state_dir = temp_dir();
+    cfg.components.forwarder = ComponentRef {
+        kind: "flood-test".into(),
+        config: toml::Table::new(),
+    };
+    cfg.components.store = ComponentRef {
+        kind: "memory".into(),
+        config: toml::Table::new(),
+    };
+    cfg.drivers.push(sim("air", medium, ""));
+    Node::start(cfg, Registry::with_builtins(), None)
+        .await
+        .unwrap()
+}
+
+async fn wait_links(n: &Node, want: usize) {
+    for _ in 0..100 {
+        if n.links().len() == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("links never reached {want}");
+}
+
+fn chat_to(dest: &str, body: &str) -> Submission {
+    Submission {
+        class: MessageClass::Chat,
+        priority: None,
+        destination: Destination::Node { id: dest.into() },
+        lifetime_s: None,
+        protection: Protection::Encrypted,
+        content_type: "text/plain".into(),
+        body: body.into(),
+    }
+}
+
+#[tokio::test]
+async fn message_crosses_sim_medium() {
+    let a = node("m1").await;
+    let b = node("m1").await;
+    wait_links(&a, 1).await;
+    wait_links(&b, 1).await;
+    let mut events = b.subscribe();
+    let rec = a
+        .submit(
+            &Principal::user("alice"),
+            chat_to(b.node_id(), "hello"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(rec.state, Lifecycle::Forwarded { links: 1 });
+    let got = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(NodeEvent::Message { record }) = events.recv().await {
+                return record;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(got.id, rec.id);
+    assert_eq!(got.flow, Flow::Inbound);
+    let inbox = b.messages(&Query {
+        inbox_of: Some(b.node_id().into()),
+        ..Query::default()
+    });
+    assert_eq!(inbox.len(), 1);
+    a.shutdown();
+    b.shutdown();
+}
+
+#[tokio::test]
+async fn hot_swapped_driver_and_policy_are_enforced() {
+    let a = node("m2").await;
+    wait_links(&a, 1).await;
+    // Swap the link for an amateur handheld: unlicensed profile forbids transmission.
+    a.replace_driver(
+        "air",
+        sim(
+            "air",
+            "m2",
+            "carrier = 'amateur'\ncertification = 'amateur'\nstation_id = true",
+        ),
+    )
+    .unwrap();
+    wait_links(&a, 1).await;
+    let env = &a.links()[0].envelope;
+    assert!(!env.may_transmit, "{env:?}");
+    let rec = a
+        .submit(&Principal::user("alice"), chat_to("00", "hi"), None)
+        .unwrap();
+    assert_eq!(rec.state, Lifecycle::Queued);
+
+    // Amateur mode needs a callsign and a licence declaration.
+    assert!(a.set_profile("licensed").is_err());
+    assert!(a.enable_amateur("ea4xx", false, "licensed").is_err());
+    assert!(a.enable_amateur("not a call", true, "licensed").is_err());
+    a.enable_amateur("ea4xx", true, "licensed").unwrap();
+    assert_eq!(a.active_profile().id, "licensed");
+    let env = &a.links()[0].envelope;
+    assert!(!env.may_transmit, "unattended: {env:?}");
+    a.set_attended(true);
+    let env = &a.links()[0].envelope;
+    assert!(env.may_transmit && !env.allows_encrypted, "{env:?}");
+
+    // Leaving amateur mode returns to the licence-free profile.
+    a.disable_amateur("unlicensed").unwrap();
+    assert_eq!(a.active_profile().id, "unlicensed");
+    assert!(!a.status().amateur_mode);
+    assert!(a.set_profile("licensed").is_err());
+
+    // Receive-only policy turns every link off for transmission.
+    a.replace_driver("air", sim("air", "m2", "")).unwrap();
+    wait_links(&a, 1).await;
+    assert!(a.links()[0].envelope.may_transmit);
+    a.set_policy(ComponentRef {
+        kind: "receive-only".into(),
+        config: toml::Table::new(),
+    })
+    .unwrap();
+    assert!(!a.links()[0].envelope.may_transmit);
+    a.shutdown();
+}
+
+#[tokio::test]
+async fn unknown_driver_kind_reports_failure() {
+    let a = node("m3").await;
+    a.add_driver(DriverConfig {
+        name: "x".into(),
+        kind: "no-such".into(),
+        enabled: true,
+        config: toml::Table::new(),
+    })
+    .unwrap();
+    let d = a
+        .drivers()
+        .into_iter()
+        .find(|d| d.config.name == "x")
+        .unwrap();
+    assert_eq!(d.status.state, am_host::driver::DriverState::Failed);
+    assert!(a.add_driver(sim("x", "m3", "")).is_err());
+    a.remove_driver("x").unwrap();
+    a.shutdown();
+}
+
+#[tokio::test]
+async fn reload_applies_only_what_changed() {
+    let medium = format!(
+        "reload-{}",
+        am_host::util::hex(&am_host::util::random_bytes::<4>())
+    );
+    let n = node(&medium).await;
+    wait_links(&n, 0).await;
+
+    // Unchanged file: nothing to do.
+    assert!(n.reload_config(n.config()).is_empty());
+
+    // Add a driver, change the forwarder and the API port, ask for a licensed profile.
+    let mut cfg = n.config();
+    cfg.drivers.push(sim("air2", &medium, ""));
+    cfg.components.forwarder = ComponentRef {
+        kind: "local-only".into(),
+        config: toml::Table::new(),
+    };
+    cfg.api.listen = "127.0.0.1:18999".parse().unwrap();
+    cfg.mode.profile = "licensed".into();
+    let r = n.reload_config(cfg);
+    assert!(
+        r.applied.contains(&"driver 'air2' added".to_string()),
+        "{r:?}"
+    );
+    assert!(
+        r.applied.contains(&"forwarder component".to_string()),
+        "{r:?}"
+    );
+    assert_eq!(r.restart_needed, vec!["[api]".to_string()]);
+    // No callsign: the licensed profile is refused, the rest still applied.
+    assert_eq!(r.failed.len(), 1, "{r:?}");
+    assert_eq!(n.active_profile().id, "unlicensed");
+    assert_eq!(n.config().components.forwarder.kind, "local-only");
+    assert_eq!(n.config().api.listen.port(), 18999);
+    assert!(n.drivers().iter().any(|d| d.config.name == "air2"));
+
+    // Change one driver and remove the other.
+    let mut cfg = n.config();
+    cfg.drivers.retain(|d| d.name != "air");
+    cfg.drivers[0] = sim("air2", &medium, "station_id = true");
+    let r = n.reload_config(cfg);
+    assert_eq!(
+        r.applied,
+        vec![
+            "driver 'air' removed".to_string(),
+            "driver 'air2' restarted".to_string()
+        ]
+    );
+    let ds = n.drivers();
+    assert_eq!(ds.len(), 1);
+    assert_eq!(
+        ds[0].config.config.get("station_id"),
+        Some(&toml::Value::Boolean(true))
+    );
+}

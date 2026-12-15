@@ -1,0 +1,40 @@
+# Licence-free operation on an ordinary day. Mirrors dtn-core LegalMatrix::BASELINE
+# (normal mode). Field names match dtn_core::law::LegalRule and
+# dtn_core::profile::RouteRule so these tables can be loaded into the engine directly
+# once the dtn-core-sim branch is merged.
+id = "unlicensed"
+title = "Licence-free"
+description = "Default. No amateur transmission; every other carrier class under its normal licence-free limits."
+mesh_mode = "normal"
+requires_licence = false
+
+[legal.internet]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.telephony]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.licence-free]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.wired]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.proximity]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.amateur]
+permitted = false
+
+# Routing preferences are opaque to the host runtime; the forwarder reads them.
+[routing]

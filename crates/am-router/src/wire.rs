@@ -1,0 +1,741 @@
+//! Router frames: what two `am-node` routers say to each other over any link.
+//!
+//! Every frame starts with a 36-byte header: `"AR"`, version, kind, sender node id, and
+//! recipient node id (all zeroes for everyone on the link, so the same frames work on
+//! point-to-point links such as a LAN peer and on shared media such as a radio channel).
+//! Integers are big-endian. Frames larger than a link's MTU travel as [`Body::Frag`]
+//! pieces and are joined again by [`Reassembly`].
+//!
+//! | Kind | Body |
+//! | --- | --- |
+//! | `Ident` | public key (32), session (4): "I am here and have no open contact with you" |
+//! | `Hello` | session, flags, Bloom summary of held and delivered bundles, channels, signed tombstones |
+//! | `Bundle` | the signed part (originator key, sequence, destination, class, tier, protection, creation, lifetime, hop limit, payload), its Ed25519 signature, then the fields relays change (tier, copies, hops) |
+//! | `Ack` | bundle id and what the receiver did with it |
+//! | `Frag` | message number, index, count, piece |
+//!
+//! This is the router's own framing until `am-wire` defines the mesh-wide bundle
+//! format; the version byte lets the two coexist.
+
+use am_crypto::{PUBLIC_LEN, SIGNATURE_LEN};
+
+/// Frame magic.
+pub const MAGIC: [u8; 2] = *b"AR";
+/// Wire version.
+pub const VERSION: u8 = 1;
+/// Header length.
+pub const HEADER: usize = 2 + 1 + 1 + 16 + 16;
+/// `Frag` body header length.
+pub const FRAG_HEADER: usize = 4 + 2 + 2;
+/// Most pieces one frame may be split into.
+pub const MAX_PIECES: u16 = 128;
+/// Recipient meaning "everyone on the link".
+pub const EVERYONE: [u8; 16] = [0; 16];
+
+const K_IDENT: u8 = 1;
+const K_HELLO: u8 = 2;
+const K_BUNDLE: u8 = 3;
+const K_ACK: u8 = 4;
+const K_FRAG: u8 = 5;
+
+const BUNDLE_CONTEXT: &[u8] = b"aegismanet bundle v1";
+const TOMB_CONTEXT: &[u8] = b"aegismanet cancel v1";
+
+/// A decoded frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    /// Sender node id.
+    pub from: [u8; 16],
+    /// Recipient node id, or [`EVERYONE`].
+    pub to: [u8; 16],
+    /// Content.
+    pub body: Body,
+}
+
+/// Frame content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Body {
+    /// Announce presence.
+    Ident {
+        /// Sender's public key.
+        public: [u8; PUBLIC_LEN],
+        /// Random per router start; a new value means the sender restarted.
+        session: u32,
+    },
+    /// Contact start or refresh.
+    Hello(WireHello),
+    /// A bundle.
+    Bundle(Box<WireBundle>),
+    /// Receipt for a bundle.
+    Ack {
+        /// Originator node id.
+        src: [u8; 16],
+        /// Sequence number.
+        seq: u32,
+        /// Outcome.
+        status: AckStatus,
+    },
+    /// A piece of a larger frame.
+    Frag {
+        /// Sender-local message number.
+        msg: u32,
+        /// Piece index.
+        index: u16,
+        /// Number of pieces.
+        count: u16,
+        /// The piece.
+        piece: Vec<u8>,
+    },
+}
+
+/// What a receiver did with a bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckStatus {
+    /// Taken: delivered here or stored for forwarding.
+    Accepted,
+    /// Already held or delivered.
+    Duplicate,
+    /// Refused (store full, cancelled, a leaf that carries nothing).
+    Rejected,
+    /// Arrived expired.
+    Expired,
+    /// Signature or encoding invalid.
+    Invalid,
+}
+
+impl AckStatus {
+    /// The sender's copy has done its job on this hop.
+    #[must_use]
+    pub const fn taken(self) -> bool {
+        matches!(self, Self::Accepted | Self::Duplicate)
+    }
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::Accepted => 0,
+            Self::Duplicate => 1,
+            Self::Rejected => 2,
+            Self::Expired => 3,
+            Self::Invalid => 4,
+        }
+    }
+
+    const fn from_code(c: u8) -> Option<Self> {
+        Some(match c {
+            0 => Self::Accepted,
+            1 => Self::Duplicate,
+            2 => Self::Rejected,
+            3 => Self::Expired,
+            4 => Self::Invalid,
+            _ => return None,
+        })
+    }
+}
+
+/// Hello content.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WireHello {
+    /// Sender's session.
+    pub session: u32,
+    /// A periodic refresh on an open contact.
+    pub refresh: bool,
+    /// The sender is a leaf.
+    pub leaf: bool,
+    /// Sender holds an amateur licence (self-declared, amateur profile active).
+    pub amateur: bool,
+    /// Sender is a Mode 2 bridge.
+    pub bridge: bool,
+    /// Sender is in emergency mode.
+    pub emergency: bool,
+    /// Bloom summary bytes.
+    pub summary: Vec<u8>,
+    /// Channels the sender subscribes to.
+    pub channels: Vec<u32>,
+    /// Cancels the sender knows of.
+    pub tombstones: Vec<WireTombstone>,
+}
+
+/// A signed cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireTombstone {
+    /// Originator's public key (its first 16 bytes are the bundle's source id).
+    pub public: [u8; PUBLIC_LEN],
+    /// Bundle sequence number.
+    pub seq: u32,
+    /// When the cancel lapses, ms since the Unix epoch.
+    pub expires_ms: u64,
+    /// Originator's signature.
+    pub sig: [u8; SIGNATURE_LEN],
+}
+
+impl WireTombstone {
+    /// Bytes the originator signs.
+    #[must_use]
+    pub fn signed_bytes(public: &[u8; PUBLIC_LEN], seq: u32, expires_ms: u64) -> Vec<u8> {
+        let mut w = TOMB_CONTEXT.to_vec();
+        w.extend_from_slice(public);
+        w.extend_from_slice(&seq.to_be_bytes());
+        w.extend_from_slice(&expires_ms.to_be_bytes());
+        w
+    }
+
+    /// Whether the signature is the originator's.
+    #[must_use]
+    pub fn verify(&self) -> bool {
+        am_crypto::verify(
+            &self.public,
+            &Self::signed_bytes(&self.public, self.seq, self.expires_ms),
+            &self.sig,
+        )
+    }
+
+    /// The cancelled bundle's source node id.
+    #[must_use]
+    pub fn src(&self) -> [u8; 16] {
+        am_crypto::node_id_of(&self.public)
+    }
+}
+
+/// Where a bundle goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireDst {
+    /// One node.
+    Node([u8; 16]),
+    /// A channel.
+    Channel(u32),
+}
+
+/// A bundle on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireBundle {
+    /// Originator's public key.
+    pub public: [u8; PUBLIC_LEN],
+    /// Originator's sequence number.
+    pub seq: u32,
+    /// Destination.
+    pub dst: WireDst,
+    /// Message class code.
+    pub class: u8,
+    /// Tier the originator gave it.
+    pub orig_tier: u8,
+    /// Protection code.
+    pub protection: u8,
+    /// Creation, ms since the Unix epoch.
+    pub created_ms: u64,
+    /// Lifetime from creation, ms.
+    pub lifetime_ms: u64,
+    /// Most hops (0 = no limit).
+    pub hop_limit: u8,
+    /// Payload.
+    pub payload: Vec<u8>,
+    /// Originator's signature over the fields above.
+    pub sig: [u8; SIGNATURE_LEN],
+    /// Current tier (relays may lower it, never raise it above `orig_tier`).
+    pub tier: u8,
+    /// Replication tokens carried by this copy.
+    pub copies: u16,
+    /// Hops travelled.
+    pub hops: u8,
+}
+
+impl WireBundle {
+    /// The originator's node id.
+    #[must_use]
+    pub fn src(&self) -> [u8; 16] {
+        am_crypto::node_id_of(&self.public)
+    }
+
+    fn put_signed(&self, w: &mut Vec<u8>) {
+        w.extend_from_slice(&self.public);
+        w.extend_from_slice(&self.seq.to_be_bytes());
+        match self.dst {
+            WireDst::Node(n) => {
+                w.push(0);
+                w.extend_from_slice(&n);
+            }
+            WireDst::Channel(c) => {
+                w.push(1);
+                w.extend_from_slice(&c.to_be_bytes());
+            }
+        }
+        w.extend_from_slice(&[self.class, self.orig_tier, self.protection]);
+        w.extend_from_slice(&self.created_ms.to_be_bytes());
+        w.extend_from_slice(&self.lifetime_ms.to_be_bytes());
+        w.push(self.hop_limit);
+        w.extend_from_slice(
+            &u32::try_from(self.payload.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        w.extend_from_slice(&self.payload);
+    }
+
+    /// Bytes the originator signs.
+    #[must_use]
+    pub fn signed_bytes(&self) -> Vec<u8> {
+        let mut w = BUNDLE_CONTEXT.to_vec();
+        self.put_signed(&mut w);
+        w
+    }
+
+    /// Sign with the originator's key (whose public key must be `self.public`).
+    pub fn sign(&mut self, key: &am_crypto::NodeKey) {
+        self.sig = key.sign(&self.signed_bytes());
+    }
+
+    /// Whether the signature is the originator's.
+    #[must_use]
+    pub fn verify(&self) -> bool {
+        am_crypto::verify(&self.public, &self.signed_bytes(), &self.sig)
+    }
+
+    /// Encode the bundle alone (also the on-disk format).
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Vec::with_capacity(self.payload.len() + 160);
+        self.put_signed(&mut w);
+        w.extend_from_slice(&self.sig);
+        w.push(self.tier);
+        w.extend_from_slice(&self.copies.to_be_bytes());
+        w.push(self.hops);
+        w
+    }
+
+    /// Decode a bundle encoded by [`WireBundle::encode`].
+    #[must_use]
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        let mut r = Reader(b);
+        let out = Self::read(&mut r)?;
+        r.0.is_empty().then_some(out)
+    }
+
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
+        let public = r.arr::<PUBLIC_LEN>()?;
+        let seq = r.u32()?;
+        let dst = match r.u8()? {
+            0 => WireDst::Node(r.arr()?),
+            1 => WireDst::Channel(r.u32()?),
+            _ => return None,
+        };
+        let class = r.u8()?;
+        let orig_tier = r.u8()?;
+        let protection = r.u8()?;
+        let created_ms = r.u64()?;
+        let lifetime_ms = r.u64()?;
+        let hop_limit = r.u8()?;
+        let len = r.u32()? as usize;
+        let payload = r.take(len)?.to_vec();
+        let sig = r.arr::<SIGNATURE_LEN>()?;
+        Some(Self {
+            public,
+            seq,
+            dst,
+            class,
+            orig_tier,
+            protection,
+            created_ms,
+            lifetime_ms,
+            hop_limit,
+            payload,
+            sig,
+            tier: r.u8()?,
+            copies: r.u16()?,
+            hops: r.u8()?,
+        })
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Some(a)
+    }
+    fn arr<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_be_bytes(self.arr()?))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.arr()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_be_bytes(self.arr()?))
+    }
+}
+
+impl Frame {
+    /// Encode.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Vec::with_capacity(HEADER + 64);
+        w.extend_from_slice(&MAGIC);
+        w.push(VERSION);
+        w.push(match &self.body {
+            Body::Ident { .. } => K_IDENT,
+            Body::Hello(_) => K_HELLO,
+            Body::Bundle(_) => K_BUNDLE,
+            Body::Ack { .. } => K_ACK,
+            Body::Frag { .. } => K_FRAG,
+        });
+        w.extend_from_slice(&self.from);
+        w.extend_from_slice(&self.to);
+        match &self.body {
+            Body::Ident { public, session } => {
+                w.extend_from_slice(public);
+                w.extend_from_slice(&session.to_be_bytes());
+            }
+            Body::Hello(h) => {
+                w.extend_from_slice(&h.session.to_be_bytes());
+                let flags = u8::from(h.refresh)
+                    | u8::from(h.leaf) << 1
+                    | u8::from(h.amateur) << 2
+                    | u8::from(h.bridge) << 3
+                    | u8::from(h.emergency) << 4;
+                w.push(flags);
+                w.extend_from_slice(&u16::try_from(h.summary.len()).unwrap_or(0).to_be_bytes());
+                w.extend_from_slice(&h.summary);
+                w.push(u8::try_from(h.channels.len()).unwrap_or(0));
+                for c in &h.channels {
+                    w.extend_from_slice(&c.to_be_bytes());
+                }
+                w.push(u8::try_from(h.tombstones.len()).unwrap_or(0));
+                for t in &h.tombstones {
+                    w.extend_from_slice(&t.public);
+                    w.extend_from_slice(&t.seq.to_be_bytes());
+                    w.extend_from_slice(&t.expires_ms.to_be_bytes());
+                    w.extend_from_slice(&t.sig);
+                }
+            }
+            Body::Bundle(b) => w.extend_from_slice(&b.encode()),
+            Body::Ack { src, seq, status } => {
+                w.extend_from_slice(src);
+                w.extend_from_slice(&seq.to_be_bytes());
+                w.push(status.code());
+            }
+            Body::Frag {
+                msg,
+                index,
+                count,
+                piece,
+            } => {
+                w.extend_from_slice(&msg.to_be_bytes());
+                w.extend_from_slice(&index.to_be_bytes());
+                w.extend_from_slice(&count.to_be_bytes());
+                w.extend_from_slice(piece);
+            }
+        }
+        w
+    }
+
+    /// Decode; `None` if it is not a valid router frame of this version.
+    #[must_use]
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        let mut r = Reader(b);
+        if r.arr::<2>()? != MAGIC || r.u8()? != VERSION {
+            return None;
+        }
+        let kind = r.u8()?;
+        let from = r.arr()?;
+        let to = r.arr()?;
+        let body = match kind {
+            K_IDENT => Body::Ident {
+                public: r.arr()?,
+                session: r.u32()?,
+            },
+            K_HELLO => {
+                let session = r.u32()?;
+                let flags = r.u8()?;
+                let n = r.u16()? as usize;
+                let summary = r.take(n)?.to_vec();
+                let nc = r.u8()? as usize;
+                let channels = (0..nc).map(|_| r.u32()).collect::<Option<Vec<_>>>()?;
+                let nt = r.u8()? as usize;
+                let tombstones = (0..nt)
+                    .map(|_| {
+                        Some(WireTombstone {
+                            public: r.arr()?,
+                            seq: r.u32()?,
+                            expires_ms: r.u64()?,
+                            sig: r.arr()?,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Body::Hello(WireHello {
+                    session,
+                    refresh: flags & 1 != 0,
+                    leaf: flags & 2 != 0,
+                    amateur: flags & 4 != 0,
+                    bridge: flags & 8 != 0,
+                    emergency: flags & 16 != 0,
+                    summary,
+                    channels,
+                    tombstones,
+                })
+            }
+            K_BUNDLE => Body::Bundle(Box::new(WireBundle::read(&mut r)?)),
+            K_ACK => Body::Ack {
+                src: r.arr()?,
+                seq: r.u32()?,
+                status: AckStatus::from_code(r.u8()?)?,
+            },
+            K_FRAG => {
+                let msg = r.u32()?;
+                let index = r.u16()?;
+                let count = r.u16()?;
+                if count == 0 || count > MAX_PIECES || index >= count {
+                    return None;
+                }
+                let piece = r.0.to_vec();
+                r.0 = &[];
+                Body::Frag {
+                    msg,
+                    index,
+                    count,
+                    piece,
+                }
+            }
+            _ => return None,
+        };
+        r.0.is_empty().then_some(Self { from, to, body })
+    }
+
+    /// Encode, split into `Frag` frames when longer than `mtu`. Empty if the frame
+    /// cannot fit even in [`MAX_PIECES`] pieces.
+    #[must_use]
+    pub fn encode_for(&self, mtu: usize, msg: u32) -> Vec<Vec<u8>> {
+        let whole = self.encode();
+        if whole.len() <= mtu {
+            return vec![whole];
+        }
+        let room = mtu.saturating_sub(HEADER + FRAG_HEADER);
+        if room == 0 {
+            return Vec::new();
+        }
+        let count = whole.len().div_ceil(room);
+        let Ok(count) = u16::try_from(count) else {
+            return Vec::new();
+        };
+        if count > MAX_PIECES {
+            return Vec::new();
+        }
+        whole
+            .chunks(room)
+            .enumerate()
+            .map(|(i, c)| {
+                Self {
+                    from: self.from,
+                    to: self.to,
+                    body: Body::Frag {
+                        msg,
+                        index: u16::try_from(i).unwrap_or(0),
+                        count,
+                        piece: c.to_vec(),
+                    },
+                }
+                .encode()
+            })
+            .collect()
+    }
+}
+
+/// Joins `Frag` pieces, per sender. Partial frames are dropped after `ttl_ms`.
+#[derive(Debug, Default)]
+pub struct Reassembly {
+    partial: std::collections::HashMap<([u8; 16], u32), Partial>,
+}
+
+#[derive(Debug)]
+struct Partial {
+    pieces: Vec<Option<Vec<u8>>>,
+    first_ms: u64,
+}
+
+/// Most partial frames held at once (from all senders on a link).
+const MAX_PARTIAL: usize = 64;
+
+impl Reassembly {
+    /// Add a piece; returns the whole frame's bytes when the last piece arrives.
+    pub fn add(
+        &mut self,
+        from: [u8; 16],
+        msg: u32,
+        index: u16,
+        count: u16,
+        piece: Vec<u8>,
+        now_ms: u64,
+    ) -> Option<Vec<u8>> {
+        if self.partial.len() >= MAX_PARTIAL && !self.partial.contains_key(&(from, msg)) {
+            // Drop the oldest partial frame.
+            let oldest = self
+                .partial
+                .iter()
+                .min_by_key(|(_, p)| p.first_ms)
+                .map(|(k, _)| *k)?;
+            self.partial.remove(&oldest);
+        }
+        let p = self.partial.entry((from, msg)).or_insert_with(|| Partial {
+            pieces: vec![None; count as usize],
+            first_ms: now_ms,
+        });
+        if p.pieces.len() != count as usize {
+            self.partial.remove(&(from, msg));
+            return None;
+        }
+        p.pieces[index as usize] = Some(piece);
+        if p.pieces.iter().all(Option::is_some) {
+            let p = self.partial.remove(&(from, msg))?;
+            return Some(p.pieces.into_iter().flatten().flatten().collect());
+        }
+        None
+    }
+
+    /// Forget partial frames older than `ttl_ms`.
+    pub fn expire(&mut self, now_ms: u64, ttl_ms: u64) {
+        self.partial
+            .retain(|_, p| now_ms.saturating_sub(p.first_ms) < ttl_ms);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundle(key: &am_crypto::NodeKey, payload: &[u8]) -> WireBundle {
+        let mut b = WireBundle {
+            public: key.public(),
+            seq: 7,
+            dst: WireDst::Channel(42),
+            class: 7,
+            orig_tier: 2,
+            protection: 0,
+            created_ms: 1_700_000_000_000,
+            lifetime_ms: 3_600_000,
+            hop_limit: 0,
+            payload: payload.to_vec(),
+            sig: [0; 64],
+            tier: 2,
+            copies: 32,
+            hops: 0,
+        };
+        b.sign(key);
+        b
+    }
+
+    #[test]
+    fn bundle_round_trip_and_signature() {
+        let key = am_crypto::NodeKey::from_seed(&[1; 32]);
+        let mut b = bundle(&key, b"hello");
+        assert!(b.verify());
+        let f = Frame {
+            from: key.node_id(),
+            to: EVERYONE,
+            body: Body::Bundle(Box::new(b.clone())),
+        };
+        assert_eq!(Frame::decode(&f.encode()), Some(f));
+        // Relays may change copies and hops without breaking the signature...
+        b.copies = 3;
+        b.hops = 4;
+        assert!(b.verify());
+        // ...but not the content, destination or lifetime.
+        let mut t = b.clone();
+        t.payload[0] ^= 1;
+        assert!(!t.verify());
+        let mut t = b.clone();
+        t.lifetime_ms += 1;
+        assert!(!t.verify());
+        let mut t = b;
+        t.dst = WireDst::Channel(43);
+        assert!(!t.verify());
+    }
+
+    #[test]
+    fn hello_round_trip() {
+        let key = am_crypto::NodeKey::from_seed(&[2; 32]);
+        let sig = key.sign(&WireTombstone::signed_bytes(&key.public(), 3, 99));
+        let t = WireTombstone {
+            public: key.public(),
+            seq: 3,
+            expires_ms: 99,
+            sig,
+        };
+        assert!(t.verify());
+        assert!(!WireTombstone { seq: 4, ..t }.verify());
+        let f = Frame {
+            from: key.node_id(),
+            to: [9; 16],
+            body: Body::Hello(WireHello {
+                session: 5,
+                refresh: true,
+                emergency: true,
+                summary: vec![0xa5; 64],
+                channels: vec![1, 2, 3],
+                tombstones: vec![t],
+                ..WireHello::default()
+            }),
+        };
+        assert_eq!(Frame::decode(&f.encode()), Some(f));
+    }
+
+    #[test]
+    fn fragments_rejoin_in_any_order() {
+        let key = am_crypto::NodeKey::from_seed(&[3; 32]);
+        let b = bundle(&key, &[0x5a; 3000]);
+        let f = Frame {
+            from: key.node_id(),
+            to: EVERYONE,
+            body: Body::Bundle(Box::new(b)),
+        };
+        let pieces = f.encode_for(500, 77);
+        assert!(pieces.len() > 6);
+        assert!(pieces.iter().all(|p| p.len() <= 500));
+        let mut r = Reassembly::default();
+        let mut out = None;
+        for p in pieces.iter().rev() {
+            let Some(Frame {
+                from,
+                body:
+                    Body::Frag {
+                        msg,
+                        index,
+                        count,
+                        piece,
+                    },
+                ..
+            }) = Frame::decode(p)
+            else {
+                panic!("not a fragment");
+            };
+            out = r.add(from, msg, index, count, piece, 0);
+        }
+        assert_eq!(Frame::decode(&out.unwrap()), Some(f));
+    }
+
+    #[test]
+    fn junk_is_refused() {
+        assert!(Frame::decode(b"AMT0{}").is_none());
+        assert!(Frame::decode(&[]).is_none());
+        let key = am_crypto::NodeKey::from_seed(&[4; 32]);
+        let mut e = Frame {
+            from: key.node_id(),
+            to: EVERYONE,
+            body: Body::Ack {
+                src: [1; 16],
+                seq: 1,
+                status: AckStatus::Accepted,
+            },
+        }
+        .encode();
+        e.push(0);
+        assert!(Frame::decode(&e).is_none());
+    }
+}

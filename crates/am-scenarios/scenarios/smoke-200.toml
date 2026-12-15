@@ -1,0 +1,46 @@
+# 200-node smoke scenario (the per-PR CI size). Numbers are illustrative.
+name = "smoke-200"
+duration_s = 21600          # 6 h
+step_s = 1.0
+area_m = [5000.0, 5000.0]
+nodes = 200
+store_bundles = 128
+control_airtime = true
+hello_interval_s = 300.0
+mesh_mode = "emergency"
+amateur_fraction = 0.05
+bridge_fraction = 0.02
+law = "filtered"
+
+[mobility]
+static_fraction = 0.1
+speed_mps = [0.5, 1.5]      # walking
+pause_s = [0.0, 600.0]
+
+[[radios]]                  # LoRa-class, EU 868 MHz SRD, 1 % duty cycle
+carrier = "licence-free"
+range_m = 500.0
+bitrate_bps = 5470
+duty_cycle_permille = 10
+
+[[radios]]                  # VHF packet, licensed amateurs only
+carrier = "amateur"
+range_m = 5000.0
+bitrate_bps = 1200
+
+[traffic]
+msgs_per_hour = 200
+start_s = 0
+end_s = 14400
+mix = [
+  { class = "sos",           protection = "signed-only", size = 200,  weight = 0.05 },
+  { class = "responder-ops", protection = "end-to-end",  size = 1024, weight = 0.15 },
+  { class = "triage",        protection = "end-to-end",  size = 1024, weight = 0.05 },
+  { class = "reunification", protection = "end-to-end",  size = 512,  weight = 0.25 },
+  { class = "chat",          protection = "end-to-end",  size = 256,  weight = 0.40 },
+  { class = "bulletin",      protection = "signed-only", size = 1024, weight = 0.10 },
+]
+
+[routing]
+kind = "epidemic"
+

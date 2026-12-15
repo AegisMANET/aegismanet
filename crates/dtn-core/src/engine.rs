@@ -1,0 +1,1702 @@
+//! The sans-IO store-carry-forward engine.
+//!
+//! The caller drives the engine with events and pulls transmissions from it:
+//!
+//! 1. [`Engine::contact_up`] returns a [`Hello`] to send to the peer.
+//! 2. The peer's hello goes to [`Engine::on_hello`]; the link is now open.
+//!    A peer may be reachable over several links at once, one per carrier class.
+//! 3. Whenever the link is free, [`Engine::next_for`] yields the next bundle to send.
+//! 4. [`Engine::tx_done`] reports whether that transmission succeeded.
+//! 5. Arriving bundles go to [`Engine::receive`].
+//! 6. [`Engine::contact_down`] closes the link; [`Engine::tick`] purges expired bundles.
+//!
+//! No allocation, clock or radio is involved, so the simulator and the firmware run the
+//! same code.
+
+use am_types::{CarrierClass, MeshMode, MessageClass, NodeId, Priority, Protection, Timestamp};
+use heapless::Vec;
+
+use crate::bloom::Summary;
+use crate::bundle::{Auth, BundleId, BundleMeta, Destination, UNLIMITED_COPIES};
+use crate::law::{admit, envelope_in, Admission, Envelope, LegalMatrix, LinkProfile, RegProfile};
+use crate::mode::{Declaration, ModeConfig, ModeSource, ModeState};
+use crate::police::{Police, PoliceStats, Policing};
+use crate::policy::{Ctx, Forward, ForwardingPolicy};
+use crate::profile::RoutingMatrix;
+use crate::store::{Insert, Store};
+
+/// Engine errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Error {
+    /// Payload larger than the class allows.
+    TooLarge,
+    /// The store is full of more valuable bundles.
+    StoreFull,
+    /// More concurrent contacts than the engine has peer slots for.
+    TooManyPeers,
+    /// No open contact with that peer.
+    UnknownPeer,
+    /// Subscribed to as many channels as the engine holds.
+    TooManyChannels,
+}
+
+/// The hello exchanged at the start of every contact.
+#[derive(Debug, Clone)]
+pub struct Hello<G> {
+    /// Sender.
+    pub node: NodeId,
+    /// Sender's licence profile and role.
+    pub reg: RegProfile,
+    /// Bundles the sender holds or recently had delivered to it.
+    pub knows: Summary,
+    /// Routing-policy state.
+    pub gossip: Option<G>,
+    /// A periodic refresh on a long-lived link rather than a new contact.
+    pub refresh: bool,
+    /// The mode declaration the sender holds, complete or still gathering signatures.
+    pub decl: Option<Declaration>,
+    /// The sender is a leaf (a handset that only sends its own bundles and receives its
+    /// own): offer it deliveries only.
+    pub leaf: bool,
+    /// Bundles cancelled or superseded by their originator. Receivers that can verify
+    /// the originator's signature drop them and pass the news on (immunity), so
+    /// carrying stops before expiry.
+    pub tombstones: Vec<Tombstone, TOMBSTONES>,
+    /// Channels the sender subscribes to, so peers can deliver to it directly. (For
+    /// closed channels this should be a per-epoch blinded tag, not the id.)
+    pub channels: Vec<u32, CHANNELS>,
+}
+
+/// Tombstones a node keeps and advertises.
+pub const TOMBSTONES: usize = 16;
+
+/// Channels a node can subscribe to.
+pub const CHANNELS: usize = 8;
+
+/// An originator's notice that one of its bundles is cancelled. On the wire it is the
+/// bundle id, the expiry and an Ed25519 signature over both by the originator's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Tombstone {
+    /// The cancelled bundle.
+    pub id: BundleId,
+    /// When the tombstone lapses. Never later than the bundle's own expiry where the
+    /// receiver knows it, so a tombstone cannot keep anything alive.
+    pub expires: Timestamp,
+    /// The key whose signature the crypto layer verified, or `None` if the signature
+    /// was missing or invalid. Only the bundle's originator may cancel it.
+    pub signer: Option<NodeId>,
+}
+
+impl Tombstone {
+    /// Bytes on the wire: source (16) + sequence (4) + expiry (4) + signature (64).
+    pub const WIRE_LEN: usize = 88;
+
+    /// Signed by the bundle's own originator.
+    #[must_use]
+    pub fn is_authentic(&self) -> bool {
+        self.signer == Some(self.id.src)
+    }
+}
+
+/// Longest a tombstone for a bundle this node has never seen is kept (7 days).
+const UNKNOWN_TOMBSTONE_MS: u64 = 7 * 24 * 3_600_000;
+
+/// Options for [`Engine::originate_with`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Originate {
+    /// Most hops the bundle may travel (0 = no limit).
+    pub hop_limit: u8,
+    /// Replication tokens, overriding the policy's initial copies.
+    pub copies: Option<u16>,
+    /// Region hint for the destination (see [`BundleMeta::region`]).
+    pub region: Option<u64>,
+}
+
+/// What happened to a received bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Received {
+    /// This node is the destination and had not seen it before.
+    Delivered,
+    /// This node is the destination and already had it.
+    DuplicateDelivery,
+    /// Stored for forwarding.
+    Stored,
+    /// Stored for forwarding after evicting another bundle.
+    StoredEvicting(BundleMeta),
+    /// Already held.
+    Duplicate,
+    /// Dropped: store full of more valuable bundles.
+    Rejected,
+    /// Dropped: already expired.
+    Expired,
+}
+
+/// A bundle the caller should transmit now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offer {
+    /// The bundle as it should go on the wire (copies and hop count already set).
+    pub meta: BundleMeta,
+    /// The peer is the destination.
+    pub delivery: bool,
+    /// A Mode 2 bridge decrypts it to signed-only for this hop.
+    pub as_plaintext: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InFlight {
+    id: BundleId,
+    give: u16,
+    delivery: bool,
+    handoff: bool,
+    /// Tokens held before a handoff reserved them all.
+    prior: u16,
+}
+
+/// Bundles learned to be at a peer during one contact (beyond its hello summary).
+const LEARNED: usize = 64;
+
+#[derive(Debug, Clone)]
+struct Peer {
+    id: NodeId,
+    link: LinkProfile,
+    env: Option<Envelope>,
+    summary: Summary,
+    learned: Vec<u64, LEARNED>,
+    in_flight: Option<InFlight>,
+    leaf: bool,
+    channels: Vec<u32, CHANNELS>,
+    /// Bundles sent on this link so far, by the neighbour they came from, for fair
+    /// service order within a tier.
+    served: Vec<(Option<NodeId>, u16), SERVED>,
+}
+
+/// Distinct upstream neighbours tracked per link for fair service order.
+const SERVED: usize = 16;
+
+impl Peer {
+    fn served(&self, via: Option<NodeId>) -> u16 {
+        self.served
+            .iter()
+            .find(|(v, _)| *v == via)
+            .map_or(0, |(_, n)| *n)
+    }
+
+    fn note_served(&mut self, via: Option<NodeId>) {
+        if let Some(e) = self.served.iter_mut().find(|(v, _)| *v == via) {
+            e.1 = e.1.saturating_add(1);
+        } else if self.served.push((via, 1)).is_err() {
+            // Forget the least served; it only loses a little priority.
+            if let Some(e) = self.served.iter_mut().min_by_key(|(_, n)| *n) {
+                *e = (via, 1);
+            }
+        }
+    }
+
+    fn knows(&self, d: u64) -> bool {
+        self.summary.contains(d) || self.learned.contains(&d)
+    }
+
+    fn learn(&mut self, d: u64) {
+        if !self.learned.contains(&d) && self.learned.push(d).is_err() {
+            // Forget the oldest; at worst the peer is offered a duplicate it refuses.
+            self.learned.remove(0);
+            let _ = self.learned.push(d);
+        }
+    }
+}
+
+/// Fixed-size ring of delivered-bundle digests.
+#[derive(Debug, Clone)]
+struct Ring<const N: usize> {
+    buf: Vec<u64, N>,
+    next: usize,
+}
+
+impl<const N: usize> Ring<N> {
+    const fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            next: 0,
+        }
+    }
+
+    fn contains(&self, d: u64) -> bool {
+        self.buf.contains(&d)
+    }
+
+    fn push(&mut self, d: u64) {
+        if N == 0 {
+            return;
+        }
+        if self.buf.push(d).is_err() {
+            self.buf[self.next] = d;
+            self.next = (self.next + 1) % N;
+        }
+    }
+}
+
+/// Store-carry-forward engine holding at most `N` bundles and `PEERS` open contacts.
+#[derive(Debug, Clone)]
+pub struct Engine<P, const N: usize, const PEERS: usize> {
+    me: NodeId,
+    reg: RegProfile,
+    policy: P,
+    store: Store<N>,
+    peers: Vec<Peer, PEERS>,
+    delivered: Ring<N>,
+    next_seq: u32,
+    police: Police<64>,
+    credentialed: bool,
+    mode: ModeState,
+    leaf: bool,
+    legal: LegalMatrix,
+    routing: RoutingMatrix,
+    channels: Vec<u32, CHANNELS>,
+    /// (digest, expiry) of cancelled bundles.
+    tombstones: Vec<Tombstone, TOMBSTONES>,
+    tombstones_refused: u32,
+}
+
+impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS> {
+    /// New engine for node `me`.
+    pub fn new(me: NodeId, reg: RegProfile, policy: P) -> Self {
+        Self {
+            me,
+            reg,
+            policy,
+            store: Store::default(),
+            peers: Vec::new(),
+            delivered: Ring::new(),
+            next_seq: 0,
+            police: Police::default(),
+            credentialed: false,
+            mode: ModeState::new(ModeConfig::default(), reg.mode),
+            leaf: false,
+            legal: LegalMatrix::BASELINE,
+            routing: RoutingMatrix::NEUTRAL,
+            channels: Vec::new(),
+            tombstones: Vec::new(),
+            tombstones_refused: 0,
+        }
+    }
+
+    /// This node.
+    pub fn id(&self) -> NodeId {
+        self.me
+    }
+
+    /// This node's licence profile and role.
+    pub fn reg(&self) -> &RegProfile {
+        &self.reg
+    }
+
+    /// Change mesh mode or role at runtime.
+    pub fn set_reg(&mut self, reg: RegProfile) {
+        // `reg.mode` is the configured mode; a declaration in force overrides it at
+        // the next hello, bundle or tick.
+        self.mode.set_base(reg.mode);
+        self.reg = reg;
+    }
+
+    /// The routing policy.
+    pub fn policy(&self) -> &P {
+        &self.policy
+    }
+
+    /// The routing policy, mutably.
+    pub fn policy_mut(&mut self) -> &mut P {
+        &mut self.policy
+    }
+
+    /// The bundle store.
+    pub fn store(&self) -> &Store<N> {
+        &self.store
+    }
+
+    /// Change policing settings.
+    pub fn set_policing(&mut self, cfg: Policing) {
+        self.store.set_fair(cfg.enabled && cfg.per_neighbour);
+        self.police.cfg = cfg;
+    }
+
+    /// What policing has done so far.
+    pub fn police_stats(&self) -> PoliceStats {
+        self.police.stats
+    }
+
+    /// Whether this node's key holds a responder credential.
+    pub fn set_credentialed(&mut self, yes: bool) {
+        self.credentialed = yes;
+    }
+
+    /// Store a bundle built elsewhere as if this node had originated it, for
+    /// example one handed over by a local application gateway. Applies the same
+    /// tier rules as received bundles.
+    pub fn inject(&mut self, mut meta: BundleMeta, now: Timestamp) -> Result<(), Error> {
+        self.police.check(&mut meta, None, now);
+        match self.store.insert(meta, now) {
+            Insert::Stored | Insert::StoredEvicting(_) => Ok(()),
+            Insert::Duplicate | Insert::Rejected => Err(Error::StoreFull),
+        }
+    }
+
+    /// Drop a held bundle without sending it anywhere.
+    pub fn discard(&mut self, id: &BundleId) -> Option<BundleMeta> {
+        self.store.remove(id)
+    }
+
+    /// Limit the store to `limit` bundles (at most `N`).
+    pub fn set_store_limit(&mut self, limit: usize, now: Timestamp) {
+        self.store.set_limit(limit, now);
+    }
+
+    /// Create and store a new bundle from this node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn originate(
+        &mut self,
+        dst: Destination,
+        class: MessageClass,
+        tier: Priority,
+        protection: Protection,
+        size: u32,
+        lifetime_ms: Option<u64>,
+        now: Timestamp,
+    ) -> Result<BundleMeta, Error> {
+        self.originate_with(
+            dst,
+            class,
+            tier,
+            protection,
+            size,
+            lifetime_ms,
+            Originate::default(),
+            now,
+        )
+    }
+
+    /// [`Self::originate`] with a hop limit and an explicit copy budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn originate_with(
+        &mut self,
+        dst: Destination,
+        class: MessageClass,
+        tier: Priority,
+        protection: Protection,
+        size: u32,
+        lifetime_ms: Option<u64>,
+        opts: Originate,
+        now: Timestamp,
+    ) -> Result<BundleMeta, Error> {
+        let rules = class.rules();
+        if size > rules.max_size {
+            return Err(Error::TooLarge);
+        }
+        let mut meta = BundleMeta {
+            id: BundleId {
+                src: self.me,
+                seq: self.next_seq,
+            },
+            dst,
+            class,
+            tier: class.clamp_tier(tier),
+            protection,
+            created: now,
+            lifetime_ms: lifetime_ms.unwrap_or(rules.default_lifetime_ms),
+            size,
+            copies: 1,
+            hops: 0,
+            hop_limit: opts.hop_limit,
+            region: opts.region,
+            backboned: false,
+            auth: if self.credentialed {
+                Auth::Credentialed
+            } else {
+                Auth::Signed
+            },
+        };
+        if class.rules().max_tier == Priority::Responder
+            && matches!(
+                class,
+                MessageClass::ResponderOps | MessageClass::SosAck | MessageClass::Bulletin
+            )
+            && !self.credentialed
+        {
+            meta.tier = Priority::Civilian;
+        }
+        meta.copies = opts.copies.unwrap_or_else(|| {
+            if meta.dst.channel().is_some() {
+                UNLIMITED_COPIES
+            } else {
+                self.policy.initial_copies(&meta)
+            }
+        });
+        match self.store.insert(meta, now) {
+            Insert::Stored | Insert::StoredEvicting(_) => {
+                self.next_seq = self.next_seq.wrapping_add(1);
+                if meta
+                    .dst
+                    .channel()
+                    .is_some_and(|c| self.channels.contains(&c))
+                {
+                    self.delivered.push(meta.id.digest());
+                }
+                Ok(meta)
+            }
+            Insert::Duplicate | Insert::Rejected => Err(Error::StoreFull),
+        }
+    }
+
+    fn slot(&self, peer: NodeId, carrier: CarrierClass) -> Option<usize> {
+        self.peers
+            .iter()
+            .position(|p| p.id == peer && p.link.carrier == carrier)
+    }
+
+    /// Union of the envelopes of the open links to `peer`, skipping slot `except`.
+    fn union_env(&self, peer: NodeId, except: Option<usize>) -> Option<Envelope> {
+        self.peers
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| p.id == peer && Some(*i) != except)
+            .filter_map(|(_, p)| p.env)
+            .reduce(|a, b| a.union(&b))
+    }
+
+    /// A contact with `peer` came up over `link`. Send the returned hello to the peer
+    /// over that link. A node may have several links to the same peer, one per
+    /// carrier class; each is a separate contact.
+    pub fn contact_up(
+        &mut self,
+        peer: NodeId,
+        link: LinkProfile,
+        now: Timestamp,
+    ) -> Result<Hello<P::Gossip>, Error> {
+        if let Some(i) = self.slot(peer, link.carrier) {
+            let p = &mut self.peers[i];
+            p.link = link;
+            p.env = None;
+            p.served.clear();
+        } else {
+            self.peers
+                .push(Peer {
+                    id: peer,
+                    link,
+                    env: None,
+                    summary: Summary::default(),
+                    learned: Vec::new(),
+                    in_flight: None,
+                    leaf: false,
+                    channels: Vec::new(),
+                    served: Vec::new(),
+                })
+                .map_err(|_| Error::TooManyPeers)?;
+        }
+        Ok(self.make_hello(false, now))
+    }
+
+    /// A fresh hello for an open link, to send periodically while a contact lasts
+    /// (RFC 6693 likewise keeps updating predictability during long contacts). The
+    /// receiver treats it as a renewed encounter and refreshes its summary of us.
+    pub fn refresh_hello(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        now: Timestamp,
+    ) -> Option<Hello<P::Gossip>> {
+        self.slot(peer, carrier)?;
+        Some(self.make_hello(true, now))
+    }
+
+    fn make_hello(&mut self, refresh: bool, now: Timestamp) -> Hello<P::Gossip> {
+        self.tombstones.retain(|t| t.expires > now);
+        Hello {
+            node: self.me,
+            reg: self.reg,
+            knows: Summary::build(
+                self.store.len() + self.delivered.buf.len() + self.tombstones.len(),
+                self.store
+                    .iter_with_digest()
+                    .map(|(_, d)| d)
+                    .chain(self.delivered.buf.iter().copied())
+                    .chain(self.tombstones.iter().map(|t| t.id.digest())),
+            ),
+            gossip: self.policy.gossip(now),
+            refresh,
+            decl: self.mode.advertise(now),
+            leaf: self.leaf,
+            tombstones: self.tombstones.clone(),
+            channels: self.channels.clone(),
+        }
+    }
+
+    /// Size of a hello on the wire, for overhead accounting.
+    pub fn hello_wire_len(&self, h: &Hello<P::Gossip>) -> usize {
+        // node id + reg flags + summary length + summary + gossip.
+        16 + 1
+            + 2
+            + h.knows.wire_len()
+            + h.gossip
+                .as_ref()
+                .map_or(0, |g| self.policy.gossip_wire_len(g))
+            + h.decl.map_or(0, |d| d.wire_len())
+            + if h.tombstones.is_empty() {
+                0
+            } else {
+                1 + Tombstone::WIRE_LEN * h.tombstones.len()
+            }
+            + if h.channels.is_empty() {
+                0
+            } else {
+                1 + 4 * h.channels.len()
+            }
+    }
+
+    /// The peer's hello arrived over the link of class `carrier`; that link is now
+    /// open for bundles.
+    pub fn on_hello(
+        &mut self,
+        hello: &Hello<P::Gossip>,
+        carrier: CarrierClass,
+        now: Timestamp,
+    ) -> Result<(), Error> {
+        if let Some(d) = &hello.decl {
+            self.mode.merge(d, now);
+        }
+        for t in &hello.tombstones {
+            self.bury(*t, now);
+        }
+        self.sync_mode(now);
+        let reg = self.reg;
+        let i = self.slot(hello.node, carrier).ok_or(Error::UnknownPeer)?;
+        let before = self.union_env(hello.node, Some(i));
+        let p = &mut self.peers[i];
+        let env = envelope_in(&self.legal, &p.link, &reg, &hello.reg);
+        p.env = Some(env);
+        p.summary.clone_from(&hello.knows);
+        p.learned.clear();
+        p.leaf = hello.leaf;
+        p.channels.clone_from(&hello.channels);
+        let after = before.map_or(env, |b| b.union(&env));
+        if hello.refresh {
+            // A renewed encounter over everything currently open to this peer.
+            self.policy.on_contact_up(hello.node, &after, None, now);
+            if let Some(g) = &hello.gossip {
+                self.policy.on_gossip(hello.node, g, now);
+            }
+            return Ok(());
+        }
+        if before != Some(after) {
+            self.policy
+                .on_contact_up(hello.node, &after, before.as_ref(), now);
+        }
+        if before.is_none() {
+            if let Some(g) = &hello.gossip {
+                self.policy.on_gossip(hello.node, g, now);
+            }
+        }
+        Ok(())
+    }
+
+    /// The contact with `peer` over `carrier` ended. A transmission in flight on it is
+    /// lost.
+    pub fn contact_down(&mut self, peer: NodeId, carrier: CarrierClass, now: Timestamp) {
+        if let Some(pos) = self.slot(peer, carrier) {
+            let p = self.peers.swap_remove(pos);
+            if let Some(f) = p.in_flight {
+                self.release(&f);
+            }
+            if !self.peers.iter().any(|q| q.id == peer) {
+                self.policy.on_contact_down(peer, now);
+            }
+        }
+    }
+
+    /// Number of open links.
+    pub fn open_contacts(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// The next bundle to send to `peer` over `carrier`, if that link is open and idle
+    /// and there is one.
+    pub fn next_for(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        now: Timestamp,
+    ) -> Option<Offer> {
+        let me = self.me;
+        let reg = self.reg;
+        let si = self.slot(peer, carrier)?;
+        let p = &self.peers[si];
+        let env = p.env?;
+        if p.in_flight.is_some() {
+            return None;
+        }
+        let ctx = Ctx {
+            me,
+            peer,
+            env: &env,
+            now,
+        };
+        let busy_elsewhere = |id: &BundleId| {
+            self.peers
+                .iter()
+                .any(|q| q.id == peer && q.in_flight.is_some_and(|f| f.id == *id))
+        };
+        // (ordering key, offer, tokens given, handoff, upstream neighbour)
+        type Candidate = (
+            (u8, bool, u16, u8, Timestamp),
+            Offer,
+            u16,
+            bool,
+            Option<NodeId>,
+        );
+        let mut best: Option<Candidate> = None;
+        for ((m, d), via) in self.store.iter_with_digest().zip(self.store.vias()) {
+            if m.is_expired(now) || m.copies == 0 || p.knows(d) || busy_elsewhere(&m.id) {
+                continue;
+            }
+            if m.hop_limit != 0 && m.hops >= m.hop_limit {
+                continue;
+            }
+            let adm = admit(m, &env, &reg);
+            if !adm.is_allowed() {
+                continue;
+            }
+            let route = self.routing.rule(reg.mode, env.carrier, m.tier);
+            if !route.enabled {
+                continue;
+            }
+            let delivery =
+                m.dst.is(peer) || m.dst.channel().is_some_and(|c| p.channels.contains(&c));
+            let mut handoff = false;
+            if !delivery && (p.leaf || (self.leaf && m.id.src != me)) {
+                continue;
+            }
+            let give = if m.dst.channel().is_some() && !self.leaf {
+                // Fan-out spreads by its own copy budget, not by the unicast policy,
+                // whose delivery estimates are per node and mean nothing for a group.
+                // Members hand the bundle on to members they meet even with one token.
+                if m.copies == UNLIMITED_COPIES {
+                    UNLIMITED_COPIES
+                } else if m.copies > 1 {
+                    m.copies / 2
+                } else if delivery {
+                    0
+                } else {
+                    continue;
+                }
+            } else if delivery {
+                0
+            } else if self.leaf {
+                // A leaf hands its own bundles, with every copy, to the first relay.
+                handoff = true;
+                if m.copies == UNLIMITED_COPIES {
+                    1
+                } else {
+                    m.copies
+                }
+            } else {
+                match self.policy.decide(m, &ctx) {
+                    Forward::No => continue,
+                    Forward::Handoff => {
+                        handoff = true;
+                        if m.copies == UNLIMITED_COPIES {
+                            1
+                        } else {
+                            m.copies
+                        }
+                    }
+                    Forward::Replicate { give } if m.copies == UNLIMITED_COPIES => give,
+                    Forward::Replicate { give } => {
+                        let g = give.min(m.copies.saturating_sub(1));
+                        if g == 0 {
+                            continue;
+                        }
+                        g
+                    }
+                }
+            };
+            // Tier first, then deliveries before relays, then the upstream neighbour
+            // served least on this link (round-robin, so one flooding neighbour cannot
+            // monopolise a contact), then carrier preference, then earliest expiry.
+            let served = if self.police.cfg.enabled && self.police.cfg.per_neighbour {
+                p.served(via)
+            } else {
+                0
+            };
+            let key = (
+                m.tier as u8,
+                !delivery,
+                served,
+                route.preference,
+                m.expires(),
+            );
+            if best.as_ref().is_some_and(|(k, _, _, _, _)| *k <= key) {
+                continue;
+            }
+            let mut out = *m;
+            out.hops = out.hops.saturating_add(1);
+            out.backboned |= env.carrier == CarrierClass::Internet;
+            if m.copies != UNLIMITED_COPIES {
+                out.copies = if give == 0 { 1 } else { give };
+            }
+            best = Some((
+                key,
+                Offer {
+                    meta: out,
+                    delivery,
+                    as_plaintext: adm == Admission::AllowedAsPlaintext,
+                },
+                give,
+                handoff,
+                via,
+            ));
+        }
+        let (_, offer, give, handoff, via) = best?;
+        self.peers[si].note_served(via);
+        let mut prior = 0;
+        // Reserve the tokens now, so concurrent contacts cannot hand out the same ones.
+        if give > 0 || handoff {
+            if let Some(m) = self.store.get_mut(&offer.meta.id) {
+                prior = m.copies;
+                if handoff {
+                    m.copies = 0;
+                } else if m.copies != UNLIMITED_COPIES {
+                    m.copies -= give;
+                }
+            }
+        }
+        self.peers[si].in_flight = Some(InFlight {
+            id: offer.meta.id,
+            give,
+            delivery: offer.delivery,
+            handoff,
+            prior,
+        });
+        Some(offer)
+    }
+
+    /// Return tokens reserved for a transfer that did not happen.
+    fn release(&mut self, f: &InFlight) {
+        if f.give == 0 && !f.handoff {
+            return;
+        }
+        if let Some(m) = self.store.get_mut(&f.id) {
+            if f.handoff {
+                m.copies = f.prior;
+            } else if m.copies != UNLIMITED_COPIES {
+                m.copies = m.copies.saturating_add(f.give);
+            }
+        }
+    }
+
+    fn learn_all(&mut self, peer: NodeId, d: u64) {
+        for p in self.peers.iter_mut().filter(|p| p.id == peer) {
+            p.learn(d);
+        }
+    }
+
+    /// The transmission started by the last [`Engine::next_for`] to `peer` over
+    /// `carrier` finished.
+    pub fn tx_done(&mut self, peer: NodeId, carrier: CarrierClass, ok: bool, now: Timestamp) {
+        let Some(i) = self.slot(peer, carrier) else {
+            return;
+        };
+        let Some(f) = self.peers[i].in_flight.take() else {
+            return;
+        };
+        if !ok {
+            self.release(&f);
+            return;
+        }
+        let d = f.id.digest();
+        self.learn_all(peer, d);
+        self.policy.on_sent(&f.id, peer, carrier, now);
+        let fanout = self
+            .store
+            .get(&f.id)
+            .is_some_and(|m| m.dst.channel().is_some());
+        if f.delivery && fanout {
+            // One member has it; the others may not. Keep carrying it.
+        } else if f.delivery {
+            // The destination has it: this copy has done its job.
+            self.store.remove(&f.id);
+            self.delivered.push(d);
+        } else if f.handoff {
+            // Custody moved to the peer.
+            self.store.remove(&f.id);
+        }
+    }
+
+    /// A bundle arrived from `from`.
+    pub fn receive(&mut self, from: NodeId, mut meta: BundleMeta, now: Timestamp) -> Received {
+        let d = meta.id.digest();
+        self.learn_all(from, d);
+        if meta.is_expired(now) {
+            return Received::Expired;
+        }
+        if meta.tier != Priority::Sos && self.tombstones.iter().any(|t| t.id == meta.id) {
+            return Received::Rejected;
+        }
+        if let Some(c) = meta.dst.channel() {
+            if self.channels.contains(&c) {
+                if self.delivered.contains(d) || self.store.contains(&meta.id) {
+                    return Received::DuplicateDelivery;
+                }
+                // Deliver locally and keep carrying it for the other members.
+                self.delivered.push(d);
+                self.police.check(&mut meta, Some(from), now);
+                if !self.leaf {
+                    if self.police.cfg.enabled {
+                        self.enforce_quota(&meta, now);
+                    }
+                    let _ = self.store.insert_via(meta, Some(from), now);
+                }
+                return Received::Delivered;
+            }
+        }
+        if meta.dst.is(self.me) {
+            if self.delivered.contains(d) {
+                return Received::DuplicateDelivery;
+            }
+            self.delivered.push(d);
+            self.note_sos(&meta, from, now);
+            return Received::Delivered;
+        }
+        if self.delivered.contains(d) || self.store.contains(&meta.id) {
+            return Received::Duplicate;
+        }
+        if self.leaf {
+            // Leaves carry nothing for others.
+            return Received::Rejected;
+        }
+        self.police.check(&mut meta, Some(from), now);
+        self.note_sos(&meta, from, now);
+        if self.police.cfg.enabled {
+            self.enforce_quota(&meta, now);
+        }
+        match self.store.insert_via(meta, Some(from), now) {
+            Insert::Stored => Received::Stored,
+            Insert::StoredEvicting(v) => Received::StoredEvicting(v),
+            Insert::Duplicate => Received::Duplicate,
+            Insert::Rejected => Received::Rejected,
+        }
+    }
+
+    /// Make room if `meta`'s sender already holds its quota of this tier here.
+    fn enforce_quota(&mut self, meta: &BundleMeta, _now: Timestamp) {
+        let quota = self.police.quota(meta.auth, self.store.limit());
+        let mut count = 0usize;
+        let mut oldest: Option<(Timestamp, BundleId)> = None;
+        for m in self.store.iter() {
+            if m.id.src == meta.id.src && m.tier == meta.tier {
+                count += 1;
+                if oldest.is_none_or(|(t, _)| m.created < t) {
+                    oldest = Some((m.created, m.id));
+                }
+            }
+        }
+        if count >= quota {
+            if let Some((_, id)) = oldest {
+                self.store.remove(&id);
+                self.police.stats.quota_evictions += 1;
+            }
+        }
+    }
+
+    /// Purge expired bundles, calling `f` on each.
+    pub fn tick(&mut self, now: Timestamp, f: impl FnMut(&BundleMeta)) {
+        self.store.purge_expired(now, f);
+        self.sync_mode(now);
+    }
+
+    /// Subscribe to a channel: bundles to it are delivered here and still carried on.
+    pub fn join_channel(&mut self, channel: u32) -> Result<(), Error> {
+        if !self.channels.contains(&channel) {
+            self.channels
+                .push(channel)
+                .map_err(|_| Error::TooManyChannels)?;
+        }
+        Ok(())
+    }
+
+    /// Unsubscribe from a channel.
+    pub fn leave_channel(&mut self, channel: u32) {
+        self.channels.retain(|c| *c != channel);
+    }
+
+    /// Cancel a bundle this node originated (an SOS resolved, a bulletin replaced by a
+    /// newer version). It is dropped here, and a tombstone spreads on hellos so other
+    /// nodes drop it and stop carrying it, until the bundle would have expired anyway.
+    /// The crypto layer signs the tombstone with this node's key. SOS bundles cannot be
+    /// cancelled: a distress call is closed by an acknowledgement, not withdrawn.
+    pub fn cancel(&mut self, id: &BundleId, now: Timestamp) -> bool {
+        if id.src != self.me {
+            return false;
+        }
+        let held = self.store.get(id).copied();
+        if held.is_some_and(|m| m.tier == Priority::Sos) {
+            return false;
+        }
+        let expires = held.map_or(now.plus_ms(UNKNOWN_TOMBSTONE_MS), |m| m.expires());
+        self.bury(
+            Tombstone {
+                id: *id,
+                expires,
+                signer: Some(self.me),
+            },
+            now,
+        );
+        true
+    }
+
+    /// Apply a tombstone: drop the bundle it names and remember it, so the bundle is not
+    /// taken back and the news travels on. Ignored unless signed by the bundle's
+    /// originator (when policing is on), and never applied to an SOS bundle. Its life
+    /// is clamped to the held bundle's expiry, or to a week for a bundle not seen here.
+    fn bury(&mut self, mut t: Tombstone, now: Timestamp) {
+        if self.police.cfg.enabled && !t.is_authentic() {
+            self.tombstones_refused = self.tombstones_refused.saturating_add(1);
+            return;
+        }
+        if t.expires <= now || self.tombstones.iter().any(|x| x.id == t.id) {
+            return;
+        }
+        let held = self.store.get(&t.id).copied();
+        if let Some(m) = held {
+            if m.tier == Priority::Sos {
+                return;
+            }
+            self.store.remove(&m.id);
+            t.expires = t.expires.min(m.expires());
+        } else {
+            t.expires = t.expires.min(now.plus_ms(UNKNOWN_TOMBSTONE_MS));
+        }
+        if self.tombstones.is_full() {
+            // Forget the one that lapses first.
+            if let Some(pos) = self
+                .tombstones
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, x)| x.expires)
+                .map(|(i, _)| i)
+            {
+                self.tombstones.swap_remove(pos);
+            }
+        }
+        let _ = self.tombstones.push(t);
+    }
+
+    /// Tombstones held and advertised now.
+    pub fn tombstones(&self) -> &[Tombstone] {
+        &self.tombstones
+    }
+
+    /// Channels this node subscribes to.
+    pub fn channels(&self) -> &[u32] {
+        &self.channels
+    }
+
+    /// Sequence number the next originated bundle will get.
+    pub fn next_seq(&self) -> u32 {
+        self.next_seq
+    }
+
+    /// Set the next sequence number. A host that keeps no engine state across restarts
+    /// must restore it, or new bundles reuse old ids and peers that remember those ids
+    /// treat them as duplicates.
+    pub fn set_next_seq(&mut self, seq: u32) {
+        self.next_seq = seq;
+    }
+
+    /// Tombstones refused because they were not signed by the bundle's originator.
+    pub fn tombstones_refused(&self) -> u32 {
+        self.tombstones_refused
+    }
+
+    /// Set the legal rules (from the regional tables). Links opened from now on use
+    /// them; open links pick them up at their next hello.
+    pub fn set_legal_matrix(&mut self, legal: LegalMatrix) {
+        self.legal = legal;
+    }
+
+    /// The legal rules in force.
+    pub fn legal_matrix(&self) -> &LegalMatrix {
+        &self.legal
+    }
+
+    /// Set routing preferences. They apply within the legal envelope, never beyond it.
+    pub fn set_routing_matrix(&mut self, routing: RoutingMatrix) {
+        self.routing = routing;
+    }
+
+    /// Make this node a leaf: it originates and receives its own bundles and relays
+    /// nothing. Peers learn this from its hellos.
+    pub fn set_leaf(&mut self, leaf: bool) {
+        self.leaf = leaf;
+    }
+
+    /// Configure mode declarations: threshold, this node's declarer index, and the
+    /// local SOS switch.
+    pub fn set_mode_config(&mut self, cfg: ModeConfig) {
+        self.mode = ModeState::new(cfg, self.reg.mode);
+    }
+
+    /// Sign a mode declaration with this node's declarer key; false if it has none.
+    /// The signature spreads on hellos and merges with other declarers'.
+    pub fn declare(&mut self, epoch: u16, mode: MeshMode, now: Timestamp) -> bool {
+        let ok = self.mode.sign(epoch, mode, now);
+        self.sync_mode(now);
+        ok
+    }
+
+    /// The mesh mode in force at this node, and why.
+    pub fn mode(&self, now: Timestamp) -> (MeshMode, ModeSource) {
+        self.mode.mode(now)
+    }
+
+    fn sync_mode(&mut self, now: Timestamp) {
+        self.reg.mode = self.mode.mode(now).0;
+    }
+
+    /// Count a signed, still-SOS bundle, received from radio neighbour `from`, towards
+    /// the local emergency switch. By default only a credentialed sender (anywhere) or
+    /// the neighbour an SOS came from directly counts, so self-made keys behind one
+    /// radio count once and relayed uncredentialed SOS does not count.
+    fn note_sos(&mut self, meta: &BundleMeta, from: NodeId, now: Timestamp) {
+        if meta.class != MessageClass::Sos
+            || meta.tier != Priority::Sos
+            || meta.auth == Auth::Unsigned
+        {
+            return;
+        }
+        let witness = if !self.mode.cfg().auto_by_neighbour || meta.auth == Auth::Credentialed {
+            Some(meta.id.src)
+        } else if meta.hops <= 1 {
+            Some(from)
+        } else {
+            None
+        };
+        if witness.is_some_and(|w| self.mode.saw_sos(w, now)) {
+            self.sync_mode(now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{Epidemic, SprayAndWait};
+
+    const LF: LinkProfile = LinkProfile {
+        carrier: CarrierClass::LicenceFree,
+        bitrate_bps: 5_000,
+        duty_cycle_permille: 10,
+    };
+    const HAM: LinkProfile = LinkProfile {
+        carrier: CarrierClass::Amateur,
+        bitrate_bps: 1_200,
+        duty_cycle_permille: 1000,
+    };
+
+    fn n(i: u32) -> NodeId {
+        NodeId::from_index(i)
+    }
+
+    fn connect<P: ForwardingPolicy, const N: usize, const K: usize>(
+        a: &mut Engine<P, N, K>,
+        b: &mut Engine<P, N, K>,
+        link: LinkProfile,
+    ) {
+        let t = Timestamp(0);
+        let ha = a.contact_up(b.id(), link, t).unwrap();
+        let hb = b.contact_up(a.id(), link, t).unwrap();
+        a.on_hello(&hb, link.carrier, t).unwrap();
+        b.on_hello(&ha, link.carrier, t).unwrap();
+    }
+
+    fn pump_on<P: ForwardingPolicy, const N: usize, const K: usize>(
+        a: &mut Engine<P, N, K>,
+        b: &mut Engine<P, N, K>,
+        c: CarrierClass,
+    ) -> usize {
+        let t = Timestamp(1);
+        let mut sent = 0;
+        while let Some(o) = a.next_for(b.id(), c, t) {
+            b.receive(a.id(), o.meta, t);
+            a.tx_done(b.id(), c, true, t);
+            sent += 1;
+        }
+        sent
+    }
+
+    fn pump<P: ForwardingPolicy, const N: usize, const K: usize>(
+        a: &mut Engine<P, N, K>,
+        b: &mut Engine<P, N, K>,
+    ) -> usize {
+        pump_on(a, b, CarrierClass::LicenceFree)
+    }
+
+    #[test]
+    fn epidemic_relays_and_delivers() {
+        let reg = RegProfile::default();
+        let mut a: Engine<Epidemic, 8, 4> = Engine::new(n(1), reg, Epidemic);
+        let mut b: Engine<Epidemic, 8, 4> = Engine::new(n(2), reg, Epidemic);
+        let mut c: Engine<Epidemic, 8, 4> = Engine::new(n(3), reg, Epidemic);
+        a.originate(
+            Destination::Node(n(3)),
+            MessageClass::Chat,
+            Priority::Civilian,
+            Protection::EndToEnd,
+            100,
+            None,
+            Timestamp(0),
+        )
+        .unwrap();
+        connect(&mut a, &mut b, LF);
+        assert_eq!(pump(&mut a, &mut b), 1);
+        assert_eq!(pump(&mut a, &mut b), 0, "peer now holds it");
+        connect(&mut b, &mut c, LF);
+        let lf = CarrierClass::LicenceFree;
+        let o = b.next_for(n(3), lf, Timestamp(2)).unwrap();
+        assert!(o.delivery);
+        assert_eq!(c.receive(n(2), o.meta, Timestamp(2)), Received::Delivered);
+        b.tx_done(n(3), lf, true, Timestamp(2));
+        assert!(b.store().is_empty(), "carrier drops a delivered bundle");
+    }
+
+    #[test]
+    fn encrypted_bundle_waits_on_amateur_link() {
+        let reg = RegProfile {
+            amateur_licensed: true,
+            ..RegProfile::default()
+        };
+        let mut a: Engine<Epidemic, 8, 4> = Engine::new(n(1), reg, Epidemic);
+        let mut b: Engine<Epidemic, 8, 4> = Engine::new(n(2), reg, Epidemic);
+        a.originate(
+            Destination::Node(n(2)),
+            MessageClass::Chat,
+            Priority::Civilian,
+            Protection::EndToEnd,
+            100,
+            None,
+            Timestamp(0),
+        )
+        .unwrap();
+        a.originate(
+            Destination::Node(n(2)),
+            MessageClass::Sos,
+            Priority::Sos,
+            Protection::SignedOnly,
+            100,
+            None,
+            Timestamp(0),
+        )
+        .unwrap();
+        connect(&mut a, &mut b, HAM);
+        assert_eq!(
+            pump_on(&mut a, &mut b, CarrierClass::Amateur),
+            1,
+            "only the signed SOS crosses"
+        );
+        assert_eq!(a.store().len(), 1);
+        // A licence-free link to the same peer opens alongside: the chat goes there.
+        connect(&mut a, &mut b, LF);
+        assert_eq!(pump(&mut a, &mut b), 1);
+        assert!(a.store().is_empty());
+    }
+
+    #[test]
+    fn spray_halves_tokens_then_waits() {
+        let reg = RegProfile::default();
+        let sw = SprayAndWait { copies: 4 };
+        let mut a: Engine<SprayAndWait, 8, 4> = Engine::new(n(1), reg, sw);
+        let mut b: Engine<SprayAndWait, 8, 4> = Engine::new(n(2), reg, sw);
+        let mut c: Engine<SprayAndWait, 8, 4> = Engine::new(n(3), reg, sw);
+        let mut d: Engine<SprayAndWait, 8, 4> = Engine::new(n(4), reg, sw);
+        let m = a
+            .originate(
+                Destination::Node(n(9)),
+                MessageClass::Chat,
+                Priority::Civilian,
+                Protection::SignedOnly,
+                10,
+                None,
+                Timestamp(0),
+            )
+            .unwrap();
+        connect(&mut a, &mut b, LF);
+        pump(&mut a, &mut b);
+        assert_eq!(a.store().get(&m.id).unwrap().copies, 2);
+        assert_eq!(b.store().get(&m.id).unwrap().copies, 2);
+        connect(&mut a, &mut c, LF);
+        pump(&mut a, &mut c);
+        assert_eq!(a.store().get(&m.id).unwrap().copies, 1);
+        connect(&mut a, &mut d, LF);
+        assert_eq!(pump(&mut a, &mut d), 0, "wait phase");
+    }
+
+    #[test]
+    fn spray_tokens_are_not_double_spent_across_contacts() {
+        let reg = RegProfile::default();
+        let sw = SprayAndWait { copies: 2 };
+        let mut a: Engine<SprayAndWait, 8, 4> = Engine::new(n(1), reg, sw);
+        let mut b: Engine<SprayAndWait, 8, 4> = Engine::new(n(2), reg, sw);
+        let mut c: Engine<SprayAndWait, 8, 4> = Engine::new(n(3), reg, sw);
+        a.originate(
+            Destination::Node(n(9)),
+            MessageClass::Chat,
+            Priority::Civilian,
+            Protection::SignedOnly,
+            10,
+            None,
+            Timestamp(0),
+        )
+        .unwrap();
+        connect(&mut a, &mut b, LF);
+        connect(&mut a, &mut c, LF);
+        assert!(a
+            .next_for(n(2), CarrierClass::LicenceFree, Timestamp(1))
+            .is_some());
+        assert!(
+            a.next_for(n(3), CarrierClass::LicenceFree, Timestamp(1))
+                .is_none(),
+            "the only spare token is in flight"
+        );
+        a.tx_done(n(2), CarrierClass::LicenceFree, false, Timestamp(1));
+        assert!(
+            a.next_for(n(3), CarrierClass::LicenceFree, Timestamp(1))
+                .is_some(),
+            "failed transfer returns it"
+        );
+    }
+
+    /// Hands off single copies to any peer (for testing custody transfer).
+    struct AlwaysHandoff;
+    impl ForwardingPolicy for AlwaysHandoff {
+        type Gossip = ();
+        fn name(&self) -> &'static str {
+            "always-handoff"
+        }
+        fn initial_copies(&self, _: &BundleMeta) -> u16 {
+            1
+        }
+        fn decide(&self, _: &BundleMeta, _: &Ctx<'_>) -> Forward {
+            Forward::Handoff
+        }
+    }
+
+    #[test]
+    fn handoff_moves_custody_and_failure_restores_it() {
+        let reg = RegProfile::default();
+        let mut a: Engine<AlwaysHandoff, 8, 4> = Engine::new(n(1), reg, AlwaysHandoff);
+        let mut b: Engine<AlwaysHandoff, 8, 4> = Engine::new(n(2), reg, AlwaysHandoff);
+        let m = a
+            .originate(
+                Destination::Node(n(9)),
+                MessageClass::Chat,
+                Priority::Civilian,
+                Protection::SignedOnly,
+                10,
+                None,
+                Timestamp(0),
+            )
+            .unwrap();
+        connect(&mut a, &mut b, LF);
+        let lf = CarrierClass::LicenceFree;
+        assert!(a.next_for(n(2), lf, Timestamp(1)).is_some());
+        a.tx_done(n(2), lf, false, Timestamp(1));
+        assert_eq!(a.store().get(&m.id).unwrap().copies, 1);
+        assert_eq!(pump(&mut a, &mut b), 1);
+        assert!(a.store().is_empty());
+        assert_eq!(b.store().get(&m.id).unwrap().copies, 1);
+    }
+
+    #[test]
+    fn sos_goes_before_civilian() {
+        let reg = RegProfile::default();
+        let mut a: Engine<Epidemic, 8, 4> = Engine::new(n(1), reg, Epidemic);
+        let mut b: Engine<Epidemic, 8, 4> = Engine::new(n(2), reg, Epidemic);
+        for (class, tier) in [
+            (MessageClass::Chat, Priority::Civilian),
+            (MessageClass::Sos, Priority::Sos),
+        ] {
+            a.originate(
+                Destination::Node(n(7)),
+                class,
+                tier,
+                Protection::SignedOnly,
+                10,
+                None,
+                Timestamp(0),
+            )
+            .unwrap();
+        }
+        connect(&mut a, &mut b, LF);
+        assert_eq!(
+            a.next_for(n(2), CarrierClass::LicenceFree, Timestamp(1))
+                .unwrap()
+                .meta
+                .tier,
+            Priority::Sos
+        );
+    }
+
+    #[test]
+    fn threshold_declaration_gathers_signatures_on_hellos() {
+        let reg = RegProfile::default();
+        let mk = |i: u32, declarer: Option<u8>| {
+            let mut e: Engine<Epidemic, 8, 4> = Engine::new(n(i), reg, Epidemic);
+            e.set_mode_config(ModeConfig {
+                k: 2,
+                declarer,
+                ..ModeConfig::default()
+            });
+            e
+        };
+        let (mut a, mut b, mut c) = (mk(1, Some(0)), mk(2, Some(1)), mk(3, None));
+        let t = Timestamp(0);
+        assert!(a.declare(1, MeshMode::Emergency, t));
+        assert!(b.declare(1, MeshMode::Emergency, t));
+        assert!(!c.declare(1, MeshMode::Emergency, t), "not a declarer");
+        assert_eq!(a.mode(t).0, MeshMode::Normal, "one of two signatures");
+        connect(&mut a, &mut c, LF);
+        assert_eq!(c.mode(t).0, MeshMode::Normal);
+        connect(&mut b, &mut c, LF);
+        assert_eq!(c.mode(t), (MeshMode::Emergency, ModeSource::Declared));
+        assert_eq!(c.reg().mode, MeshMode::Emergency);
+        c.contact_down(n(1), CarrierClass::LicenceFree, t);
+        connect(&mut a, &mut c, LF);
+        assert_eq!(a.mode(t).0, MeshMode::Emergency, "learned from c");
+    }
+
+    #[test]
+    fn leaf_offloads_its_own_bundles_and_carries_nothing_else() {
+        let reg = RegProfile::default();
+        let mut phone: Engine<SprayAndWait, 8, 4> =
+            Engine::new(n(1), reg, SprayAndWait { copies: 4 });
+        let mut node: Engine<SprayAndWait, 8, 4> =
+            Engine::new(n(2), reg, SprayAndWait { copies: 4 });
+        let mut other: Engine<SprayAndWait, 8, 4> =
+            Engine::new(n(3), reg, SprayAndWait { copies: 4 });
+        phone.set_leaf(true);
+        let t = Timestamp(0);
+        let mine = phone
+            .originate(
+                Destination::Node(n(9)),
+                MessageClass::Chat,
+                Priority::Civilian,
+                Protection::EndToEnd,
+                100,
+                None,
+                t,
+            )
+            .unwrap();
+        other
+            .originate(
+                Destination::Node(n(9)),
+                MessageClass::Chat,
+                Priority::Civilian,
+                Protection::EndToEnd,
+                100,
+                None,
+                t,
+            )
+            .unwrap();
+        connect(&mut phone, &mut node, LF);
+        assert_eq!(pump(&mut phone, &mut node), 1);
+        let held = node.store().get(&mine.id).unwrap();
+        assert_eq!(held.copies, 4, "all copies handed over");
+        assert!(phone.store().get(&mine.id).is_none_or(|m| m.copies == 0));
+        connect(&mut other, &mut phone, LF);
+        assert_eq!(
+            pump(&mut other, &mut phone),
+            0,
+            "nothing relayed via a leaf"
+        );
+    }
+
+    #[test]
+    fn routing_matrix_can_reserve_a_carrier_for_sos() {
+        let reg = RegProfile::default();
+        let mut a: Engine<Epidemic, 8, 4> = Engine::new(n(1), reg, Epidemic);
+        let mut b: Engine<Epidemic, 8, 4> = Engine::new(n(2), reg, Epidemic);
+        let mut m = RoutingMatrix::NEUTRAL;
+        for tier in [Priority::Responder, Priority::Civilian] {
+            m.rule_mut(MeshMode::Normal, CarrierClass::LicenceFree, tier)
+                .enabled = false;
+        }
+        a.set_routing_matrix(m);
+        let t = Timestamp(0);
+        for (class, tier) in [
+            (MessageClass::Chat, Priority::Civilian),
+            (MessageClass::Sos, Priority::Sos),
+        ] {
+            a.originate(
+                Destination::Node(n(9)),
+                class,
+                tier,
+                Protection::SignedOnly,
+                100,
+                None,
+                t,
+            )
+            .unwrap();
+        }
+        connect(&mut a, &mut b, LF);
+        assert_eq!(pump(&mut a, &mut b), 1, "only the SOS bundle");
+        assert!(b.store().iter().all(|m| m.tier == Priority::Sos));
+    }
+
+    fn chat_to_channel<P: ForwardingPolicy, const N: usize, const K: usize>(
+        e: &mut Engine<P, N, K>,
+        opts: Originate,
+    ) -> BundleMeta {
+        e.originate_with(
+            Destination::Channel(7),
+            MessageClass::Chat,
+            Priority::Civilian,
+            Protection::SignedOnly,
+            100,
+            None,
+            opts,
+            Timestamp(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn channel_bundles_are_delivered_to_members_and_carried_on() {
+        let reg = RegProfile::default();
+        let mut a: Engine<SprayAndWait, 8, 4> = Engine::new(n(1), reg, SprayAndWait { copies: 1 });
+        let mut b: Engine<SprayAndWait, 8, 4> = Engine::new(n(2), reg, SprayAndWait { copies: 1 });
+        let mut c: Engine<SprayAndWait, 8, 4> = Engine::new(n(3), reg, SprayAndWait { copies: 1 });
+        b.join_channel(7).unwrap();
+        c.join_channel(7).unwrap();
+        // One token: no relaying through non-members, but members get direct delivery.
+        let m = chat_to_channel(
+            &mut a,
+            Originate {
+                copies: Some(1),
+                ..Originate::default()
+            },
+        );
+        connect(&mut a, &mut b, LF);
+        assert_eq!(pump(&mut a, &mut b), 1);
+        assert!(b.store().contains(&m.id), "a member keeps carrying it");
+        connect(&mut b, &mut c, LF);
+        assert_eq!(pump(&mut b, &mut c), 1);
+        assert_eq!(
+            pump(&mut b, &mut c),
+            0,
+            "no repeats to a member that has it"
+        );
+        assert!(
+            a.store().contains(&m.id),
+            "no finality: the origin keeps it too"
+        );
+    }
+
+    #[test]
+    fn fanout_ignores_the_unicast_policy_and_spends_its_copy_budget() {
+        let reg = RegProfile::default();
+        // Spray-and-wait with one token would never relay a unicast bundle.
+        let mk = |i| -> Engine<SprayAndWait, 8, 4> {
+            Engine::new(n(i), reg, SprayAndWait { copies: 1 })
+        };
+        let (mut a, mut b, mut c, mut d) = (mk(1), mk(2), mk(3), mk(4));
+        d.join_channel(7).unwrap();
+        let m = chat_to_channel(
+            &mut a,
+            Originate {
+                copies: Some(2),
+                ..Originate::default()
+            },
+        );
+        connect(&mut a, &mut b, LF);
+        assert_eq!(
+            pump(&mut a, &mut b),
+            1,
+            "a non-member carrier gets one token"
+        );
+        assert_eq!(a.store().get(&m.id).map(|x| x.copies), Some(1));
+        connect(&mut b, &mut c, LF);
+        assert_eq!(pump(&mut b, &mut c), 0, "budget spent: no more carriers");
+        connect(&mut b, &mut d, LF);
+        assert_eq!(pump(&mut b, &mut d), 1, "but members still get it");
+    }
+
+    #[test]
+    fn hop_limit_bounds_the_flood() {
+        let reg = RegProfile::default();
+        let mut a: Engine<Epidemic, 8, 4> = Engine::new(n(1), reg, Epidemic);
+        let mut b: Engine<Epidemic, 8, 4> = Engine::new(n(2), reg, Epidemic);
+        let mut c: Engine<Epidemic, 8, 4> = Engine::new(n(3), reg, Epidemic);
+        chat_to_channel(
+            &mut a,
+            Originate {
+                hop_limit: 1,
+                copies: None,
+                region: None,
+            },
+        );
+        connect(&mut a, &mut b, LF);
+        assert_eq!(pump(&mut a, &mut b), 1);
+        connect(&mut b, &mut c, LF);
+        assert_eq!(pump(&mut b, &mut c), 0, "already one hop out");
+    }
+
+    #[test]
+    fn cancel_spreads_as_a_tombstone() {
+        let reg = RegProfile::default();
+        let mut a: Engine<Epidemic, 8, 4> = Engine::new(n(1), reg, Epidemic);
+        let mut b: Engine<Epidemic, 8, 4> = Engine::new(n(2), reg, Epidemic);
+        let mut c: Engine<Epidemic, 8, 4> = Engine::new(n(3), reg, Epidemic);
+        let m = chat_to_channel(&mut a, Originate::default());
+        connect(&mut a, &mut b, LF);
+        pump(&mut a, &mut b);
+        connect(&mut b, &mut c, LF);
+        pump(&mut b, &mut c);
+        assert!(c.store().contains(&m.id));
+        assert!(
+            !b.cancel(&m.id, Timestamp(5)),
+            "only the originator may cancel"
+        );
+        assert!(a.cancel(&m.id, Timestamp(5)));
+        assert!(!a.store().contains(&m.id));
+        a.contact_down(n(2), CarrierClass::LicenceFree, Timestamp(5));
+        b.contact_down(n(1), CarrierClass::LicenceFree, Timestamp(5));
+        connect(&mut a, &mut b, LF);
+        assert!(!b.store().contains(&m.id), "dropped on the tombstone");
+        b.contact_down(n(3), CarrierClass::LicenceFree, Timestamp(5));
+        c.contact_down(n(2), CarrierClass::LicenceFree, Timestamp(5));
+        connect(&mut b, &mut c, LF);
+        assert!(!c.store().contains(&m.id), "and passed on");
+        assert_eq!(b.receive(n(3), m, Timestamp(6)), Received::Rejected);
+    }
+
+    #[test]
+    fn forged_tombstones_are_refused() {
+        let reg = RegProfile::default();
+        let mut a: Engine<Epidemic, 8, 4> = Engine::new(n(1), reg, Epidemic);
+        let mut b: Engine<Epidemic, 8, 4> = Engine::new(n(2), reg, Epidemic);
+        let mut c: Engine<Epidemic, 8, 4> = Engine::new(n(3), reg, Epidemic);
+        let m = chat_to_channel(&mut a, Originate::default());
+        connect(&mut a, &mut b, LF);
+        pump(&mut a, &mut b);
+        let t = Timestamp(2);
+        let mut hc = c.contact_up(n(2), LF, t).unwrap();
+        b.contact_up(n(3), LF, t).unwrap();
+        let far = Timestamp(u64::MAX / 2);
+        // Signed by the forger's own key, and with no valid signature at all.
+        for signer in [Some(n(3)), None] {
+            hc.tombstones.clear();
+            hc.tombstones
+                .push(Tombstone {
+                    id: m.id,
+                    expires: far,
+                    signer,
+                })
+                .unwrap();
+            b.on_hello(&hc, LF.carrier, t).unwrap();
+            assert!(b.store().contains(&m.id), "forged cancel ignored");
+        }
+        assert_eq!(b.tombstones_refused(), 2);
+        // A genuine one is applied, and clamped to the bundle's own expiry.
+        hc.tombstones[0].signer = Some(n(1));
+        b.on_hello(&hc, LF.carrier, t).unwrap();
+        assert!(!b.store().contains(&m.id));
+        assert_eq!(b.tombstones[0].expires, m.expires());
+    }
+
+    #[test]
+    fn sybil_sos_behind_one_radio_counts_once() {
+        let reg = RegProfile::default();
+        let mut e: Engine<Epidemic, 32, 4> = Engine::new(n(1), reg, Epidemic);
+        e.set_mode_config(ModeConfig {
+            auto_sos_senders: 3,
+            ..ModeConfig::default()
+        });
+        let sos = |e: &mut Engine<Epidemic, 32, 4>, src: u32, from: u32, hops: u8| {
+            let mut s: Engine<Epidemic, 4, 1> = Engine::new(n(src), reg, Epidemic);
+            let mut m = s
+                .originate(
+                    Destination::Node(n(99)),
+                    MessageClass::Sos,
+                    Priority::Sos,
+                    Protection::SignedOnly,
+                    100,
+                    None,
+                    Timestamp(0),
+                )
+                .unwrap();
+            m.hops = hops;
+            e.receive(n(from), m, Timestamp(1));
+        };
+        let t = Timestamp(2);
+        // Three self-made keys, all heard from radio neighbour 50.
+        for k in 10..13 {
+            sos(&mut e, k, 50, 1);
+        }
+        // Relayed SOS from afar does not count either.
+        for k in 20..23 {
+            sos(&mut e, k, 60 + k, 3);
+        }
+        assert_eq!(e.mode(t).0, MeshMode::Normal);
+        // Three neighbours each in distress do.
+        for k in 30..33 {
+            sos(&mut e, k, k, 1);
+        }
+        assert_eq!(e.mode(t).0, MeshMode::Emergency);
+    }
+
+    #[test]
+    fn service_order_rotates_across_upstream_neighbours() {
+        let reg = RegProfile::default();
+        let mut hub: Engine<Epidemic, 16, 4> = Engine::new(n(1), reg, Epidemic);
+        let mut out: Engine<Epidemic, 16, 4> = Engine::new(n(2), reg, Epidemic);
+        let src = |i: u32| -> BundleMeta {
+            let mut e: Engine<Epidemic, 4, 1> = Engine::new(n(i), reg, Epidemic);
+            let mut m = chat_to_channel(&mut e, Originate::default());
+            m.hops = 1;
+            m
+        };
+        // Three bundles from a busy neighbour (50) arrive first, then one from 60.
+        for i in 10..13 {
+            hub.receive(n(50), src(i), Timestamp(0));
+        }
+        // It expires last, so without fairness it would be sent last.
+        let mut late = src(20);
+        late.created = Timestamp(1);
+        hub.receive(n(60), late, Timestamp(1));
+        connect(&mut hub, &mut out, LF);
+        let t = Timestamp(1);
+        let first = hub.next_for(n(2), LF.carrier, t).unwrap();
+        hub.tx_done(n(2), LF.carrier, true, t);
+        let second = hub.next_for(n(2), LF.carrier, t).unwrap();
+        assert_ne!(first.meta.id.src, n(20));
+        assert_eq!(second.meta.id.src, n(20), "the quiet neighbour goes second");
+    }
+
+    #[test]
+    fn sos_cannot_be_cancelled() {
+        let reg = RegProfile::default();
+        let mut a: Engine<Epidemic, 8, 4> = Engine::new(n(1), reg, Epidemic);
+        let m = a
+            .originate(
+                Destination::Node(n(9)),
+                MessageClass::Sos,
+                Priority::Sos,
+                Protection::SignedOnly,
+                100,
+                None,
+                Timestamp(0),
+            )
+            .unwrap();
+        assert!(!a.cancel(&m.id, Timestamp(1)));
+        assert!(a.store().contains(&m.id));
+    }
+}
