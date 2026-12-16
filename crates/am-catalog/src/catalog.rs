@@ -179,7 +179,8 @@ impl Catalog {
     /// end-to-end encrypted bundles need a licence-free radio at the exit (they may not
     /// take an amateur hop), others any radio. Ranking: credentialed before not, then
     /// gateways serving the region before ones in nearer regions (by H3 grid distance
-    /// to the record's home region), then newer records. The second exit comes from
+    /// to the record's home region), then how it can be reached ([`crate::Reach::rank`]), then newer
+    /// records. The second exit comes from
     /// another organisation than the first when an equally ranked one exists. When `responder` is set (SOS and Responder
     /// tiers), an uncredentialed gateway is used only alongside a credentialed one.
     #[must_use]
@@ -196,7 +197,7 @@ impl Catalog {
             Protection::EndToEnd => Egress::LICENCE_FREE,
             _ => Egress(0),
         };
-        let mut c: Vec<(bool, u32, Minutes, &Entry)> = self
+        let mut c: Vec<(bool, u32, u8, Minutes, &Entry)> = self
             .entries
             .values()
             .filter(|e| e.record.key != *me && e.record.expires > now)
@@ -211,24 +212,30 @@ impl Catalog {
                     let home = e.record.home.parent(Cell::REGION_RES)?;
                     home.distance(region)?.max(1)
                 };
-                Some((e.org.is_none(), d, Minutes::MAX - e.record.issued, e))
+                Some((
+                    e.org.is_none(),
+                    d,
+                    e.record.reach.rank(),
+                    Minutes::MAX - e.record.issued,
+                    e,
+                ))
             })
             .collect();
-        c.sort_by_key(|a| (a.0, a.1, a.2, a.3.record.key));
+        c.sort_by_key(|a| (a.0, a.1, a.2, a.3, a.4.record.key));
         // The second exit comes from another organisation when an equally ranked one
         // exists, so one operator cannot hold both copies.
-        if c.len() > 2 && c[0].3.org.is_some() {
+        if c.len() > 2 && c[0].4.org.is_some() {
             let tier = (c[1].0, c[1].1);
-            if c[1].3.org == c[0].3.org {
+            if c[1].4.org == c[0].4.org {
                 if let Some(j) =
-                    (2..c.len()).find(|&j| (c[j].0, c[j].1) == tier && c[j].3.org != c[0].3.org)
+                    (2..c.len()).find(|&j| (c[j].0, c[j].1) == tier && c[j].4.org != c[0].4.org)
                 {
                     let x = c.remove(j);
                     c.insert(1, x);
                 }
             }
         }
-        let out: Vec<&Entry> = c.into_iter().take(n).map(|x| x.3).collect();
+        let out: Vec<&Entry> = c.into_iter().take(n).map(|x| x.4).collect();
         if responder && out.iter().all(|e| e.org.is_none()) {
             return Vec::new();
         }

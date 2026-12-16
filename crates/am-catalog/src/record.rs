@@ -5,13 +5,13 @@ use alloc::vec::Vec;
 use am_geo::Cell;
 use am_trust::{Credential, PublicKey, Signature};
 
-use crate::Minutes;
+use crate::{Minutes, Reach};
 
 /// Most regions one record may serve: the home region and its ring of six.
 pub const MAX_REGIONS: usize = 7;
 /// Most endpoints in one record.
 pub const MAX_ENDPOINTS: usize = 4;
-/// Longest endpoint, in bytes (`host:port`, or a relay's key in hex).
+/// Longest endpoint, in bytes (see [`crate::Endpoint`] for the forms).
 pub const MAX_ENDPOINT_LEN: usize = 80;
 
 const LABEL: &[u8] = b"aegis-gateway-v1";
@@ -58,7 +58,10 @@ pub struct RecordBody {
     pub regions: Vec<Cell>,
     /// Radio egress at this gateway.
     pub egress: Egress,
-    /// How to reach it over the backbone.
+    /// What its own reachability check found.
+    pub reach: Reach,
+    /// How to reach it over the backbone, in the text forms of [`crate::Endpoint`].
+    /// Unknown forms are kept and skipped by readers.
     pub endpoints: Vec<Vec<u8>>,
     /// Credential chain granting `gateway.operate` to `key`, leaf first, if any.
     pub credential: Vec<Credential>,
@@ -116,6 +119,7 @@ impl RecordBody {
             v.extend_from_slice(&r.to_bytes());
         }
         v.push(self.egress.0);
+        v.push(self.reach.0);
         v.push(self.endpoints.len() as u8);
         for e in &self.endpoints {
             v.push(e.len() as u8);
@@ -207,6 +211,7 @@ impl Record {
             regions.push(cell(r.arr()?)?);
         }
         let egress = Egress(r.u8()?);
+        let reach = Reach(r.u8()?);
         let n = usize::from(r.u8()?);
         if n > MAX_ENDPOINTS {
             return Err(RecordError::Malformed);
@@ -235,6 +240,7 @@ impl Record {
             home,
             regions,
             egress,
+            reach,
             endpoints,
             credential,
         };
