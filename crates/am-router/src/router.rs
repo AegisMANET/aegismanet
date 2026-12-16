@@ -54,6 +54,10 @@ const HELLO_GUARD_MS: u64 = 2_000;
 const ACK_TIMEOUT_MS: u64 = 4_000;
 const PAUSE_MS: u64 = 3_000;
 const GC_MS: u64 = 10_000;
+/// Gateways heard are forgotten after this long without a hello.
+const GATEWAY_FORGET_MS: u64 = 24 * 3_600_000;
+/// Most gateways remembered.
+const GATEWAYS_KEPT: usize = 64;
 const FRAG_TTL_MS: u64 = 30_000;
 const UNKNOWN_TOMBSTONE_MS: u64 = 7 * 24 * 3_600_000;
 
@@ -133,6 +137,14 @@ struct Flight {
     delivery: bool,
 }
 
+/// A neighbour whose hellos say it is an internet gateway.
+#[derive(Debug, Clone, Copy)]
+struct HeardGateway {
+    carrier: CarrierClass,
+    first_heard_ms: u64,
+    last_heard_ms: u64,
+}
+
 #[derive(Debug)]
 struct Contact {
     link: LinkId,
@@ -194,6 +206,8 @@ pub struct Router {
     links: BTreeMap<LinkId, LinkInfo>,
     contacts: BTreeMap<(NodeId, CarrierClass), Contact>,
     tomb_sigs: HashMap<BundleId, WireTombstone>,
+    /// Neighbours heard claiming to be internet gateways, by node.
+    gateways: BTreeMap<NodeId, HeardGateway>,
     channels: Vec<(String, u32)>,
     stats: Counters,
     frag_msg: u32,
@@ -450,6 +464,7 @@ impl Router {
             links: BTreeMap::new(),
             contacts: BTreeMap::new(),
             tomb_sigs: HashMap::new(),
+            gateways: BTreeMap::new(),
             channels,
             stats: Counters::default(),
             frag_msg: 0,
@@ -679,6 +694,7 @@ impl Router {
             amateur: h.reg.amateur_licensed,
             bridge: h.reg.bridge,
             emergency: h.reg.mode == MeshMode::Emergency,
+            gateway: self.cfg.gateway,
             summary: h.knows.as_bytes().to_vec(),
             channels: h.channels.to_vec(),
             tombstones: h
@@ -974,6 +990,7 @@ impl Router {
         now: u64,
         out: &mut Vec<Action>,
     ) {
+        self.note_gateway(peer, carrier, wh.gateway, now);
         let key = (peer, carrier);
         let reopen = match self.contacts.get(&key) {
             None => true,
@@ -1393,7 +1410,42 @@ impl Router {
             let own: HashSet<BundleId> = self.by_mid.values().map(|(b, _)| *b).collect();
             self.taken_by.retain(|id, _| own.contains(id));
             self.settled.retain(|id| own.contains(id));
+            self.gateways
+                .retain(|_, g| now.saturating_sub(g.last_heard_ms) < GATEWAY_FORGET_MS);
         }
+    }
+
+    /// Remember (or forget) a neighbour by what its latest hello says about being a
+    /// gateway. A neighbour that stops saying so is dropped at once.
+    fn note_gateway(&mut self, peer: NodeId, carrier: CarrierClass, says: bool, now: u64) {
+        if !says {
+            self.gateways.remove(&peer);
+            return;
+        }
+        if let Some(g) = self.gateways.get_mut(&peer) {
+            g.last_heard_ms = now;
+            g.carrier = carrier;
+            return;
+        }
+        if self.gateways.len() >= GATEWAYS_KEPT {
+            let oldest = self
+                .gateways
+                .iter()
+                .min_by_key(|(_, g)| g.last_heard_ms)
+                .map(|(n, _)| *n);
+            if let Some(n) = oldest {
+                self.gateways.remove(&n);
+            }
+        }
+        tracing::info!(peer = %hex(peer), carrier = carrier_name(carrier), "internet gateway heard");
+        self.gateways.insert(
+            peer,
+            HeardGateway {
+                carrier,
+                first_heard_ms: now,
+                last_heard_ms: now,
+            },
+        );
     }
 
     /// Offer each idle, open contact its next bundle.
@@ -1645,6 +1697,21 @@ impl Forwarder for Router {
             .iter()
             .map(|t| (tier_name(*t).to_string(), Value::from(store.count_tier(*t))))
             .collect();
+        let mut gateways: Vec<(&NodeId, &HeardGateway)> = self.gateways.iter().collect();
+        gateways.sort_by_key(|(_, g)| std::cmp::Reverse(g.last_heard_ms));
+        let gateways: Vec<Value> = gateways
+            .into_iter()
+            .map(|(peer, g)| {
+                json!({
+                    "peer": hex(*peer),
+                    "carrier": carrier_name(g.carrier),
+                    "in_contact": self.contacts.keys().any(|(p, _)| p == peer),
+                    "first_heard_s": secs(g.first_heard_ms),
+                    "last_heard_s": secs(g.last_heard_ms),
+                    "verified": false,
+                })
+            })
+            .collect();
         let police = self.engine.police_stats();
         let (mode, _) = self.engine.mode(ts(now));
         json!({
@@ -1661,6 +1728,8 @@ impl Forwarder for Router {
             "counters": self.stats,
             "store": { "held": store.len(), "limit": store.limit(), "by_tier": by_tier, "bundles": bundles },
             "contacts": contacts,
+            "gateway": self.cfg.gateway,
+            "gateways": gateways,
             "links": links,
             "channels": self.channels.iter().map(|(n, id)| json!({ "name": n, "id": format!("{id:08x}") })).collect::<Vec<_>>(),
             "tombstones": tombstones,

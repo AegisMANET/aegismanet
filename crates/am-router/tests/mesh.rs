@@ -285,3 +285,25 @@ async fn area_addressing_is_refused_with_a_reason() {
     assert!(matches!(r.state, Lifecycle::Refused { .. }));
     a.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn neighbours_list_a_node_that_says_it_is_a_gateway() {
+    let m = unique("gw");
+    let gw = node(&[&m], "gateway = true").await;
+    let plain = node(&[&m], "").await;
+    let heard = until("gateway heard", || {
+        status(&plain)["gateways"]
+            .as_array()
+            .and_then(|a| a.first().cloned())
+    })
+    .await;
+    assert_eq!(heard["peer"], gw.node_id());
+    assert_eq!(heard["verified"], false);
+    assert_eq!(heard["in_contact"], true);
+    assert_eq!(status(&gw)["gateway"], true);
+    assert_eq!(status(&plain)["gateway"], false);
+    // The gateway does not list the plain node.
+    assert_eq!(status(&gw)["gateways"].as_array().map(Vec::len), Some(0));
+    gw.shutdown();
+    plain.shutdown();
+}
