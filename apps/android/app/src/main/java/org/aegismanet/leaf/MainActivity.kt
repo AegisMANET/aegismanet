@@ -5,12 +5,17 @@ package org.aegismanet.leaf
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -22,6 +27,7 @@ import uniffi.am_phone.LeafDestination
 import uniffi.am_phone.OutboxState
 import uniffi.am_phone.Step
 import uniffi.am_phone.createPerson
+import uniffi.am_phone.qrCode
 import uniffi.am_phone.suggestHandleName
 
 class MainActivity : Activity() {
@@ -34,6 +40,7 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var nodeView: TextView
     private lateinit var person: TextView
+    private lateinit var qrView: ImageView
     private lateinit var outboxView: TextView
     private lateinit var inboxView: TextView
 
@@ -98,6 +105,20 @@ class MainActivity : Activity() {
         is OutboxState.Refused -> "not sent: ${s.reason}"
     }
 
+    /** The address as a QR code, four white modules of margin, scaled without smoothing. */
+    private fun showQr(address: String?) {
+        if (address == null) return
+        val q = try { qrCode(address) } catch (e: Exception) { return }
+        val n = q.size.toInt()
+        val side = n + 8
+        val bmp = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.WHITE)
+        for (y in 0 until n) for (x in 0 until n) {
+            if (q.modules[y * n + x].toInt() == 1) bmp.setPixel(x + 4, y + 4, Color.BLACK)
+        }
+        qrView.setImageBitmap(Bitmap.createScaledBitmap(bmp, side * 12, side * 12, false))
+    }
+
     private fun buildUi() {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -108,7 +129,26 @@ class MainActivity : Activity() {
         nodeView = label("No node")
         label("This phone ${client.nodeId()}")
 
-        person = label(prefs.getString("address", null) ?: "No identity yet")
+        // The whole address, number included: others may share the name.
+        person = label(prefs.getString("address", null) ?: "No identity yet").apply {
+            setTextIsSelectable(true)
+            typeface = android.graphics.Typeface.MONOSPACE
+        }
+        Button(this).apply {
+            text = "Copy address"
+            setOnClickListener {
+                prefs.getString("address", null)?.let { a ->
+                    getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newPlainText("AegisMANET address", a))
+                }
+            }
+        }.also { col.addView(it) }
+        qrView = ImageView(this).apply {
+            contentDescription = "QR code of your address"
+            adjustViewBounds = true
+            maxWidth = 600
+        }.also { col.addView(it) }
+        showQr(prefs.getString("address", null))
         val name = EditText(this).apply { hint = "Your name" }.also { col.addView(it) }
         Button(this).apply {
             text = "Create identity"
@@ -124,6 +164,7 @@ class MainActivity : Activity() {
                     keys.store(Keys.ARCHIVE, p.archiveSecret)
                     prefs.edit().putString("address", p.address).putString("display-name", n).apply()
                     person.text = p.address
+                    showQr(p.address)
                 } catch (e: Exception) {
                     person.text = e.toString()
                 }

@@ -313,3 +313,113 @@ async fn person_signs_in_with_archive() {
         401
     );
 }
+
+#[tokio::test]
+async fn address_is_shown_and_found_by_name() {
+    use am_host::am_identity::archive::{self, Contents, KdfParams};
+    use base64::Engine as _;
+    let p = start().await;
+    let h = format!("127.0.0.1:{p}");
+    let body_of = |s: &str| -> serde_json::Value {
+        serde_json::from_str(s.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    let sign_in = |c: &Contents, extra: &'static str| {
+        let a = archive::seal(c, b"pw", false, KdfParams::LOW_MEMORY).unwrap();
+        let a = base64::engine::general_purpose::STANDARD.encode(a);
+        let h = h.clone();
+        async move {
+            let (code, out) = req(
+                p,
+                "POST",
+                "/api/v1/persons/sign-in",
+                &h,
+                None,
+                Some(&format!(r#"{{"archive":"{a}","password":"pw"{extra}}}"#)),
+            )
+            .await;
+            assert_eq!(code, 200, "{out}");
+            body_of(&out)["token"].as_str().unwrap().to_string()
+        }
+    };
+    // Two people chose the name "jane"; a third chose not to be listed.
+    let (c1, _) = Contents::create("jane", 0).unwrap();
+    let (c2, _) = Contents::create("jane", 0).unwrap();
+    let (c3, _) = Contents::create("jane", 0).unwrap();
+    let t1 = sign_in(&c1, "").await;
+    let t2 = sign_in(&c2, "").await;
+    sign_in(&c3, r#","list_in_directory":false"#).await;
+
+    // The profile shows the full address, a QR code of it, and the listing choice.
+    let (_, me) = req(p, "GET", "/api/v1/persons/me/identity", &h, Some(&t1), None).await;
+    let me = body_of(&me);
+    let addr1 = c1.identity.handle().address();
+    assert_eq!(me["address"], addr1.as_str());
+    assert_eq!(me["listed"], true);
+    let size = me["address_qr"]["size"].as_u64().unwrap();
+    assert_eq!(
+        me["address_qr"]["rows"].as_array().unwrap().len() as u64,
+        size
+    );
+
+    // Anyone signed in here finds both listed janes by name, with fingerprints.
+    let find = |q: &'static str| {
+        let h = h.clone();
+        async move {
+            let (code, out) = req(
+                p,
+                "GET",
+                &format!("/api/v1/directory?q={q}"),
+                &h,
+                Some("usertok"),
+                None,
+            )
+            .await;
+            assert_eq!(code, 200, "{out}");
+            body_of(&out)
+        }
+    };
+    let found = find("Jane").await;
+    let addrs: Vec<&str> = found
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["address"].as_str().unwrap())
+        .collect();
+    assert_eq!(addrs.len(), 2, "{found}");
+    assert!(addrs.contains(&addr1.as_str()));
+    assert!(addrs.contains(&c2.identity.handle().address().as_str()));
+    assert!(!addrs.contains(&c3.identity.handle().address().as_str()));
+    assert!(found[0]["fingerprint"].as_str().unwrap().contains('-'));
+    assert!(found[0].get("identity_id").is_none());
+    // Lookups need a token.
+    assert_eq!(
+        req(p, "GET", "/api/v1/directory?q=jane", &h, None, None)
+            .await
+            .0,
+        401
+    );
+
+    // Jane 2 takes herself off the list.
+    let (code, _) = req(
+        p,
+        "PUT",
+        "/api/v1/persons/me/directory",
+        &h,
+        Some(&t2),
+        Some(r#"{"listed":false}"#),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(find("jane").await.as_array().unwrap().len(), 1);
+    // A local account has no listing to change.
+    let (code, _) = req(
+        p,
+        "PUT",
+        "/api/v1/persons/me/directory",
+        &h,
+        Some("usertok"),
+        Some(r#"{"listed":true}"#),
+    )
+    .await;
+    assert_eq!(code, 422);
+}

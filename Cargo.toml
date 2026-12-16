@@ -38,6 +38,8 @@ socket2 = { version = "0.6", features = ["all"] }
 if-addrs = { version = "0.16", features = ["link-local"] }
 tokio-serial = { version = "5.5", default-features = false }
 futures-util = { version = "0.3", default-features = false }
+# QR codes for person addresses (MIT, no dependencies).
+qrcodegen = "1.8"
 
 # Internal crates
 am-types = { path = "crates/am-types", version = "0.1.0" }

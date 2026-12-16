@@ -31,6 +31,7 @@
   /* The id rules above set display, which would beat the plain .hidden class. */
   #unsaved.hidden, #applybar.hidden { display: none; }
   tr.removed td { text-decoration: line-through; opacity: .6; }
+  code.addr { font-size: 1.15rem; user-select: all; }
   .changed { outline: 2px solid var(--accent); outline-offset: 1px; }
 </style>
 </head>
@@ -46,9 +47,20 @@
 </div>
 <main>
   <section id="login">
-    <p>Paste an access token. The first run puts the admin token in <code>users.toml</code> in the node's state folder (<code>am-node token</code> prints it).</p>
+    <fieldset>
+      <legend>Sign in as a person</legend>
+      <p class="muted">With your identity archive (the file you carry) and its password.</p>
+      <p><input id="p-archive" type="file" aria-label="Identity archive"></p>
+      <p><input id="p-pw" type="password" size="30" placeholder="password" autocomplete="off" aria-label="Archive password">
+        <input id="p-card" size="24" placeholder="recovery code, if needed" autocomplete="off" aria-label="Recovery code"></p>
+      <p><label><input id="p-list" type="checkbox" checked> List me in this node's directory, so people who know my name can find my address</label></p>
+      <button class="act" id="p-go">Sign in</button>
+    </fieldset>
+    <p>Operators and local accounts: paste an access token. The first run puts the admin token in <code>users.toml</code> in the node's state folder (<code>am-node token</code> prints it).</p>
     <input id="tok" type="password" size="52" autocomplete="off"> <button class="act" id="go">Sign in</button>
   </section>
+  <section id="v-me" class="view hidden"></section>
+  <section id="v-directory" class="view hidden"></section>
   <section id="v-status" class="view hidden"></section>
   <section id="v-router" class="view hidden"></section>
   <section id="v-links" class="view hidden"></section>

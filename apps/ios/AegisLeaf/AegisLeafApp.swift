@@ -1,6 +1,7 @@
 // Spike UI: link status, compose, outbox, inbox, and creating a person identity.
 
 import SwiftUI
+import UIKit
 
 @MainActor
 final class Model: ObservableObject {
@@ -98,7 +99,16 @@ struct ContentView: View {
                 }
                 Section("Person") {
                     if let a = m.address {
-                        Text(a)
+                        // The whole address, number included: others may share the name.
+                        Text(a).font(.body.monospaced()).textSelection(.enabled)
+                        Button("Copy address") { UIPasteboard.general.string = a }
+                        if let img = qrImage(a) {
+                            Image(uiImage: img).interpolation(.none).resizable()
+                                .frame(width: 200, height: 200)
+                                .accessibilityLabel("QR code of your address")
+                        }
+                        Text("Show this code, or give the whole address, so people can write to you.")
+                            .font(.caption).foregroundStyle(.secondary)
                     } else {
                         TextField("Your name", text: $name)
                         Button("Create identity") { m.createPerson(displayName: name) }
@@ -160,5 +170,20 @@ struct ContentView: View {
         case .inMesh: return "In the mesh"
         case .refused(let r): return "Not sent: \(r)"
         }
+    }
+}
+
+/// The address as a QR code image, four white modules of margin around it.
+func qrImage(_ text: String) -> UIImage? {
+    guard let q = try? qrCode(text: text) else { return nil }
+    let n = Int(q.size), side = n + 8
+    let r = UIGraphicsImageRenderer(size: CGSize(width: side, height: side),
+                                    format: { let f = UIGraphicsImageRendererFormat(); f.scale = 1; return f }())
+    return r.image { ctx in
+        UIColor.white.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        UIColor.black.setFill()
+        for y in 0..<n { for x in 0..<n where q.modules[y * n + x] == 1 {
+            ctx.fill(CGRect(x: x + 4, y: y + 4, width: 1, height: 1))
+        } }
     }
 }
