@@ -1,6 +1,6 @@
 //! Membership churn: arrivals, departures and flat batteries.
 
-use disaster_sim::config::Churn;
+use disaster_sim::config::{Churn, Relocate};
 use disaster_sim::{Scenario, Summary};
 
 /// Engines are large; run on a thread with room for them, as the binary does.
@@ -51,6 +51,7 @@ fn churn_moves_people_in_and_out() {
         battery_s: Some([1800.0, 5400.0]),
         recharge_fraction: 0.5,
         recharge_s: [600.0, 1200.0],
+        relocate: None,
     });
     let s = run(&sc, 1);
     let c = &s.counters;
@@ -69,4 +70,80 @@ fn churn_moves_people_in_and_out() {
     let left = s.by_presence.get("left").expect("left group");
     assert!(left.created > 0);
     assert!(left.delivery_ratio <= s.by_presence["stayed"].delivery_ratio);
+}
+
+fn towns() -> Scenario {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../am-scenarios/scenarios/five-towns-backbone.toml"
+    );
+    let text = std::fs::read_to_string(path).expect("scenario");
+    let mut sc: Scenario = toml::from_str(&text).expect("parse");
+    sc.nodes = 250;
+    sc.duration_s = 4 * 3600;
+    sc.traffic.end_s = 3 * 3600;
+    sc.traffic.contacts = Some(4);
+    sc
+}
+
+fn evacuate(relocate: Relocate) -> Churn {
+    Churn {
+        evacuate_fraction: 0.3,
+        evacuate_s: [600.0, 3600.0],
+        relocate: Some(relocate),
+        ..Churn::default()
+    }
+}
+
+#[test]
+fn care_of_addresses_reach_relocated_people() {
+    let none = Relocate {
+        travel_s: [600.0, 1200.0],
+        reply_via: false,
+        notice: false,
+        oracle: false,
+        at_gateway: false,
+        directory: false,
+    };
+    let mut sc = towns();
+    sc.churn = Some(evacuate(none.clone()));
+    let s = run(&sc, 1);
+    let c = &s.counters;
+    assert!(
+        c.relocated > 20 && c.signed_in > 0,
+        "{} {}",
+        c.relocated,
+        c.signed_in
+    );
+    assert_eq!(c.notices_sent, 0);
+    // Without care-of addresses, mail to someone who moved goes to the node they left.
+    let moved = &s.by_presence["moved"];
+    assert!(moved.created > 0);
+    assert_eq!(moved.delivered, 0);
+
+    sc.churn = Some(evacuate(Relocate {
+        reply_via: true,
+        notice: true,
+        ..none
+    }));
+    let s = run(&sc, 1);
+    let c = &s.counters;
+    assert!(c.notices_sent > 0 && c.notices_delivered > 0);
+    assert!(s.by_presence["moved"].delivered > 0);
+
+    // The gateways' directory: registrations reach it and gateways re-address mail.
+    sc.churn = Some(evacuate(Relocate {
+        directory: true,
+        ..none
+    }));
+    let s = run(&sc, 1);
+    let c = &s.counters;
+    assert_eq!(c.notices_sent, 0);
+    assert!(
+        c.registered > 0 && c.redirected > 0,
+        "{} {}",
+        c.registered,
+        c.redirected
+    );
+    assert!(s.by_presence["moved"].delivered > 0);
 }

@@ -33,6 +33,8 @@ pub const STORE_CAP: usize = 2048;
 pub const PEER_CAP: usize = 96;
 /// Bytes of per-frame header charged on top of each bundle payload.
 pub const FRAME_HEADER: u32 = 48;
+/// Payload of an attach notice (signed, encrypted "reach me via node Y until T").
+const NOTICE_BYTES: u32 = 160;
 
 /// The engine type every simulated node runs.
 pub type SimEngine<P> = Engine<P, STORE_CAP, PEER_CAP>;
@@ -42,6 +44,9 @@ pub type SimEngine<P> = Engine<P, STORE_CAP, PEER_CAP>;
 enum Change {
     Arrive,
     Leave,
+    /// An evacuee leaves: as `Leave`, and with `Churn::relocate` they later sign in
+    /// elsewhere.
+    Evacuate,
     Flat,
     Recharge,
 }
@@ -52,6 +57,11 @@ enum Ev {
     Presence {
         node: u32,
         change: Change,
+    },
+    /// A relocated person signs in at `node`.
+    SignIn {
+        person: u32,
+        node: u32,
     },
     Step,
     Tick,
@@ -223,8 +233,32 @@ pub struct World<P: ForwardingPolicy> {
     rng_traffic: Rng,
     rng_loss: Rng,
     msgs: Vec<Msg>,
-    /// Per message in `msgs`: its destination and when it expires (ms).
+    /// Per message in `msgs`: its destination person and when it expires (ms).
     msg_dst: Vec<(u32, u64)>,
+    /// Per message in `msgs`: its sender (a person) and the node it was sent from.
+    msg_src: Vec<(u32, u32)>,
+    /// Per person (person `i` starts at node `i`): the node they are signed in at, or
+    /// `None` while travelling.
+    person_at: Vec<Option<u32>>,
+    /// Per person: when they left to be relocated.
+    moved_at: Vec<Option<u64>>,
+    /// Per relocated person: the node they will sign in at.
+    heading: Vec<Option<u32>>,
+    /// Per relocated person: messages that reached their new node before they did.
+    held: HashMap<u32, Vec<usize>>,
+    /// Per person: the people they write to, with `traffic.contacts`.
+    contacts: Vec<Vec<u32>>,
+    /// (sender, person) -> (node the sender addresses the person at, as of when).
+    /// Absent: the person's own node.
+    belief: HashMap<(u32, u32), (u32, u64)>,
+    /// Attach notices in flight: bundle -> (contact, person, node, sign-in time).
+    notices: HashMap<BundleId, (u32, u32, u32, u64)>,
+    /// Directory registrations in flight: bundle to (person, node).
+    registrations: HashMap<BundleId, (u32, u32)>,
+    /// The gateways' directory: person to the node they signed in at.
+    directory: HashMap<u32, u32>,
+    /// Contacts, relocation and notices.
+    rng_people: Rng,
     msg_index: HashMap<BundleId, usize>,
     /// Per node: subscribed to the channel.
     members: Vec<u32>,
@@ -602,6 +636,17 @@ impl<P: ForwardingPolicy> World<P> {
             rng_loss,
             msgs: Vec::new(),
             msg_dst: Vec::new(),
+            msg_src: Vec::new(),
+            person_at: (0..n as u32).map(Some).collect(),
+            moved_at: vec![None; n],
+            heading: vec![None; n],
+            held: HashMap::new(),
+            contacts: Vec::new(),
+            belief: HashMap::new(),
+            notices: HashMap::new(),
+            registrations: HashMap::new(),
+            directory: HashMap::new(),
+            rng_people: Rng::new(seed, 16),
             msg_index: HashMap::new(),
             members,
             fan: Vec::new(),
@@ -639,6 +684,7 @@ impl<P: ForwardingPolicy> World<P> {
         let end = self.sc.duration_s * 1000;
         self.backbone_roles();
         self.churn_setup();
+        self.contacts_setup();
         self.at(0, Ev::Step);
         self.at(60_000, Ev::Tick);
         let first = self.sc.traffic.start_s * 1000 + self.next_gap();
@@ -690,6 +736,7 @@ impl<P: ForwardingPolicy> World<P> {
             self.now = t;
             match ev {
                 Ev::Presence { node, change } => self.presence(node, change),
+                Ev::SignIn { person, node } => self.sign_in(person, node),
                 Ev::Step => self.step(),
                 Ev::Tick => self.tick(),
                 Ev::Generate => self.generate(),
@@ -748,8 +795,11 @@ impl<P: ForwardingPolicy> World<P> {
         }
         self.m.channel_copies_at_end = self.channel_copies();
         for (m, &(dst, expires)) in self.msgs.iter_mut().zip(&self.msg_dst) {
-            if let Some(g) = self.gone_at.get(dst as usize).copied().flatten() {
-                m.dst_left = g < expires && m.delivered_ms.is_none_or(|d| g < d);
+            let before = |g: u64| g < expires && m.delivered_ms.is_none_or(|d| g < d);
+            if let Some(g) = self.moved_at.get(dst as usize).copied().flatten() {
+                m.dst_moved = before(g);
+            } else if let Some(g) = self.gone_at.get(dst as usize).copied().flatten() {
+                m.dst_left = before(g);
             }
         }
         if let Some(g) = &self.gw {
@@ -1254,10 +1304,23 @@ impl<P: ForwardingPolicy> World<P> {
             Received::Delivered => {
                 if let Some(&ix) = self.msg_index.get(&meta.id) {
                     let msg = &mut self.msgs[ix];
-                    msg.delivered_ms = Some(self.now);
                     msg.hops = meta.hops;
                     msg.illegal_path = tainted;
                     msg.via_backbone = backbone;
+                    let dst = self.msg_dst[ix].0;
+                    let early = self.heading.get(dst as usize).copied().flatten() == Some(to)
+                        && self.person_at[dst as usize] != Some(to);
+                    if early {
+                        // The node holds it until the person signs in.
+                        self.held.entry(dst).or_default().push(ix);
+                    } else {
+                        self.hand_over(ix);
+                    }
+                } else if let Some((contact, person, node, t)) = self.notices.remove(&meta.id) {
+                    self.m.notices_delivered += 1;
+                    self.learn(contact, person, node, t);
+                } else if let Some((person, node)) = self.registrations.remove(&meta.id) {
+                    self.register(person, node);
                 }
             }
             Received::DuplicateDelivery => self.m.duplicate_deliveries += 1,
@@ -1301,6 +1364,9 @@ impl<P: ForwardingPolicy> World<P> {
         if stored && backbone {
             self.via_backbone.insert((to, meta.id));
         }
+        if stored {
+            self.redirect(to, meta.id);
+        }
         self.pump((a, b, r));
         if stored {
             self.pump_node(to);
@@ -1339,35 +1405,31 @@ impl<P: ForwardingPolicy> World<P> {
         if n < 2 {
             return;
         }
-        let mut src = base + self.rng_traffic.below(n);
-        let mut dst = base + self.rng_traffic.below(n - 1);
-        if dst >= src {
-            dst += 1;
-        }
-        // With churn, people only write from and to someone present. Without it every
-        // node is present and nothing more is drawn.
+        let (mut src, mut dst) = self.draw_pair(base, n);
+        // With churn, people only write from someone present, and to someone present
+        // or relocated. Without it every node is present and nothing more is drawn.
         let mut tries = 0;
-        while !(self.present[src as usize] && self.present[dst as usize]) {
+        while !(self.can_send(src) && self.can_receive(dst)) {
             tries += 1;
             if tries > 100 {
                 return;
             }
-            src = base + self.rng_traffic.below(n);
-            dst = base + self.rng_traffic.below(n - 1);
-            if dst >= src {
-                dst += 1;
-            }
+            (src, dst) = self.draw_pair(base, n);
         }
         // With a local fraction, nodes' messages stay in the sender's town that often
-        // and otherwise go to another town.
-        if let (Some(f), true) = (self.sc.traffic.local_fraction, src < self.sc.nodes) {
+        // and otherwise go to another town (with contacts, that was decided when they
+        // were drawn).
+        if let (Some(f), true) = (
+            self.sc.traffic.local_fraction,
+            src < self.sc.nodes && self.contacts.is_empty(),
+        ) {
             let g = self.group[src as usize].unwrap_or(self.by_group.len() - 1);
             let local = self.rng_traffic.chance(f);
             let pool: Vec<u32> = if local {
                 self.by_group[g]
                     .iter()
                     .copied()
-                    .filter(|&d| d != src && self.present[d as usize])
+                    .filter(|&d| d != src && self.can_receive(d))
                     .collect()
             } else {
                 self.by_group
@@ -1375,7 +1437,7 @@ impl<P: ForwardingPolicy> World<P> {
                     .enumerate()
                     .filter(|(k, _)| *k != g)
                     .flat_map(|(_, m)| m.iter().copied())
-                    .filter(|&d| self.present[d as usize])
+                    .filter(|&d| self.can_receive(d))
                     .collect()
             };
             if pool.is_empty() {
@@ -1418,12 +1480,16 @@ impl<P: ForwardingPolicy> World<P> {
             }
         }
         let tier = tc.tier.unwrap_or(tc.class.rules().default_tier);
-        let region = match &self.sc.backbone {
-            Some(b) if b.hints && dst < self.sc.nodes => {
-                self.group[dst as usize].and_then(|g| self.group_region.get(g).copied())
-            }
-            _ => None,
+        // The person writes from where they are signed in, to where they believe the
+        // recipient is (both are the people's own nodes without relocation).
+        let Some(from) = self.person_at[src as usize] else {
+            return;
         };
+        let addr = self.address(src, dst);
+        if addr == from {
+            return;
+        }
+        let region = self.hint(addr);
         let opts = Originate {
             hop_limit: tc.hop_limit,
             copies: tc.copies,
@@ -1467,8 +1533,8 @@ impl<P: ForwardingPolicy> World<P> {
             }
             return;
         }
-        let r = self.engines[src as usize].originate_with(
-            Destination::Node(id(dst)),
+        let r = self.engines[from as usize].originate_with(
+            Destination::Node(id(addr)),
             tc.class,
             tier,
             tc.protection,
@@ -1485,11 +1551,13 @@ impl<P: ForwardingPolicy> World<P> {
             hops: 0,
             illegal_path: false,
             via_backbone: false,
-            cross: self.group[src as usize] != self.group[dst as usize],
+            cross: self.group[from as usize] != self.group[addr as usize],
             honest: self.role[src as usize].is_none() && self.role[dst as usize].is_none(),
             attack: false,
             dst_left: false,
+            dst_moved: false,
         };
+        self.msg_src.push((src, from));
         match r {
             Ok(meta) => {
                 self.msg_index.insert(meta.id, self.msgs.len());
@@ -1498,7 +1566,8 @@ impl<P: ForwardingPolicy> World<P> {
                     ..msg
                 });
                 self.msg_dst.push((dst, self.now + meta.lifetime_ms));
-                self.pump_node(src);
+                self.redirect(from, meta.id);
+                self.pump_node(from);
             }
             Err(_) => {
                 self.m.originate_failed += 1;
@@ -1639,8 +1708,10 @@ impl<P: ForwardingPolicy> World<P> {
                 honest: false,
                 attack: true,
                 dst_left: false,
+                dst_moved: false,
             });
             self.msg_dst.push((u32::MAX, 0));
+            self.msg_src.push((u32::MAX, n));
             self.m.attack_bundles += 1;
             self.pump_node(n);
         }
@@ -1690,7 +1761,7 @@ impl<P: ForwardingPolicy> World<P> {
                     lerp(c.evacuate_s, u_t1),
                     Ev::Presence {
                         node: i,
-                        change: Change::Leave,
+                        change: Change::Evacuate,
                     },
                 );
             }
@@ -1738,6 +1809,12 @@ impl<P: ForwardingPolicy> World<P> {
                 self.gone_at[k] = Some(self.now);
                 self.m.departures += 1;
             }
+            Change::Evacuate => {
+                self.present[k] = false;
+                self.gone_at[k] = Some(self.now);
+                self.m.departures += 1;
+                self.relocate(node);
+            }
             Change::Flat => {
                 if !self.present[k] {
                     return;
@@ -1767,6 +1844,323 @@ impl<P: ForwardingPolicy> World<P> {
                 self.m.recharged += 1;
                 self.schedule_flat(node);
             }
+        }
+    }
+
+    // ---- people, contacts and care-of addresses -------------------------------------
+
+    /// A sender and a recipient (people). With contacts, the recipient is one of the
+    /// sender's; otherwise anyone else. Without contacts the draws are as before.
+    fn draw_pair(&mut self, base: u32, n: u32) -> (u32, u32) {
+        let src = base + self.rng_traffic.below(n);
+        let k = self.contacts.get(src as usize).map_or(0, Vec::len);
+        if k > 0 {
+            let j = self.rng_traffic.below(k as u32) as usize;
+            return (src, self.contacts[src as usize][j]);
+        }
+        let mut dst = base + self.rng_traffic.below(n - 1);
+        if dst >= src {
+            dst += 1;
+        }
+        (src, dst)
+    }
+
+    /// Message `ix` reaches its reader now.
+    fn hand_over(&mut self, ix: usize) {
+        let msg = &mut self.msgs[ix];
+        msg.delivered_ms = Some(self.now);
+        let created = msg.created_ms;
+        if self.relocation().is_some_and(|r| r.reply_via) {
+            let (sender, from_node) = self.msg_src[ix];
+            let reader = self.msg_dst[ix].0;
+            self.learn(reader, sender, from_node, created);
+        }
+    }
+
+    /// The person is signed in at a node that is present.
+    fn can_send(&self, person: u32) -> bool {
+        self.person_at[person as usize].is_some_and(|x| self.present[x as usize])
+    }
+
+    /// People write to someone present, or to someone relocated (they are alive, but
+    /// the sender may not know where).
+    fn can_receive(&self, person: u32) -> bool {
+        self.present[person as usize] || self.moved_at[person as usize].is_some()
+    }
+
+    fn relocation(&self) -> Option<&crate::config::Relocate> {
+        self.sc.churn.as_ref().and_then(|c| c.relocate.as_ref())
+    }
+
+    /// The node `sender` addresses `person` at.
+    fn address(&self, sender: u32, person: u32) -> u32 {
+        if self.relocation().is_some_and(|r| r.oracle) {
+            let k = person as usize;
+            return self.person_at[k].or(self.heading[k]).unwrap_or(person);
+        }
+        self.belief
+            .get(&(sender, person))
+            .map_or(person, |&(node, _)| node)
+    }
+
+    /// `reader` learns that `person` was at `node` as of `t`; older news is ignored.
+    fn learn(&mut self, reader: u32, person: u32, node: u32, t: u64) {
+        let n = self.person_at.len() as u32;
+        if reader == person || reader >= n || person >= n {
+            return;
+        }
+        let e = self.belief.entry((reader, person)).or_insert((person, 0));
+        if t >= e.1 {
+            *e = (node, t);
+        }
+    }
+
+    /// The region hint for a bundle addressed to `node`.
+    fn hint(&self, node: u32) -> Option<u64> {
+        match &self.sc.backbone {
+            Some(b) if b.hints && node < self.sc.nodes => {
+                self.group[node as usize].and_then(|g| self.group_region.get(g).copied())
+            }
+            _ => None,
+        }
+    }
+
+    /// Give every node `traffic.contacts` contacts, in its own town with probability
+    /// `local_fraction`, and make the relation symmetric.
+    fn contacts_setup(&mut self) {
+        let Some(k) = self.sc.traffic.contacts else {
+            return;
+        };
+        let nodes = self.sc.nodes;
+        if nodes < 2 || k == 0 {
+            return;
+        }
+        let mut out: Vec<Vec<u32>> = vec![Vec::new(); self.person_at.len()];
+        let towns = self.by_group.len() - 1;
+        for i in 0..nodes {
+            let g = self.group[i as usize].filter(|&g| g < towns);
+            for _ in 0..k {
+                let local = self
+                    .sc
+                    .traffic
+                    .local_fraction
+                    .map(|f| self.rng_people.chance(f));
+                let pool: Vec<u32> = match (local, g) {
+                    (Some(true), Some(g)) => self.by_group[g]
+                        .iter()
+                        .copied()
+                        .filter(|&d| d != i)
+                        .collect(),
+                    (Some(false), Some(g)) => self
+                        .by_group
+                        .iter()
+                        .enumerate()
+                        .filter(|(h, _)| *h != g)
+                        .flat_map(|(_, m)| m.iter().copied())
+                        .collect(),
+                    _ => (0..nodes).filter(|&d| d != i).collect(),
+                };
+                if pool.is_empty() {
+                    continue;
+                }
+                let c = pool[self.rng_people.below(pool.len() as u32) as usize];
+                for (a, b) in [(i, c), (c, i)] {
+                    if !out[a as usize].contains(&b) {
+                        out[a as usize].push(b);
+                    }
+                }
+            }
+        }
+        self.contacts = out;
+    }
+
+    /// An evacuee sets off for a fixed node in another town, if `Churn::relocate`.
+    fn relocate(&mut self, person: u32) {
+        let Some(r) = self.relocation().cloned() else {
+            return;
+        };
+        let k = person as usize;
+        let towns = self.by_group.len() - 1;
+        let gateway = |x: u32| self.net_radio.is_some_and(|ri| self.fitted[x as usize][ri]);
+        let fixed = |g: usize| -> Vec<u32> {
+            self.by_group[g]
+                .iter()
+                .copied()
+                .filter(|&x| !self.mobile[x as usize] && (!r.at_gateway || gateway(x)))
+                .collect()
+        };
+        let options: Vec<usize> = (0..towns)
+            .filter(|&g| Some(g) != self.group[k] && !fixed(g).is_empty())
+            .collect();
+        if options.is_empty() {
+            return;
+        }
+        let g = options[self.rng_people.below(options.len() as u32) as usize];
+        let at = fixed(g);
+        let node = at[self.rng_people.below(at.len() as u32) as usize];
+        let travel = self.rng_people.range(r.travel_s[0], r.travel_s[1]);
+        self.moved_at[k] = Some(self.now);
+        self.person_at[k] = None;
+        self.heading[k] = Some(node);
+        self.m.relocated += 1;
+        self.at(
+            self.now + (travel * 1000.0) as u64,
+            Ev::SignIn { person, node },
+        );
+    }
+
+    /// A relocated person signs in at `node`, and sends attach notices if configured.
+    fn sign_in(&mut self, person: u32, node: u32) {
+        self.person_at[person as usize] = Some(node);
+        self.m.signed_in += 1;
+        for ix in self.held.remove(&person).unwrap_or_default() {
+            self.hand_over(ix);
+        }
+        if self.relocation().is_some_and(|r| r.directory) {
+            self.send_registration(person, node);
+        }
+        if !self.relocation().is_some_and(|r| r.notice) {
+            return;
+        }
+        let class = am_types::MessageClass::Chat;
+        let tier = class.rules().default_tier;
+        for c in self
+            .contacts
+            .get(person as usize)
+            .cloned()
+            .unwrap_or_default()
+        {
+            let addr = self.address(person, c);
+            if addr == node {
+                continue;
+            }
+            let opts = Originate {
+                hop_limit: 0,
+                copies: None,
+                region: self.hint(addr),
+            };
+            let r = self.engines[node as usize].originate_with(
+                Destination::Node(id(addr)),
+                class,
+                tier,
+                am_types::Protection::EndToEnd,
+                NOTICE_BYTES,
+                None,
+                opts,
+                am_types::Timestamp(self.now),
+            );
+            match r {
+                Ok(meta) => {
+                    self.notices.insert(meta.id, (c, person, node, self.now));
+                    self.m.notices_sent += 1;
+                }
+                Err(_) => self.m.originate_failed += 1,
+            }
+        }
+        self.pump_node(node);
+    }
+
+    // ---- the gateways' directory --------------------------------------------------
+
+    /// Register `person` at `node` with the gateways: at once if `node` is a working
+    /// gateway, else by a small bundle to a gateway of its town.
+    fn send_registration(&mut self, person: u32, node: u32) {
+        if self.uplink_ok(node) {
+            self.register(person, node);
+            return;
+        }
+        let Some(g) = self.group[node as usize] else {
+            return;
+        };
+        let gws: Vec<u32> = self.by_group[g]
+            .iter()
+            .copied()
+            .filter(|&x| self.net_radio.is_some_and(|ri| self.fitted[x as usize][ri]))
+            .collect();
+        if gws.is_empty() {
+            return;
+        }
+        let to = gws[self.rng_people.below(gws.len() as u32) as usize];
+        let class = am_types::MessageClass::Chat;
+        let opts = Originate {
+            hop_limit: 0,
+            copies: None,
+            region: self.hint(to),
+        };
+        match self.engines[node as usize].originate_with(
+            Destination::Node(id(to)),
+            class,
+            class.rules().default_tier,
+            am_types::Protection::EndToEnd,
+            NOTICE_BYTES,
+            None,
+            opts,
+            am_types::Timestamp(self.now),
+        ) {
+            Ok(meta) => {
+                self.registrations.insert(meta.id, (person, node));
+                self.m.registrations_sent += 1;
+                self.pump_node(node);
+            }
+            Err(_) => self.m.originate_failed += 1,
+        }
+    }
+
+    /// The directory learns that `person` is at `node`. It is shared over the backbone
+    /// (instantly here), so every working gateway re-addresses what it holds for them.
+    fn register(&mut self, person: u32, node: u32) {
+        if self.person_at[person as usize] != Some(node) {
+            return; // stale: they moved on
+        }
+        self.directory.insert(person, node);
+        self.m.registered += 1;
+        for g in 0..self.engines.len() as u32 {
+            if self.uplink_ok(g) {
+                let ids: Vec<BundleId> = self.engines[g as usize]
+                    .store()
+                    .iter()
+                    .map(|m| m.id)
+                    .collect();
+                for b in ids {
+                    self.redirect(g, b);
+                }
+            }
+        }
+    }
+
+    /// If gateway `g` holds bundle `b` for a person the directory places elsewhere,
+    /// re-address it to their node.
+    fn redirect(&mut self, g: u32, b: BundleId) {
+        if self.directory.is_empty() || !self.uplink_ok(g) {
+            return;
+        }
+        let Some(&ix) = self.msg_index.get(&b) else {
+            return;
+        };
+        if self.msgs[ix].delivered_ms.is_some() {
+            return;
+        }
+        let person = self.msg_dst[ix].0;
+        let Some(&node) = self.directory.get(&person) else {
+            return;
+        };
+        let e = &mut self.engines[g as usize];
+        let Some(meta) = e.store().get(&b).copied() else {
+            return;
+        };
+        if meta.dst.node() == Some(id(node)) || g == node {
+            return;
+        }
+        let Some(mut m) = e.discard(&b) else {
+            return;
+        };
+        m.dst = Destination::Node(id(node));
+        m.region = self.hint(node);
+        m.backboned = false;
+        let t = am_types::Timestamp(self.now);
+        if self.engines[g as usize].inject(m, t).is_ok() {
+            self.m.redirected += 1;
+            self.pump_node(g);
         }
     }
 
