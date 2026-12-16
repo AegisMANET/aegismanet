@@ -9,7 +9,7 @@
 //! | Kind | Body |
 //! | --- | --- |
 //! | `Ident` | public key (32), session (4): "I am here and have no open contact with you" |
-//! | `Hello` | session, flags, Bloom summary of held and delivered bundles, channels, signed tombstones |
+//! | `Hello` | session, flags (refresh, leaf, amateur, bridge, emergency, gateway), Bloom summary of held and delivered bundles, channels, signed tombstones |
 //! | `Bundle` | the signed part (originator key, sequence, destination, class, tier, protection, creation, lifetime, hop limit, payload), its Ed25519 signature, then the fields relays change (tier, copies, hops) |
 //! | `Ack` | bundle id and what the receiver did with it |
 //! | `Frag` | message number, index, count, piece |
@@ -147,6 +147,9 @@ pub struct WireHello {
     pub bridge: bool,
     /// Sender is in emergency mode.
     pub emergency: bool,
+    /// Sender says it is an internet gateway (a backbone "super node"). Unverified: a
+    /// claim until gateway credentials are exchanged over radio.
+    pub gateway: bool,
     /// Bloom summary bytes.
     pub summary: Vec<u8>,
     /// Channels the sender subscribes to.
@@ -400,7 +403,8 @@ impl Frame {
                     | u8::from(h.leaf) << 1
                     | u8::from(h.amateur) << 2
                     | u8::from(h.bridge) << 3
-                    | u8::from(h.emergency) << 4;
+                    | u8::from(h.emergency) << 4
+                    | u8::from(h.gateway) << 5;
                 w.push(flags);
                 w.extend_from_slice(&u16::try_from(h.summary.len()).unwrap_or(0).to_be_bytes());
                 w.extend_from_slice(&h.summary);
@@ -477,6 +481,7 @@ impl Frame {
                     amateur: flags & 4 != 0,
                     bridge: flags & 8 != 0,
                     emergency: flags & 16 != 0,
+                    gateway: flags & 32 != 0,
                     summary,
                     channels,
                     tombstones,
@@ -677,6 +682,7 @@ mod tests {
                 session: 5,
                 refresh: true,
                 emergency: true,
+                gateway: true,
                 summary: vec![0xa5; 64],
                 channels: vec![1, 2, 3],
                 tombstones: vec![t],

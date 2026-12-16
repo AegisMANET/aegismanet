@@ -85,6 +85,11 @@ pub struct RouterConfig {
     /// Run as a leaf: send and receive own bundles only, carry nothing for others.
     #[serde(default)]
     pub leaf: bool,
+    /// This node is an internet gateway (a backbone "super node"): its hellos say so,
+    /// and neighbours list it. Until `am-node` detects uplinks and publishes catalog
+    /// records, the operator's say-so (docs/design/super-node-ux.md).
+    #[serde(default)]
+    pub gateway: bool,
 }
 
 const fn d_copies() -> u16 {
