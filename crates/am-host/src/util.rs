@@ -46,6 +46,17 @@ pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
+/// Parse hex of any even length.
+#[must_use]
+pub fn unhex_vec(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
+        .collect()
+}
+
 /// Compare secrets without an early exit on the first differing byte.
 #[must_use]
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {

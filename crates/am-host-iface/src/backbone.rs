@@ -44,7 +44,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use am_backbone::{reach, Backbone, Config, Frame, Key, RendezvousRequest};
 use am_catalog::sync::Message;
-use am_catalog::{Catalog, Egress, Endpoint, Minutes, Policy, Reach, Record, RecordBody};
+use am_catalog::{
+    Catalog, DirBody, DirRecord, Egress, Endpoint, Listing, Minutes, Policy, Reach, Record,
+    RecordBody,
+};
 use am_geo::Cell;
 use am_host::caps::{InterfaceKind, LinkCapabilities};
 use am_host::driver::{
@@ -168,6 +171,12 @@ const SYNC_PEERS: usize = 3;
 
 const SYNC_MESSAGE: u8 = 1;
 const SYNC_RECORD: u8 = 2;
+/// Person directory reconciliation and records ride the same frames. Gateways that do
+/// not know these kinds ignore them.
+const DIR_MESSAGE: u8 = 3;
+const DIR_RECORD: u8 = 4;
+/// Days a published directory record lives after the person last signed in.
+const DIR_DAYS: u32 = am_host::directory::DIRECTORY_DAYS;
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -239,6 +248,8 @@ struct State {
     checking: Option<tokio::task::JoinHandle<()>>,
     check_slot: Arc<std::sync::Mutex<Option<Checked>>>,
     last_report: Option<DriverStatus>,
+    /// Directory entries published, by identity id (hex): the `changed_s` published.
+    published: HashMap<String, u64>,
 }
 
 impl State {
@@ -345,6 +356,7 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         checking: None,
         check_slot: Arc::default(),
         last_report: None,
+        published: HashMap::new(),
     };
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     loop {
@@ -408,7 +420,7 @@ async fn inbound(st: &mut State, ctx: &DriverContext, got: am_backbone::Inbound)
             ctx.sink.frame(&id, b).await;
         }
         // Catalog sync from anyone: records are signed and checked on insert.
-        Frame::Sync(b) => sync_in(st, got.from, &b).await,
+        Frame::Sync(b) => sync_in(st, ctx, got.from, &b).await,
         Frame::Rendezvous(req) if st.known(&got.from) => {
             if !req.verify() || req.until < now_unix() {
                 return;
@@ -430,7 +442,7 @@ async fn inbound(st: &mut State, ctx: &DriverContext, got: am_backbone::Inbound)
     }
 }
 
-async fn sync_in(st: &mut State, from: Key, b: &[u8]) {
+async fn sync_in(st: &mut State, ctx: &DriverContext, from: Key, b: &[u8]) {
     let Some((&kind, body)) = b.split_first() else {
         return;
     };
@@ -460,13 +472,142 @@ async fn sync_in(st: &mut State, from: Key, b: &[u8]) {
                 }
             }
         }
+        // Directory records only between gateways we know: they come from the catalog.
+        DIR_MESSAGE if st.known(&from) => {
+            let Ok(msg) = Message::decode(body) else {
+                return;
+            };
+            let step = am_catalog::sync::step(&ctx.directory.shared_items(), &msg);
+            for k in &step.send {
+                if let Some(rec) = ctx.directory.shared_record(k) {
+                    let mut f = vec![DIR_RECORD];
+                    f.extend_from_slice(&rec);
+                    let _ = st.bb.send(&from, &[], &Frame::Sync(f)).await;
+                }
+            }
+            if let Some(reply) = step.reply {
+                let mut f = vec![DIR_MESSAGE];
+                f.extend_from_slice(&reply.encode());
+                let _ = st.bb.send(&from, &[], &Frame::Sync(f)).await;
+            }
+        }
+        DIR_RECORD if st.known(&from) => {
+            if let Some(e) = check_dir_record(st, body, now_min()) {
+                ctx.directory.offer(e);
+            }
+        }
         _ => {}
     }
 }
 
-async fn sync_with(st: &mut State, key: Key) {
+/// Decode a directory record and check it: signed by a gateway in the catalog (or
+/// this one), not lapsed or too long-lived, and, when listed, carrying a valid identity
+/// document for its identity.
+fn check_dir_record(st: &State, b: &[u8], now: Minutes) -> Option<am_host::directory::SharedEntry> {
+    let rec = DirRecord::decode(b).ok()?;
+    let body = rec.body();
+    if body.publisher != st.me && st.catalog.get(&body.publisher).is_none() {
+        return None;
+    }
+    if body.expires < now || body.expires > now.saturating_add(am_catalog::dir::MAX_TTL) {
+        return None;
+    }
+    let (address, fingerprint, full_name) = match &body.listing {
+        None => (String::new(), String::new(), String::new()),
+        Some(l) => {
+            let doc = am_host::am_identity::IdentityDoc::decode(&l.identity_doc).ok()?;
+            if doc.identity_id().0 != body.identity {
+                return None;
+            }
+            let full_name = am_host::directory::clean_full_name(&l.full_name).ok()?;
+            (
+                doc.handle().address(),
+                am_host::am_identity::fingerprint(&doc.identity_id()),
+                full_name,
+            )
+        }
+    };
+    Some(am_host::directory::SharedEntry {
+        identity: body.identity,
+        seq: body.seq,
+        expires_min: body.expires,
+        listed: body.listing.is_some(),
+        address,
+        fingerprint,
+        full_name,
+        publisher: body.publisher,
+        record: b.to_vec(),
+    })
+}
+
+/// On a serving gateway, publish each local directory entry that changed since it was
+/// last published: listed entries with the person's identity document and full name,
+/// unlisted and forgotten ones as bare unlisting records.
+fn publish_directory(st: &mut State, ctx: &DriverContext, serving: bool) {
+    if !serving {
+        return;
+    }
+    let sk = SigningKey::from_bytes(&st.secret);
+    let mut any = false;
+    for e in ctx.directory.local() {
+        if st
+            .published
+            .get(&e.identity_id)
+            .is_some_and(|s| *s >= e.changed_s)
+        {
+            continue;
+        }
+        let Some(identity) = am_host::util::unhex::<16>(&e.identity_id) else {
+            continue;
+        };
+        // A newer record from another gateway already speaks for this person.
+        if ctx
+            .directory
+            .shared_seq(&identity)
+            .is_some_and(|s| s > e.changed_s)
+        {
+            st.published.insert(e.identity_id.clone(), e.changed_s);
+            continue;
+        }
+        let doc = am_host::util::unhex_vec(&e.identity_doc);
+        let listing = match (e.listed && !e.forgotten, doc) {
+            (true, Some(identity_doc)) if !identity_doc.is_empty() => Some(Listing {
+                identity_doc,
+                full_name: e.full_name.clone(),
+            }),
+            // Listed, but signed in before documents were kept: wait for the next
+            // sign-in rather than publish an unlisting.
+            (true, _) => continue,
+            (false, _) => None,
+        };
+        let body = DirBody {
+            identity,
+            seq: e.changed_s,
+            expires: e.seen_min.saturating_add(DIR_DAYS * 24 * 60),
+            publisher: st.me,
+            listing,
+        };
+        let Ok(rec) = body.sign(|m| sk.sign(m).to_bytes()) else {
+            continue;
+        };
+        if let Some(entry) = check_dir_record(st, &rec.encode(), now_min()) {
+            ctx.directory.offer(entry);
+        }
+        st.published.insert(e.identity_id.clone(), e.changed_s);
+        any = true;
+    }
+    if any {
+        // Tell connected gateways at once.
+        st.synced_at.clear();
+    }
+}
+
+async fn sync_with(st: &mut State, ctx: &DriverContext, key: Key) {
     let mut f = vec![SYNC_MESSAGE];
     f.extend_from_slice(&st.catalog.sync_start().encode());
+    let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
+    let mut f = vec![DIR_MESSAGE];
+    f.extend_from_slice(&am_catalog::sync::start(&ctx.directory.shared_items()).encode());
     let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
     st.synced_at.insert(key, tokio::time::Instant::now());
 }
@@ -503,6 +644,7 @@ fn start_rendezvous(st: &mut State, key: Key, now: bool) {
 async fn maintain(st: &mut State, ctx: &DriverContext) {
     let now = now_min();
     st.catalog.expire(now);
+    ctx.directory.expire_shared(now);
     let exits = choose_exits(st, now);
     let wanted = st.wanted(&exits);
     // Links follow connections to known gateways.
@@ -534,7 +676,7 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
                 .get(key)
                 .is_none_or(|t| t.elapsed() > SYNC_EVERY)
         {
-            sync_with(st, *key).await;
+            sync_with(st, ctx, *key).await;
         }
     }
     for key in &wanted {
@@ -551,6 +693,7 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
     }
     check_reach(st);
     let serving = publish(st, ctx, now);
+    publish_directory(st, ctx, serving.is_ok());
     share(st, ctx, now, exits, serving);
     report(st, ctx).await;
 }
@@ -734,8 +877,9 @@ async fn report(st: &mut State, ctx: &DriverContext) {
         (g.serving, g.detail.clone())
     };
     let mut detail = format!(
-        "{connected} gateways connected, {} in the catalog; {}",
+        "{connected} gateways connected, {} in the catalog, {} people in the shared directory; {}",
         st.catalog.len(),
+        ctx.directory.shared_len(),
         if serving {
             "serving as a gateway".to_owned()
         } else {

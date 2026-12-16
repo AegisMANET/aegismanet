@@ -708,13 +708,14 @@ const views = {
       const name = q.value.trim(); if (!name) return;
       const rs = await api("GET", "/directory?q=" + encodeURIComponent(name));
       out.replaceChildren(rs.length
-        ? table(["Address", "Full name", "Fingerprint"], rs.map((r) => [addressLine(r.address), r.full_name || "", r.fingerprint]))
-        : el("p", {}, "Nobody listed here under " + name + ". The person may not have signed in at this node, or chose not to be listed: ask them for their full address."));
+        ? table(["Address", "Full name", "Fingerprint", "Listed at"], rs.map((r) => [addressLine(r.address), r.full_name || "", r.fingerprint,
+          r.at ? el("span", { title: r.at }, "gateway " + shortId(r.at)) : "this node"]))
+        : el("p", {}, "Nobody listed under " + name + ". The person may not have signed in where this node can see, or chose not to be listed: ask them for their full address."));
       if (rs.length > 1) out.prepend(el("p", { class: "warn" }, rs.length + " people chose this name. Check the fingerprint with the person before you rely on one."));
     };
     q.addEventListener("keydown", (e) => { if (e.key === "Enter") find(); });
     v.replaceChildren(
-      el("p", {}, "Find someone's full address from their name. Only people who chose to be listed when they signed in at this node appear."),
+      el("p", {}, "Find someone's full address from their name. People appear if they are listed at this node, or, on a gateway, at any gateway it shares its directory with."),
       q, " ", el("button", { class: "act", on: { click: find } }, "Look up"), out);
   },
   async events() {},

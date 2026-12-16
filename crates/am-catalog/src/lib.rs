@@ -17,12 +17,14 @@
 extern crate alloc;
 
 mod catalog;
+pub mod dir;
 mod endpoint;
 mod record;
 pub mod sync;
 
 pub use am_trust::{PublicKey, Signature};
 pub use catalog::{Catalog, Entry, Policy, Refused};
+pub use dir::{DirBody, DirRecord, Listing};
 pub use endpoint::{endpoints, BadEndpoint, Endpoint, Reach};
 pub use record::{
     Egress, Record, RecordBody, RecordError, MAX_ENDPOINTS, MAX_ENDPOINT_LEN, MAX_REGIONS,
