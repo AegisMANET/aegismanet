@@ -139,6 +139,11 @@ fn care_of_addresses_reach_relocated_people() {
     let s = run(&sc, 1);
     let c = &s.counters;
     assert_eq!(c.notices_sent, 0);
-    assert!(c.registered > 0 && c.redirected > 0, "{} {}", c.registered, c.redirected);
+    assert!(
+        c.registered > 0 && c.redirected > 0,
+        "{} {}",
+        c.registered,
+        c.redirected
+    );
     assert!(s.by_presence["moved"].delivered > 0);
 }
