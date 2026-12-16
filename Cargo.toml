@@ -47,6 +47,7 @@ am-identity = { path = "crates/am-identity", version = "0.1.0" }
 am-geo = { path = "crates/am-geo", version = "0.1.0" }
 am-trust = { path = "crates/am-trust", version = "0.1.0" }
 am-catalog = { path = "crates/am-catalog", version = "0.1.0" }
+am-backbone = { path = "crates/am-backbone", version = "0.1.0" }
 am-platform = { path = "crates/am-platform", version = "0.1.0" }
 dtn-core = { path = "crates/dtn-core", version = "0.1.0" }
 am-transport-udp = { path = "crates/am-transport-udp", version = "0.1.0" }

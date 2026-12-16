@@ -9,6 +9,8 @@
 //!   later), per platform.
 //! - [`wifi_adhoc`]: the `wifi-adhoc` driver: Wi-Fi with no access point (IBSS on
 //!   Linux), carrying the LAN layer.
+//! - [`backbone`]: the `backbone` driver: QUIC links to other gateways over the internet,
+//!   through NAT (IPv6 rendezvous, relays, hole punching, port mapping).
 //! - [`ble`]: the `ble` driver seam, the GATT service phone leaf nodes connect to, and
 //!   the fragmentation that carries frames over it.
 //!
@@ -17,6 +19,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "backbone")]
+pub mod backbone;
 pub mod ble;
 pub mod election;
 pub mod lan;
@@ -32,6 +36,13 @@ use am_host::Registry;
 
 /// Register this crate's drivers.
 pub fn register(r: &mut Registry) {
+    #[cfg(feature = "backbone")]
+    r.add_driver(
+        "backbone",
+        InterfaceKind::Other,
+        "Internet links to other gateways over QUIC, through NAT and firewalls",
+        Arc::new(backbone::BackboneDriver::from_config),
+    );
     r.add_driver(
         "ethernet",
         InterfaceKind::Ethernet,

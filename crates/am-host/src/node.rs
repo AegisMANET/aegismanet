@@ -145,6 +145,7 @@ struct DriverInstance {
 
 struct Inner {
     node_id: String,
+    node_secret: crate::driver::NodeSecret,
     registry: Registry,
     state_dir: PathBuf,
     config_path: Option<PathBuf>,
@@ -202,7 +203,9 @@ impl Node {
         cfg.validate()?;
         let state_dir = cfg.node.state_dir.clone();
         std::fs::create_dir_all(&state_dir)?;
-        let node_id = util::hex(&crate::identity::load_or_create(&state_dir)?.node_id());
+        let node_key = crate::identity::load_or_create(&state_dir)?;
+        let node_id = util::hex(&node_key.node_id());
+        let node_secret = crate::driver::NodeSecret(node_key.seed());
         let profiles = ProfileSet::load(cfg.mode.profiles_dir.as_deref())?;
         let active = profiles
             .get(&cfg.mode.profile)
@@ -230,6 +233,7 @@ impl Node {
         let node = Self {
             inner: Arc::new(Inner {
                 node_id,
+                node_secret,
                 registry,
                 state_dir,
                 config_path,
@@ -1146,6 +1150,7 @@ impl Node {
                         sink: LinkSink::new(name.clone(), self.inner.link_tx.clone()),
                         cancel: cancel.clone(),
                         node_id: util::unhex::<16>(&self.inner.node_id).unwrap_or_default(),
+                        node_secret: self.inner.node_secret.clone(),
                     };
                     inst.status = match driver.start(ctx) {
                         Ok(()) => {

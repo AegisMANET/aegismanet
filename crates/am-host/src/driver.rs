@@ -218,8 +218,21 @@ pub struct DriverContext {
     /// Fires when the driver must stop. Drivers report their links down before exiting.
     pub cancel: CancellationToken,
     /// This node's id, for drivers that announce themselves to peers (LAN beacons, BLE
-    /// hello). A placeholder random id until node keys exist.
+    /// hello): the first 16 bytes of the node key.
     pub node_id: [u8; 16],
+    /// The node key's secret seed, for drivers that authenticate as the node (the
+    /// backbone driver's QUIC identity).
+    pub node_secret: NodeSecret,
+}
+
+/// The node key's 32-byte Ed25519 seed. `Debug` does not show it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct NodeSecret(pub [u8; 32]);
+
+impl std::fmt::Debug for NodeSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NodeSecret(..)")
+    }
 }
 
 /// A driver instance, built from configuration and started once.

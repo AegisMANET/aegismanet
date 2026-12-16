@@ -7,8 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# The `backbone` driver (QUIC between gateways, on iroh; needs Rust 1.91).
+backbone = ["dep:am-backbone", "dep:am-catalog"]
+
 [dependencies]
 am-host = { workspace = true }
+am-backbone = { workspace = true, optional = true }
+am-catalog = { workspace = true, features = ["std"], optional = true }
 am-leaf = { workspace = true, features = ["std"] }
 am-ble = { workspace = true }
 tokio = { workspace = true }
