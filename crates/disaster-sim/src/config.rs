@@ -113,7 +113,8 @@ fn yes() -> bool {
 /// leaves, as people moving through do). Any mobile node may also go dark when its
 /// battery runs flat, and come back if it is recharged; its store survives, as a
 /// device's flash does. A departed node is out of range of everyone. Traffic is only
-/// sent from and to nodes present at the time.
+/// sent from and to nodes present at the time, or to a relocated person (see
+/// [`Relocate`]).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Churn {
@@ -144,6 +145,43 @@ pub struct Churn {
     /// Time from flat to recharged, uniform between the two (s).
     #[serde(default = "recharge_time")]
     pub recharge_s: [f64; 2],
+    /// Evacuees are taken to another town and sign in at a fixed node there, instead
+    /// of leaving the run. Absent: evacuees leave for good.
+    #[serde(default)]
+    pub relocate: Option<Relocate>,
+}
+
+/// Where evacuees go and how their correspondents learn the new address (care-of
+/// addressing, see aegis-docs `person-identity.md`). People are counted apart from
+/// nodes: person `i` starts at node `i`. An evacuee's own node leaves with them and
+/// does not come back (left behind, or flat on the way); on arrival they sign in at a
+/// fixed node in another town, chosen uniformly, which then holds their mail.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relocate {
+    /// Time from leaving to signing in at the new node, uniform between the two (s).
+    #[serde(default = "travel_time")]
+    pub travel_s: [f64; 2],
+    /// Reply-via: a message carries the node it was sent from, and its recipient
+    /// addresses the sender there from then on.
+    #[serde(default = "yes")]
+    pub reply_via: bool,
+    /// Attach notice: on signing in, the person sends a short notice with the new
+    /// address to each of their contacts.
+    #[serde(default = "yes")]
+    pub notice: bool,
+    /// Upper bound: every sender knows where the person is going from the moment
+    /// they leave, and the new node holds early mail until they sign in.
+    #[serde(default)]
+    pub oracle: bool,
+    /// People sign in at a gateway site (a node with an internet uplink) rather than
+    /// at any fixed node.
+    #[serde(default)]
+    pub at_gateway: bool,
+}
+
+fn travel_time() -> [f64; 2] {
+    [1_800.0, 7_200.0]
 }
 
 fn whole_day() -> [f64; 2] {
@@ -613,6 +651,10 @@ pub struct Traffic {
     /// (its town). Absent: destinations are drawn uniformly from everyone.
     #[serde(default)]
     pub local_fraction: Option<f64>,
+    /// Each node gets this many contacts (drawn with `local_fraction`, if given), and
+    /// people write only to their contacts. Absent: any node may write to any other.
+    #[serde(default)]
+    pub contacts: Option<u32>,
 }
 
 /// One entry of the message mix.

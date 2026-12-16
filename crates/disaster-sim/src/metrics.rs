@@ -33,6 +33,9 @@ pub struct Msg {
     /// The destination left for good (departed, or a flat battery never recharged)
     /// before the message reached it and before it expired.
     pub dst_left: bool,
+    /// The destination was relocated (see `config::Relocate`) before the message
+    /// reached it and before it expired.
+    pub dst_moved: bool,
 }
 
 /// One message sent to the channel.
@@ -179,6 +182,14 @@ pub struct Counters {
     pub battery_flat: u64,
     /// Times a flat node was recharged.
     pub recharged: u64,
+    /// Evacuees who set off for another town (`config::Relocate`).
+    pub relocated: u64,
+    /// Relocated people who signed in at their new node.
+    pub signed_in: u64,
+    /// Attach notices sent.
+    pub notices_sent: u64,
+    /// Attach notices delivered to the contact's node.
+    pub notices_delivered: u64,
     /// Nodes present, summed over each minute (divide by run minutes for the mean).
     pub present_node_minutes: u64,
     /// Transmissions the true link's law forbids (only non-zero when law-oblivious).
@@ -419,10 +430,17 @@ pub fn summarise(
         }
     }
     let mut by_presence = BTreeMap::new();
-    if msgs.iter().any(|m| m.dst_left) {
-        for (name, left) in [("stayed", false), ("left", true)] {
-            let g = Group::from(msgs.iter().filter(|m| m.dst_left == left));
-            by_presence.insert(name.to_owned(), g);
+    if msgs.iter().any(|m| m.dst_left || m.dst_moved) {
+        let kind = |m: &Msg| match (m.dst_left, m.dst_moved) {
+            (true, _) => "left",
+            (_, true) => "moved",
+            _ => "stayed",
+        };
+        for name in ["stayed", "left", "moved"] {
+            let g = Group::from(msgs.iter().filter(|m| kind(m) == name));
+            if g.created > 0 || name != "moved" {
+                by_presence.insert(name.to_owned(), g);
+            }
         }
     }
     let overhead_ratio = if all.delivered > 0 {
