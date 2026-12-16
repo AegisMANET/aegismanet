@@ -223,6 +223,8 @@ pub struct DriverContext {
     /// The node key's secret seed, for drivers that authenticate as the node (the
     /// backbone driver's QUIC identity).
     pub node_secret: NodeSecret,
+    /// What this node's backbone driver and router share about its gateway role.
+    pub gateway: crate::gateway::GatewayDirectory,
 }
 
 /// The node key's 32-byte Ed25519 seed. `Debug` does not show it.

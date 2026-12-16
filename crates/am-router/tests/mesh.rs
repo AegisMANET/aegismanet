@@ -90,6 +90,7 @@ fn msg(dest: Destination, body: &str) -> Submission {
         protection: Protection::Signed,
         content_type: "text/plain".into(),
         body: body.into(),
+        region: None,
     }
 }
 
@@ -300,10 +301,26 @@ async fn neighbours_list_a_node_that_says_it_is_a_gateway() {
     assert_eq!(heard["peer"], gw.node_id());
     assert_eq!(heard["verified"], false);
     assert_eq!(heard["in_contact"], true);
+    // Designated, but with no backbone driver it is out of service.
+    assert_eq!(heard["serving"], false);
     assert_eq!(status(&gw)["gateway"], true);
+    assert_eq!(status(&gw)["backbone"]["serving"], false);
     assert_eq!(status(&plain)["gateway"], false);
     // The gateway does not list the plain node.
     assert_eq!(status(&gw)["gateways"].as_array().map(Vec::len), Some(0));
+    // What a backbone driver reports once its uplink works and its record is out:
+    // neighbours hear at once that it serves.
+    {
+        let d = gw.gateway();
+        let mut g = d.lock().unwrap();
+        g.driver = true;
+        g.serving = true;
+    }
+    until("gateway serving", || {
+        (status(&plain)["gateways"][0]["serving"] == true).then_some(())
+    })
+    .await;
+    assert_eq!(status(&gw)["backbone"]["serving"], true);
     gw.shutdown();
     plain.shutdown();
 }

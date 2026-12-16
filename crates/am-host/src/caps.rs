@@ -136,6 +136,8 @@ pub enum InterfaceKind {
     AttachedRadio,
     /// In-process simulated medium for tests.
     Simulated,
+    /// The internet backbone between gateways (the `backbone` driver).
+    Backbone,
     /// Anything else.
     Other,
 }

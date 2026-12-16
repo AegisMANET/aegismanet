@@ -10,12 +10,15 @@ repository.workspace = true
 [features]
 default = []
 # The `backbone` driver (QUIC between gateways, on iroh; needs Rust 1.91).
-backbone = ["dep:am-backbone", "dep:am-catalog"]
+backbone = ["dep:am-backbone", "dep:am-catalog", "dep:am-geo", "dep:am-types", "dep:ed25519-dalek"]
 
 [dependencies]
 am-host = { workspace = true }
 am-backbone = { workspace = true, optional = true }
 am-catalog = { workspace = true, features = ["std"], optional = true }
+am-geo = { workspace = true, optional = true }
+am-types = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
 am-leaf = { workspace = true, features = ["std"] }
 am-ble = { workspace = true }
 tokio = { workspace = true }
@@ -27,4 +30,5 @@ socket2 = { workspace = true }
 if-addrs = { workspace = true }
 
 [dev-dependencies]
+am-router = { workspace = true }
 toml = { workspace = true }

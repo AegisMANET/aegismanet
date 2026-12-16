@@ -237,6 +237,7 @@ fn deliver(node: &Node, p: &Principal, raw: &str, rcpts: Vec<Destination>) -> St
             protection,
             content_type: MAIL_CONTENT_TYPE.into(),
             body: payload(&m),
+            region: None,
         };
         match node.submit(p, sub, m.from_name.clone()) {
             Ok(r) => ids.push(r.id.to_string()),

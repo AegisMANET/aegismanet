@@ -38,21 +38,31 @@ const shortId = (h) => (h ? h.slice(0, 8) : "");
 // Internet gateways ("super nodes"): nodes with a working backbone uplink that carry
 // messages between distant areas. Neighbours only claim it in their hellos until
 // gateway credentials are checked over radio, so every entry says "not verified".
+// This node's own role: the operator designates it; it serves (and says so in its
+// hellos) only while the backbone driver has an uplink and a published record.
+function ownRole(r) {
+  const b = r.backbone || {};
+  if (b.serving) return "This node serves as an internet gateway. ";
+  if (r.gateway) return "This node is designated a gateway but not serving: " + (b.detail || (b.driver ? "starting" : "no backbone driver configured")) + ". ";
+  return "";
+}
 function gatewaySummary(r) {
   const n = r.gateways.length;
-  const self = r.gateway ? "this node is one; " : "";
+  const b = r.backbone || {};
+  const self = b.serving ? "this node is one; " : r.gateway ? "this node is designated, not serving; " : "";
   if (!n) return self + "none heard";
   const last = Math.min(...r.gateways.map((g) => g.last_heard_s));
   return self + n + " heard nearby, last " + dur(last) + " ago";
 }
 function gatewayTable(r) {
-  const note = el("p", { class: "muted" }, (r.gateway ? "This node announces itself as an internet gateway. " : "") +
+  const note = el("p", { class: "muted" }, ownRole(r) +
     "Neighbours that announce an internet uplink. Messages for distant areas reach the backbone through them. " +
     "Not verified: a neighbour can claim this without a gateway credential.");
   if (!r.gateways.length) return el("div", {}, note, el("p", { class: "muted" }, "None heard in the last 24 hours."));
   return el("div", {}, note, table(["Gateway", "Carrier", "Status", "Heard for", "Last heard", "Credential"],
     r.gateways.map((g) => [el("span", { title: g.peer }, shortId(g.peer)), g.carrier,
-      el("span", { class: g.in_contact ? "ok" : "muted" }, g.in_contact ? "in contact" : "out of range"),
+      g.serving === false ? el("span", { class: "warn", title: "Designated a gateway, but no uplink or no published record now." }, "out of service")
+        : el("span", { class: g.in_contact ? "ok" : "muted" }, g.in_contact ? "in contact" : "out of range"),
       dur(g.first_heard_s - g.last_heard_s), dur(g.last_heard_s) + " ago",
       el("span", { class: g.verified ? "ok" : "warn", title: "Gateway credentials are not exchanged over radio yet." }, g.verified ? "verified" : "not verified")])));
 }

@@ -64,6 +64,7 @@ fn chat_to(dest: &str, body: &str) -> Submission {
         protection: Protection::Encrypted,
         content_type: "text/plain".into(),
         body: body.into(),
+        region: None,
     }
 }
 

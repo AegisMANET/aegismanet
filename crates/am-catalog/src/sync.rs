@@ -202,4 +202,102 @@ impl Message {
             .sum();
         4 + ranges + self.want.len() * 32
     }
+
+    /// Wire form: range count (u16), each range as a flag byte (bit 0: has upper,
+    /// bits 1-2: payload kind), the upper key, then the payload (fingerprint, or an
+    /// item count u16 and `(key, seq)` items); then the want count (u16) and keys.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(self.wire_len());
+        v.extend_from_slice(&(self.ranges.len() as u16).to_be_bytes());
+        for r in &self.ranges {
+            let kind = match r.payload {
+                Payload::Skip => 0u8,
+                Payload::Fingerprint(_) => 1,
+                Payload::Items(_) => 2,
+            };
+            v.push(u8::from(r.upper.is_some()) | kind << 1);
+            if let Some(u) = &r.upper {
+                v.extend_from_slice(u);
+            }
+            match &r.payload {
+                Payload::Skip => {}
+                Payload::Fingerprint(f) => v.extend_from_slice(f),
+                Payload::Items(items) => {
+                    v.extend_from_slice(&(items.len() as u16).to_be_bytes());
+                    for (k, s) in items {
+                        v.extend_from_slice(k);
+                        v.extend_from_slice(&s.to_be_bytes());
+                    }
+                }
+            }
+        }
+        v.extend_from_slice(&(self.want.len() as u16).to_be_bytes());
+        for k in &self.want {
+            v.extend_from_slice(k);
+        }
+        v
+    }
+
+    /// Decode [`Message::encode`]'s form.
+    ///
+    /// # Errors
+    /// [`crate::RecordError::Malformed`] for anything that does not decode exactly.
+    pub fn decode(b: &[u8]) -> Result<Self, crate::RecordError> {
+        let mut r = b;
+        let mut take = |n: usize| -> Result<&[u8], crate::RecordError> {
+            if r.len() < n {
+                return Err(crate::RecordError::Malformed);
+            }
+            let (a, rest) = r.split_at(n);
+            r = rest;
+            Ok(a)
+        };
+        let key = |b: &[u8]| -> PublicKey {
+            let mut k = [0u8; 32];
+            k.copy_from_slice(b);
+            k
+        };
+        let u16_of = |b: &[u8]| usize::from(u16::from_be_bytes([b[0], b[1]]));
+        let n = u16_of(take(2)?);
+        let mut ranges = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            let flag = take(1)?[0];
+            let upper = if flag & 1 == 1 {
+                Some(key(take(32)?))
+            } else {
+                None
+            };
+            let payload = match flag >> 1 {
+                0 => Payload::Skip,
+                1 => {
+                    let mut f = [0u8; 16];
+                    f.copy_from_slice(take(16)?);
+                    Payload::Fingerprint(f)
+                }
+                2 => {
+                    let m = u16_of(take(2)?);
+                    let mut items = Vec::with_capacity(m.min(1024));
+                    for _ in 0..m {
+                        let k = key(take(32)?);
+                        let mut s = [0u8; 8];
+                        s.copy_from_slice(take(8)?);
+                        items.push((k, u64::from_be_bytes(s)));
+                    }
+                    Payload::Items(items)
+                }
+                _ => return Err(crate::RecordError::Malformed),
+            };
+            ranges.push(Range { upper, payload });
+        }
+        let m = u16_of(take(2)?);
+        let mut want = Vec::with_capacity(m.min(1024));
+        for _ in 0..m {
+            want.push(key(take(32)?));
+        }
+        if !r.is_empty() {
+            return Err(crate::RecordError::Malformed);
+        }
+        Ok(Self { ranges, want })
+    }
 }

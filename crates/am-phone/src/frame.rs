@@ -1,6 +1,7 @@
 //! The two router frames a leaf needs: a signed `Bundle` it originates, and the `Ack`
 //! the router answers with. The layout is the live router's frame format version 1
-//! (`am-router::wire`); this module repeats only those two kinds so the phone does not
+//! (`am-router::wire`), which routers still accept; it reads version 2 frames too,
+//! skipping the backbone fields. This module repeats only those two kinds so the phone does not
 //! link the host daemon. `tests/against_node.rs` checks that the router accepts what this
 //! module writes.
 //!
@@ -16,6 +17,7 @@ const K_IDENT: u8 = 1;
 const K_BUNDLE: u8 = 3;
 const K_ACK: u8 = 4;
 const BUNDLE_CONTEXT: &[u8] = b"aegismanet bundle v1";
+const BUNDLE_CONTEXT_V2: &[u8] = b"aegismanet bundle v2";
 /// Frame header length: magic, version, kind, sender, recipient.
 pub const HEADER: usize = 2 + 1 + 1 + 16 + 16;
 /// Recipient meaning "whoever is on the link".
@@ -392,7 +394,8 @@ pub enum Incoming {
 /// Parse a frame from the node.
 #[must_use]
 pub fn parse(frame: &[u8]) -> Incoming {
-    if frame.len() < HEADER || frame[..2] != MAGIC || frame[2] != VERSION {
+    // Version 2 adds backbone fields the phone reads past (see `parse_bundle`).
+    if frame.len() < HEADER || frame[..2] != MAGIC || !(VERSION..=2).contains(&frame[2]) {
         return Incoming::Other;
     }
     let body = &frame[HEADER..];
@@ -438,12 +441,45 @@ fn parse_bundle(b: &[u8]) -> Option<Incoming> {
     let len = u32::from_be_bytes(take(4)?.1.try_into().ok()?) as usize;
     let (signed_len, payload) = take(len)?;
     let sig: [u8; SIGNATURE_LEN] = take(SIGNATURE_LEN)?.1.try_into().ok()?;
-    let (end, _) = take(1 + 2 + 1)?;
+    let (mut end, _) = take(1 + 2 + 1)?;
+    // Version 2: a flag byte (bit 0 crossed the backbone, bit 1 destination region,
+    // bit 2 origin region) and the regions present, which are signed.
+    let mut regions: Option<[u64; 2]> = None;
+    if end < b.len() {
+        let (e, f) = take(1)?;
+        let flags = f[0];
+        if flags & !7 != 0 {
+            return None;
+        }
+        end = e;
+        let mut r = [0u64; 2];
+        for (i, bit) in [2u8, 4].into_iter().enumerate() {
+            if flags & bit != 0 {
+                let (e, v) = take(8)?;
+                end = e;
+                r[i] = u64::from_be_bytes(v.try_into().ok()?);
+                if r[i] == 0 {
+                    return None;
+                }
+            }
+        }
+        if r != [0, 0] {
+            regions = Some(r);
+        }
+    }
     if end != b.len() {
         return None;
     }
-    let mut msg = BUNDLE_CONTEXT.to_vec();
+    let mut msg = if regions.is_some() {
+        BUNDLE_CONTEXT_V2.to_vec()
+    } else {
+        BUNDLE_CONTEXT.to_vec()
+    };
     msg.extend_from_slice(&b[..signed_len]);
+    if let Some([to, from]) = regions {
+        msg.extend_from_slice(&to.to_be_bytes());
+        msg.extend_from_slice(&from.to_be_bytes());
+    }
     if !am_crypto::verify(&public, &msg, &sig) {
         return None;
     }

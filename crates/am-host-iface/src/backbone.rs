@@ -1,5 +1,5 @@
 //! The `backbone` driver: internet links between gateways, over QUIC through NAT
-//! ([`am_backbone`]). Each configured peer gateway that is connected is one link.
+//! ([`am_backbone`]), and the gateway catalog that says who the gateways are.
 //!
 //! ```toml
 //! [[drivers]]
@@ -9,39 +9,53 @@
 //! port = 7400                                  # UDP, on IPv6 and IPv4
 //! relays = ["https://relay.example.org"]       # optional; none: no relays
 //! port_mapping = true                          # UPnP, NAT-PMP, PCP
-//! [[drivers.config.peers]]
+//! [[drivers.config.peers]]                     # seeds: gateways to start from
 //! key = "<64 hex digits: the peer gateway's node key>"
 //! endpoints = ["[2001:db8::7]:7400", "203.0.113.5:7400", "relay:https://relay.example.org"]
 //! ```
 //!
 //! The driver authenticates as the node key, so a peer's key is also its identity on
-//! the link. Frames from gateways that are not configured are ignored.
+//! the link. Each connected gateway that is a seed or in the catalog is one link.
 //!
-//! Connecting: a peer that is not connected is dialed by rendezvous (every 5 s for
-//! 30 s, then again after a minute), and a signed rendezvous request is sent to every
-//! connected peer, which passes it on to the target if it is connected to it. The
-//! target then dials back at the same time, which opens both IPv6 firewalls with no
-//! relay. Requests addressed to this node from a configured peer start a rendezvous to
-//! it.
+//! **Catalog.** The driver holds a replica of the gateway catalog (`am_catalog`). When
+//! the router says the operator designated this node a gateway and gives its position,
+//! and the uplink works (another gateway or a relay is connected), the driver signs and
+//! publishes this node's record every 10 minutes (valid 30), with the endpoints and
+//! reach byte from its own check. It reconciles the catalog with every connected
+//! gateway once a minute. From the catalog it chooses two exits per region for sealed
+//! and open bundles, and hands them, with whether it is serving, to the router through
+//! the shared [`am_host::gateway::GatewayDirectory`].
 //!
-//! Once a peer is connected, the driver checks which of its own addresses another site
-//! can reach (a dial-back from that peer) and reports the result in its status, the
-//! value a catalog record will carry. The catalog itself (publishing, sync, exits) is
-//! not wired yet; peers come from configuration.
+//! **Connections.** It keeps connections to the seeds, to the exits it chose, and to
+//! three more gateways from the catalog for sync. One it cannot reach is dialed by
+//! rendezvous (every 5 s for 30 s, then again after a minute), and a signed rendezvous
+//! request goes to every connected gateway, which passes it on to the target if it is
+//! connected to it. The target then dials back at the same time, which opens both IPv6
+//! firewalls with no relay.
+//!
+//! **Reachability.** Once a gateway is connected, the driver asks it to dial back each
+//! of this node's addresses, and publishes only those that answered, with the
+//! resulting reach byte.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use am_backbone::{reach, Backbone, Config, Frame, Key, RendezvousRequest};
-use am_catalog::{Endpoint, Reach};
+use am_catalog::sync::Message;
+use am_catalog::{Catalog, Egress, Endpoint, Minutes, Policy, Reach, Record, RecordBody};
+use am_geo::Cell;
 use am_host::caps::{InterfaceKind, LinkCapabilities};
 use am_host::driver::{
     parse_config, DriverContext, DriverState, DriverStatus, PeerState, PeerStatus,
 };
 use am_host::error::HostError;
+use am_host::gateway::{ExitView, GatewayView};
+use am_host::util::hex;
 use am_host::{Driver, LinkId};
+use am_types::Protection;
+use ed25519_dalek::{Signer as _, SigningKey};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -53,7 +67,7 @@ const fn yes() -> bool {
     true
 }
 
-/// One peer gateway.
+/// One seed gateway.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerConfig {
@@ -77,38 +91,39 @@ pub struct BackboneConfig {
     /// Ask the router for a UDP mapping.
     #[serde(default = "yes")]
     pub port_mapping: bool,
-    /// Bind to loopback only (tests).
+    /// Bind to loopback only, and accept loopback endpoints (tests).
     #[serde(default)]
     pub loopback_only: bool,
-    /// Peer gateways.
+    /// Refuse catalog records without a `gateway.operate` credential.
+    #[serde(default)]
+    pub require_credential: bool,
+    /// Seed gateways.
     #[serde(default)]
     pub peers: Vec<PeerConfig>,
 }
 
-struct Peer {
-    key: Key,
-    endpoints: Vec<Endpoint>,
+fn parse_endpoint(e: &str, loopback: bool) -> Option<Endpoint> {
+    if loopback {
+        // Tests on one machine use loopback addresses, which records otherwise refuse.
+        if let Ok(a) = e.parse::<SocketAddr>() {
+            return Some(Endpoint::Direct(a));
+        }
+    }
+    Endpoint::parse(e.as_bytes()).ok()
 }
 
-fn parse_peer(p: &PeerConfig, loopback: bool) -> Result<Peer, HostError> {
+fn parse_peer(p: &PeerConfig, loopback: bool) -> Result<(Key, Vec<Endpoint>), HostError> {
     let key = am_host::util::unhex::<32>(&p.key)
         .ok_or_else(|| HostError::Config(format!("peer key '{}' is not 64 hex digits", p.key)))?;
     let mut endpoints = Vec::new();
     for e in &p.endpoints {
-        let parsed = if loopback {
-            // Tests on one machine use loopback addresses, which records refuse.
-            e.parse::<SocketAddr>()
-                .map(Endpoint::Direct)
-                .or_else(|_| Endpoint::parse(e.as_bytes()))
-        } else {
-            Endpoint::parse(e.as_bytes())
-        };
         endpoints.push(
-            parsed.map_err(|_| HostError::Config(format!("peer endpoint '{e}' is not usable")))?,
+            parse_endpoint(e, loopback)
+                .ok_or_else(|| HostError::Config(format!("peer endpoint '{e}' is not usable")))?,
         );
     }
     endpoints.sort_by_key(Endpoint::preference);
-    Ok(Peer { key, endpoints })
+    Ok((key, endpoints))
 }
 
 /// The `backbone` driver.
@@ -146,6 +161,13 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 const REQUEST_SECS: u64 = 120;
 /// How often the reachability check is repeated.
 const RECHECK: Duration = Duration::from_secs(30 * 60);
+/// How often the catalog is reconciled with each connected gateway.
+const SYNC_EVERY: Duration = Duration::from_secs(60);
+/// Gateways from the catalog kept connected for sync, besides seeds and exits.
+const SYNC_PEERS: usize = 3;
+
+const SYNC_MESSAGE: u8 = 1;
+const SYNC_RECORD: u8 = 2;
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -153,8 +175,18 @@ fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+fn now_min() -> Minutes {
+    u32::try_from(now_unix() / 60).unwrap_or(Minutes::MAX)
+}
+
 fn short(k: &Key) -> String {
-    am_host::util::hex(&k[..8])
+    hex(&k[..8])
+}
+
+fn node_id(k: &Key) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&k[..16]);
+    id
 }
 
 /// The operator's line for a reach byte.
@@ -182,24 +214,97 @@ pub fn describe(r: Reach) -> String {
     parts.join("; ")
 }
 
+#[derive(Debug, Clone, Default)]
+struct Checked {
+    reach: Reach,
+    answered: Vec<SocketAddr>,
+}
+
 struct State {
     bb: Arc<Backbone>,
-    peers: Vec<Peer>,
+    me: Key,
+    secret: [u8; 32],
+    loopback: bool,
+    seeds: Vec<(Key, Vec<Endpoint>)>,
+    catalog: Catalog,
+    seq: u64,
+    published_at: Option<tokio::time::Instant>,
+    synced_at: HashMap<Key, tokio::time::Instant>,
     links: HashMap<Key, LinkId>,
     trying: HashMap<Key, tokio::task::JoinHandle<()>>,
     retry_at: HashMap<Key, tokio::time::Instant>,
     seen_requests: HashSet<(Key, Key, u64)>,
-    reach: Option<Reach>,
+    checked: Option<Checked>,
     checked_at: Option<tokio::time::Instant>,
     checking: Option<tokio::task::JoinHandle<()>>,
-    reach_slot: Arc<std::sync::Mutex<Option<Reach>>>,
+    check_slot: Arc<std::sync::Mutex<Option<Checked>>>,
     last_report: Option<DriverStatus>,
+}
+
+impl State {
+    /// Where to reach `key`: its seed entry, else its catalog record.
+    fn endpoints(&self, key: &Key) -> Vec<Endpoint> {
+        if let Some((_, e)) = self.seeds.iter().find(|(k, _)| k == key) {
+            return e.clone();
+        }
+        let Some(entry) = self.catalog.get(key) else {
+            return Vec::new();
+        };
+        let mut v: Vec<Endpoint> = entry
+            .record
+            .endpoints
+            .iter()
+            .filter_map(|e| {
+                core::str::from_utf8(e)
+                    .ok()
+                    .and_then(|s| parse_endpoint(s, self.loopback))
+            })
+            .collect();
+        v.sort_by_key(Endpoint::preference);
+        v
+    }
+
+    /// A gateway we deal with: a seed or in the catalog.
+    fn known(&self, key: &Key) -> bool {
+        *key != self.me
+            && (self.seeds.iter().any(|(k, _)| k == key) || self.catalog.get(key).is_some())
+    }
+
+    /// Gateways to keep connected: seeds, chosen exits, and a few more for sync
+    /// (the catalog keys nearest ours by XOR, so the choice is stable and differs per
+    /// gateway).
+    fn wanted(&self, exits: &[ExitView]) -> BTreeSet<Key> {
+        let mut w: BTreeSet<Key> = self.seeds.iter().map(|(k, _)| *k).collect();
+        for e in exits {
+            for id in e.sealed.iter().chain(e.open.iter()).flatten() {
+                if let Some(entry) = self.catalog.iter().find(|x| node_id(&x.record.key) == *id) {
+                    w.insert(entry.record.key);
+                }
+            }
+        }
+        let mut others: Vec<Key> = self
+            .catalog
+            .iter()
+            .map(|e| e.record.key)
+            .filter(|k| *k != self.me && !w.contains(k))
+            .collect();
+        others.sort_by_key(|k| {
+            let mut d = [0u8; 32];
+            for (i, b) in d.iter_mut().enumerate() {
+                *b = k[i] ^ self.me[i];
+            }
+            d
+        });
+        w.extend(others.into_iter().take(SYNC_PEERS));
+        w.remove(&self.me);
+        w
+    }
 }
 
 #[allow(clippy::too_many_lines)]
 async fn run(cfg: BackboneConfig, ctx: DriverContext) {
     let sink = ctx.sink.clone();
-    let peers: Vec<Peer> = cfg
+    let seeds: Vec<(Key, Vec<Endpoint>)> = cfg
         .peers
         .iter()
         .filter_map(|p| parse_peer(p, cfg.loopback_only).ok())
@@ -216,17 +321,29 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
             return;
         }
     };
+    ctx.gateway.lock().expect("lock").driver = true;
+    let policy = Policy {
+        require_credential: cfg.require_credential,
+        ..Policy::default()
+    };
     let mut st = State {
+        me: bb.key(),
         bb,
-        peers,
+        secret: ctx.node_secret.0,
+        loopback: cfg.loopback_only,
+        seeds,
+        catalog: Catalog::new(policy),
+        seq: 0,
+        published_at: None,
+        synced_at: HashMap::new(),
         links: HashMap::new(),
         trying: HashMap::new(),
         retry_at: HashMap::new(),
         seen_requests: HashSet::new(),
-        reach: None,
+        checked: None,
         checked_at: None,
         checking: None,
-        reach_slot: Arc::default(),
+        check_slot: Arc::default(),
         last_report: None,
     };
     let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -239,6 +356,12 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
                 inbound(&mut st, &ctx, got).await;
             }
         }
+    }
+    {
+        let mut g = ctx.gateway.lock().expect("lock");
+        g.driver = false;
+        g.serving = false;
+        g.exits.clear();
     }
     for (_, id) in st.links.drain() {
         sink.down(&id).await;
@@ -261,17 +384,12 @@ async fn link_up(st: &mut State, ctx: &DriverContext, key: Key) -> LinkId {
         .sink
         .up(
             &short(&key),
-            LinkCapabilities::ip_lan(InterfaceKind::Other),
+            LinkCapabilities::ip_lan(InterfaceKind::Backbone),
             tx,
         )
         .await;
     let bb = st.bb.clone();
-    let eps = st
-        .peers
-        .iter()
-        .find(|p| p.key == key)
-        .map(|p| p.endpoints.clone())
-        .unwrap_or_default();
+    let eps = st.endpoints(&key);
     tokio::spawn(async move {
         while let Some(f) = rx.recv().await {
             if let Err(e) = bb.send(&key, &eps, &Frame::Bundle(f)).await {
@@ -284,22 +402,22 @@ async fn link_up(st: &mut State, ctx: &DriverContext, key: Key) -> LinkId {
 }
 
 async fn inbound(st: &mut State, ctx: &DriverContext, got: am_backbone::Inbound) {
-    let known = st.peers.iter().any(|p| p.key == got.from);
     match got.frame {
-        Frame::Bundle(b) if known => {
+        Frame::Bundle(b) if st.known(&got.from) => {
             let id = link_up(st, ctx, got.from).await;
             ctx.sink.frame(&id, b).await;
         }
-        Frame::Rendezvous(req) if known => {
+        // Catalog sync from anyone: records are signed and checked on insert.
+        Frame::Sync(b) => sync_in(st, got.from, &b).await,
+        Frame::Rendezvous(req) if st.known(&got.from) => {
             if !req.verify() || req.until < now_unix() {
                 return;
             }
             if !st.seen_requests.insert((req.from, req.to, req.until)) {
                 return;
             }
-            let me = st.bb.key();
-            if req.to == me {
-                if st.peers.iter().any(|p| p.key == req.from) {
+            if req.to == st.me {
+                if st.known(&req.from) {
                     start_rendezvous(st, req.from, true);
                 }
             } else if st.bb.connected(&req.to) {
@@ -310,6 +428,47 @@ async fn inbound(st: &mut State, ctx: &DriverContext, got: am_backbone::Inbound)
         }
         _ => {}
     }
+}
+
+async fn sync_in(st: &mut State, from: Key, b: &[u8]) {
+    let Some((&kind, body)) = b.split_first() else {
+        return;
+    };
+    match kind {
+        SYNC_MESSAGE => {
+            let Ok(msg) = Message::decode(body) else {
+                return;
+            };
+            let step = st.catalog.sync_step(&msg);
+            for k in &step.send {
+                if let Some(e) = st.catalog.get(k) {
+                    let mut f = vec![SYNC_RECORD];
+                    f.extend_from_slice(&e.record.encode());
+                    let _ = st.bb.send(&from, &[], &Frame::Sync(f)).await;
+                }
+            }
+            if let Some(reply) = step.reply {
+                let mut f = vec![SYNC_MESSAGE];
+                f.extend_from_slice(&reply.encode());
+                let _ = st.bb.send(&from, &[], &Frame::Sync(f)).await;
+            }
+        }
+        SYNC_RECORD => {
+            if let Ok(r) = Record::decode(body) {
+                if r.key != st.me {
+                    let _ = st.catalog.insert(r, now_min());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn sync_with(st: &mut State, key: Key) {
+    let mut f = vec![SYNC_MESSAGE];
+    f.extend_from_slice(&st.catalog.sync_start().encode());
+    let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
+    st.synced_at.insert(key, tokio::time::Instant::now());
 }
 
 fn start_rendezvous(st: &mut State, key: Key, now: bool) {
@@ -324,14 +483,10 @@ fn start_rendezvous(st: &mut State, key: Key, now: bool) {
     {
         return;
     }
-    let Some(eps) = st
-        .peers
-        .iter()
-        .find(|p| p.key == key)
-        .map(|p| p.endpoints.clone())
-    else {
+    let eps = st.endpoints(&key);
+    if eps.is_empty() {
         return;
-    };
+    }
     let bb = st.bb.clone();
     st.retry_at.insert(
         key,
@@ -346,8 +501,21 @@ fn start_rendezvous(st: &mut State, key: Key, now: bool) {
 }
 
 async fn maintain(st: &mut State, ctx: &DriverContext) {
-    let keys: Vec<Key> = st.peers.iter().map(|p| p.key).collect();
-    for key in &keys {
+    let now = now_min();
+    st.catalog.expire(now);
+    let exits = choose_exits(st, now);
+    let wanted = st.wanted(&exits);
+    // Links follow connections to known gateways.
+    let connected: Vec<Key> = st
+        .catalog
+        .iter()
+        .map(|e| e.record.key)
+        .chain(st.seeds.iter().map(|(k, _)| *k))
+        .filter(|k| *k != st.me)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for key in &connected {
         let up = st.bb.connected(key);
         match (up, st.links.contains_key(key)) {
             (true, false) => {
@@ -360,40 +528,50 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
             }
             _ => {}
         }
-        if !up {
-            let was_trying = st.trying.get(key).is_some_and(|t| !t.is_finished());
-            start_rendezvous(st, *key, false);
-            if !was_trying && st.trying.get(key).is_some_and(|t| !t.is_finished()) {
-                // Ask the far side to dial us too, through whoever is connected.
-                let req = st.bb.rendezvous_request(*key, now_unix(), REQUEST_SECS);
-                send_request(st, &req).await;
-            }
+        if up
+            && st
+                .synced_at
+                .get(key)
+                .is_none_or(|t| t.elapsed() > SYNC_EVERY)
+        {
+            sync_with(st, *key).await;
         }
     }
-    check_reach(st, &keys);
+    for key in &wanted {
+        if st.bb.connected(key) {
+            continue;
+        }
+        let was_trying = st.trying.get(key).is_some_and(|t| !t.is_finished());
+        start_rendezvous(st, *key, false);
+        if !was_trying && st.trying.get(key).is_some_and(|t| !t.is_finished()) {
+            // Ask the far side to dial us too, through whoever is connected.
+            let req = st.bb.rendezvous_request(*key, now_unix(), REQUEST_SECS);
+            send_request(st, &req).await;
+        }
+    }
+    check_reach(st);
+    let serving = publish(st, ctx, now);
+    share(st, ctx, now, exits, serving);
     report(st, ctx).await;
 }
 
 async fn send_request(st: &State, req: &RendezvousRequest) {
-    for p in &st.peers {
-        if p.key != req.to && st.bb.connected(&p.key) {
-            let _ = st
-                .bb
-                .send(&p.key, &[], &Frame::Rendezvous(req.clone()))
-                .await;
+    for k in st.links.keys() {
+        if *k != req.to && st.bb.connected(k) {
+            let _ = st.bb.send(k, &[], &Frame::Rendezvous(req.clone())).await;
         }
     }
 }
 
-fn check_reach(st: &mut State, keys: &[Key]) {
-    if let Some(r) = *st.reach_slot.lock().expect("lock") {
-        st.reach = Some(r);
+fn check_reach(st: &mut State) {
+    if let Some(c) = st.check_slot.lock().expect("lock").take() {
+        st.checked = Some(c);
     }
     if st.checking.as_ref().is_some_and(|t| !t.is_finished()) {
         return;
     }
     let due = st.checked_at.is_none_or(|t| t.elapsed() > RECHECK);
-    let Some(peer) = keys.iter().find(|k| st.bb.connected(k)).copied() else {
+    let Some(peer) = st.links.keys().find(|k| st.bb.connected(k)).copied() else {
         return;
     };
     if !due {
@@ -401,7 +579,7 @@ fn check_reach(st: &mut State, keys: &[Key]) {
     }
     st.checked_at = Some(tokio::time::Instant::now());
     let bb = st.bb.clone();
-    let slot = st.reach_slot.clone();
+    let slot = st.check_slot.clone();
     st.checking = Some(tokio::spawn(async move {
         let cands: Vec<SocketAddr> = bb
             .candidates()
@@ -412,35 +590,178 @@ fn check_reach(st: &mut State, keys: &[Key]) {
             })
             .collect();
         if let Ok(ok) = bb.check_reach(&peer, &[], &cands).await {
-            *slot.lock().expect("lock") = Some(reach(&cands, &ok, &[], bb.relay_connected()));
+            let r = reach(&cands, &ok, &[], bb.relay_connected());
+            *slot.lock().expect("lock") = Some(Checked {
+                reach: r,
+                answered: ok,
+            });
         }
     }));
 }
 
+/// Publish this node's record when it is a designated gateway with a working uplink.
+/// Returns whether it is serving, with the reason when not.
+fn publish(st: &mut State, ctx: &DriverContext, now: Minutes) -> Result<(), String> {
+    let (designated, position, egress) = {
+        let g = ctx.gateway.lock().expect("lock");
+        (g.designated, g.position, g.egress)
+    };
+    if !designated {
+        return Err("not designated a gateway (router `gateway = false`)".into());
+    }
+    let Some([lat, lng]) = position else {
+        return Err("no position configured (router `position`)".into());
+    };
+    let uplink = st.links.keys().any(|k| st.bb.connected(k)) || st.bb.relay_connected();
+    if !uplink {
+        return Err("no other gateway or relay reachable".into());
+    }
+    if egress == 0 {
+        return Err("no radio to carry bundles from the backbone".into());
+    }
+    let fresh = st.published_at.is_some_and(|t| {
+        t.elapsed() < Duration::from_secs(u64::from(am_catalog::DEFAULT_REFRESH) * 60)
+    });
+    if fresh && st.catalog.get(&st.me).is_some() {
+        return Ok(());
+    }
+    let home = Cell::from_lat_lng(lat, lng, Cell::AREA_RES).map_err(|e| format!("{e:?}"))?;
+    let region = home
+        .parent(Cell::REGION_RES)
+        .ok_or_else(|| "position has no region".to_owned())?;
+    let checked = st.checked.clone().unwrap_or_default();
+    let mut endpoints: Vec<Vec<u8>> = Vec::new();
+    for e in st.bb.candidates() {
+        let keep = match &e {
+            Endpoint::Direct(a) => st.checked.is_none() || checked.answered.contains(a),
+            Endpoint::Relay(_) => true,
+        };
+        if keep && endpoints.len() < am_catalog::MAX_ENDPOINTS {
+            endpoints.push(e.to_bytes());
+        }
+    }
+    st.seq = st
+        .seq
+        .max(now_unix())
+        .saturating_add(u64::from(st.seq != 0));
+    let body = RecordBody {
+        key: st.me,
+        seq: st.seq,
+        issued: now,
+        expires: now + am_catalog::DEFAULT_TTL,
+        home,
+        regions: vec![region],
+        egress: Egress(egress),
+        reach: checked.reach,
+        endpoints,
+        credential: Vec::new(),
+    };
+    let sk = SigningKey::from_bytes(&st.secret);
+    let rec = body
+        .sign(|m| sk.sign(m).to_bytes())
+        .map_err(|e| format!("record refused: {e:?}"))?;
+    st.catalog
+        .insert(rec, now)
+        .map_err(|e| format!("own record refused: {e:?}"))?;
+    st.published_at = Some(tokio::time::Instant::now());
+    // Tell connected gateways at once.
+    st.synced_at.clear();
+    Ok(())
+}
+
+fn choose_exits(st: &State, now: Minutes) -> Vec<ExitView> {
+    let regions: BTreeSet<u64> = st
+        .catalog
+        .iter()
+        .filter(|e| e.record.key != st.me)
+        .flat_map(|e| e.record.regions.iter().map(|c| c.to_u64()))
+        .collect();
+    let pick = |region: Cell, p: Protection| -> [Option<[u8; 16]>; 2] {
+        let ex = st.catalog.exits(region, p, false, 2, &st.me, now);
+        [
+            ex.first().map(|e| node_id(&e.record.key)),
+            ex.get(1).map(|e| node_id(&e.record.key)),
+        ]
+    };
+    regions
+        .into_iter()
+        .filter_map(|r| Cell::from_u64(r).ok())
+        .map(|c| ExitView {
+            region: c.to_u64(),
+            sealed: pick(c, Protection::EndToEnd),
+            open: pick(c, Protection::SignedOnly),
+        })
+        .collect()
+}
+
+fn share(
+    st: &State,
+    ctx: &DriverContext,
+    now: Minutes,
+    exits: Vec<ExitView>,
+    serving: Result<(), String>,
+) {
+    let catalog = st
+        .catalog
+        .iter()
+        .map(|e| GatewayView {
+            key: hex(&e.record.key),
+            home: format!("{:x}", e.record.home.to_u64()),
+            regions: e
+                .record
+                .regions
+                .iter()
+                .map(|c| format!("{:x}", c.to_u64()))
+                .collect(),
+            reach: e.record.reach.0,
+            credentialed: e.org.is_some(),
+            connected: e.record.key == st.me || st.bb.connected(&e.record.key),
+            expires_in_min: i64::from(e.record.expires) - i64::from(now),
+        })
+        .collect();
+    let mut g = ctx.gateway.lock().expect("lock");
+    g.serving = serving.is_ok();
+    g.detail = serving.err().unwrap_or_default();
+    g.reach = st.checked.as_ref().map(|c| c.reach.0);
+    g.catalog = catalog;
+    g.exits = exits;
+}
+
 async fn report(st: &mut State, ctx: &DriverContext) {
     let connected = st.links.len();
-    let mut detail = format!("{connected} of {} peer gateways connected", st.peers.len());
-    if let Some(r) = st.reach {
+    let (serving, why) = {
+        let g = ctx.gateway.lock().expect("lock");
+        (g.serving, g.detail.clone())
+    };
+    let mut detail = format!(
+        "{connected} gateways connected, {} in the catalog; {}",
+        st.catalog.len(),
+        if serving {
+            "serving as a gateway".to_owned()
+        } else {
+            format!("not serving: {why}")
+        }
+    );
+    if let Some(c) = &st.checked {
         detail.push_str("; ");
-        detail.push_str(&describe(r));
+        detail.push_str(&describe(c.reach));
     }
     let mut status = DriverStatus::new(DriverState::Running, detail);
     status.peers = st
-        .peers
+        .seeds
         .iter()
-        .map(|p| PeerStatus {
-            address: short(&p.key),
-            resolved: p
-                .endpoints
+        .map(|(k, eps)| PeerStatus {
+            address: short(k),
+            resolved: eps
                 .first()
                 .map(|e| String::from_utf8(e.to_bytes()).unwrap_or_default()),
-            state: if st.links.contains_key(&p.key) {
+            state: if st.links.contains_key(k) {
                 PeerState::Answering
             } else {
                 PeerState::Waiting
             },
-            node: Some(am_host::util::hex(&p.key)),
-            link: st.links.get(&p.key).cloned(),
+            node: Some(hex(k)),
+            link: st.links.get(k).cloned(),
             detail: None,
         })
         .collect();

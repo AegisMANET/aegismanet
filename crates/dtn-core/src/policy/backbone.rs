@@ -10,10 +10,12 @@
 //!   PRoPHET-style value for the shared pseudo-destination "any gateway": meeting a
 //!   gateway raises it, meeting a node that rates the backbone highly raises it
 //!   transitively, and it ages. Gateways rate the backbone 1.
-//! - **Over internet links** (gateway to gateway), only distant bundles move, and only
-//!   to the exits the host chose for the bundle's region from its catalog
-//!   ([`ExitRoute`]). The inner router is never consulted there, so the backbone is not
-//!   flooded with local traffic.
+//! - **Over the backbone** (an internet link from a gateway to a peer whose hello says
+//!   it is a gateway), only distant bundles move, and only to the exits the host chose
+//!   for the bundle's region from its catalog ([`ExitRoute`]). The inner router is never
+//!   consulted there, so the backbone is not flooded with local traffic. Any other
+//!   internet link (an IP LAN between nodes, or a radio node's LAN link to a gateway)
+//!   is an ordinary link.
 //! - A bundle that crossed the backbone is marked by the engine and never enters it
 //!   again; at the exit it routes by radio like any local bundle.
 
@@ -182,6 +184,11 @@ impl<R: ForwardingPolicy, const K: usize, const X: usize, const S: usize> Backbo
         }
     }
 
+    /// Whether `peer`'s last hello said it is a gateway.
+    fn peer_gateway(&self, peer: NodeId) -> bool {
+        self.peers.iter().any(|(n, _, g)| *n == peer && *g)
+    }
+
     fn give(meta: &BundleMeta) -> u16 {
         if meta.copies == UNLIMITED_COPIES {
             UNLIMITED_COPIES
@@ -276,7 +283,7 @@ impl<R: ForwardingPolicy, const K: usize, const X: usize, const S: usize> Forwar
     }
 
     fn on_sent(&mut self, id: &BundleId, peer: NodeId, carrier: CarrierClass, now: Timestamp) {
-        if carrier == CarrierClass::Internet && self.gateway && S > 0 {
+        if S > 0 && self.backbone_hop(peer, carrier) {
             let key = (id.digest(), peer);
             if !self.sent.iter().any(|k| *k == key) {
                 if self.sent.is_full() {
@@ -295,9 +302,13 @@ impl<R: ForwardingPolicy, const K: usize, const X: usize, const S: usize> Forwar
         }
     }
 
+    fn backbone_hop(&self, peer: NodeId, carrier: CarrierClass) -> bool {
+        carrier == CarrierClass::Internet && self.gateway && self.peer_gateway(peer)
+    }
+
     fn decide(&self, meta: &BundleMeta, ctx: &Ctx<'_>) -> Forward {
-        if ctx.env.carrier == CarrierClass::Internet {
-            if !(self.gateway && self.distant(meta, ctx.now)) {
+        if self.backbone_hop(ctx.peer, ctx.env.carrier) {
+            if !self.distant(meta, ctx.now) {
                 return Forward::No;
             }
             let Some(route) = self.exits.iter().find(|e| Some(e.region) == meta.region) else {
@@ -487,6 +498,9 @@ mod tests {
             open: [Some(n(5)), Some(n(6))],
         }]);
         let net = env(CarrierClass::Internet);
+        for i in 5..=7 {
+            b.on_gossip(n(i), &gossip(1.0, true), Timestamp(0));
+        }
         let sealed = meta(Some(THERE), Protection::EndToEnd);
         let open = meta(Some(THERE), Protection::SignedOnly);
         assert!(matches!(
@@ -502,6 +516,7 @@ mod tests {
         // Local and hint-less bundles stay off the backbone, even with epidemic inside.
         let mut e: Backbone<Epidemic, 8, 4> = Backbone::new(Epidemic, BackboneParams::default());
         e.set_backbone(Some(HERE), true);
+        e.on_gossip(n(5), &gossip(1.0, true), Timestamp(0));
         assert_eq!(
             e.decide(&meta(Some(HERE), Protection::SignedOnly), &ctx(5, &net)),
             Forward::No
@@ -510,9 +525,22 @@ mod tests {
             e.decide(&meta(None, Protection::SignedOnly), &ctx(5, &net)),
             Forward::No
         );
-        // A radio node with an internet link (no gateway role) does not use it.
+        // An internet link to a node that is not a gateway is an ordinary link (an IP
+        // LAN): the inner router decides there, and nothing crosses the backbone.
+        e.on_gossip(n(8), &gossip(0.0, false), Timestamp(0));
+        assert!(!e.backbone_hop(n(8), CarrierClass::Internet));
+        assert!(matches!(
+            e.decide(&meta(Some(HERE), Protection::SignedOnly), &ctx(8, &net)),
+            Forward::Replicate { .. }
+        ));
+        // A radio node climbs to a gateway over a LAN as over radio; that hop is not
+        // the backbone, so the gateway can still send the bundle on.
         b.set_backbone(Some(HERE), false);
-        assert_eq!(b.decide(&open, &ctx(6, &net)), Forward::No);
+        assert!(!b.backbone_hop(n(6), CarrierClass::Internet));
+        assert!(matches!(
+            b.decide(&open, &ctx(6, &net)),
+            Forward::Replicate { .. }
+        ));
     }
 
     #[test]
@@ -525,6 +553,8 @@ mod tests {
             open: [Some(n(5)), Some(n(6))],
         }]);
         let net = env(CarrierClass::Internet);
+        b.on_gossip(n(5), &gossip(1.0, true), Timestamp(0));
+        b.on_gossip(n(6), &gossip(1.0, true), Timestamp(0));
         let open = meta(Some(THERE), Protection::SignedOnly);
         let t = Timestamp(0);
         // Sent to exit 5; exit 5 drops it, so it never shows up in 5's summary.
