@@ -299,6 +299,91 @@ function addressLine(a) {
     el("button", { class: "act", on: { click: () => copyText(a) } }, "Copy"));
 }
 
+// The handle's name part for a full name, as the phone app suggests it: ASCII letters and
+// digits kept and lowercased, every other run of characters made one ".", cut to 32.
+// Accents are dropped first, so "López" gives "lopez".
+function suggestHandle(full) {
+  let out = "", gap = false;
+  for (const c of full.normalize("NFD").replace(/\p{M}/gu, "")) {
+    if (/[A-Za-z0-9]/.test(c)) { if (gap && out) out += "."; gap = false; out += c.toLowerCase(); }
+    else gap = true;
+    if (out.length >= 32) break;
+  }
+  return out.replace(/\.+$/, "");
+}
+function download(name, b64) {
+  const bin = atob(b64), bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const a = el("a", { href: URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" })), download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+// Add a person at the desk, for someone without a phone; the result is handed to them.
+function addPersonForm(after) {
+  const full = el("input", { placeholder: "full name", size: 28, "aria-label": "Person's full name" });
+  const handle = el("input", { placeholder: "name part", size: 20, "aria-label": "Handle name part" });
+  let edited = false;
+  full.addEventListener("input", () => { if (!edited) handle.value = suggestHandle(full.value); });
+  handle.addEventListener("input", () => { edited = handle.value !== ""; });
+  const pw = el("input", { type: "password", placeholder: "archive password (8+ characters)", size: 30, autocomplete: "new-password", "aria-label": "New archive password" });
+  const pw2 = el("input", { type: "password", placeholder: "password again", size: 20, autocomplete: "new-password", "aria-label": "New archive password again" });
+  const list = el("input", { type: "checkbox" }); list.checked = true;
+  const card = el("input", { type: "checkbox" });
+  const out = el("div");
+  const go = el("button", { class: "act", on: { click: async () => {
+    if (pw.value !== pw2.value) { showErr("The two passwords differ."); return; }
+    go.disabled = true; go.textContent = "Creating…";
+    let r;
+    try { r = await api("POST", "/persons", { full_name: full.value, name: handle.value, password: pw.value, list_in_directory: list.checked, card_factor: card.checked }); }
+    catch { return; } finally { go.disabled = false; go.textContent = "Create person"; }
+    pw.value = pw2.value = ""; full.value = handle.value = ""; edited = false; list.checked = true; card.checked = false;
+    const save = () => download(r.file_name, r.archive);
+    save();
+    out.replaceChildren(el("fieldset", {}, el("legend", {}, "Created: hand this to the person"),
+      el("p", {}, addressLine(r.address)), qrCanvas(r.address_qr),
+      table(["", ""], [["Fingerprint", r.fingerprint], ["Listed in the directory", r.listed ? "yes" : "no"],
+        ["Archive file", el("span", {}, r.file_name + " (downloaded) ", el("button", { class: "act", on: { click: save } }, "Download again"))]]),
+      el("p", {}, el("strong", {}, "Recovery code: "), el("code", {}, r.recovery_code)),
+      el("p", { class: "warn" }, "The recovery code alone recovers this identity" + (r.card_factor ? ", and the archive cannot be opened without it" : "") + ". Have the person write it down and keep it apart from the archive. It is shown only now, and this node does not keep it, the archive or the password."),
+      el("button", { class: "act", on: { click: () => out.replaceChildren() } }, "Done")));
+    after();
+  } } }, "Create person");
+  return el("fieldset", {}, el("legend", {}, "Add person"),
+    el("p", { class: "muted" }, "Create a mesh identity for someone without a phone. They get an address (name part plus six random digits), an archive file to carry, and a recovery code. They sign in anywhere with the file and password."),
+    el("p", {}, full, " ", handle, el("span", { class: "muted" }, "-NNNNNN@user.aegis.mesh")),
+    el("p", {}, pw, " ", pw2),
+    el("p", {}, el("label", {}, list, " List in this node's directory (the person's choice)"), " ",
+      el("label", {}, card, " Also require the recovery code to open the archive")),
+    go, out);
+}
+// Everyone this node knows, listed or not, for admins to list, unlist, rename or remove.
+async function peopleTable(box) {
+  const es = await api("GET", "/directory/entries");
+  const put = async (e, body, msg) => { await api("PUT", "/directory/entries/" + e.identity_id, body); showOk(msg); peopleTable(box); };
+  const rows = es.map((e) => {
+    const lb = el("input", { type: "checkbox", "aria-label": "Listed: " + e.address }); lb.checked = e.listed;
+    lb.addEventListener("change", () => put(e, { listed: lb.checked }, (lb.checked ? "Listed " : "Unlisted ") + e.address).catch(() => peopleTable(box)));
+    const name = el("span");
+    const view = () => name.replaceChildren(e.full_name || el("span", { class: "muted" }, "none"), " ", el("button", { class: "act", on: { click: edit } }, "Edit"));
+    const edit = () => {
+      const f = el("input", { value: e.full_name || "", size: 22, "aria-label": "Full name for " + e.address });
+      const save = () => put(e, { full_name: f.value }, "Saved");
+      f.addEventListener("keydown", (k) => { if (k.key === "Enter") save(); if (k.key === "Escape") view(); });
+      name.replaceChildren(f, " ", el("button", { class: "act", on: { click: save } }, "Save"), " ", el("button", { class: "act", on: { click: view } }, "Cancel"));
+      f.focus();
+    };
+    view();
+    return [addressLine(e.address), name, lb, e.seen_min ? new Date(e.seen_min * 60000).toLocaleDateString() : "",
+      el("button", { class: "act", on: { click: async () => {
+        if (!confirm("Forget " + e.address + "? Lookups here stop finding them until they sign in here again.")) return;
+        await api("DELETE", "/directory/entries/" + e.identity_id); peopleTable(box);
+      } } }, "Forget")];
+  });
+  box.replaceChildren(el("h3", {}, "People in this node's directory"),
+    el("p", { class: "muted" }, "Everyone who signed in here or was created here in the last 30 days. Listing is the person's choice; as an administrator you can change it for them, for example when they cannot come back."),
+    es.length ? table(["Address", "Full name", "Listed", "Last here", ""], rows) : el("p", { class: "muted" }, "Nobody yet."));
+}
+
 const views = {
   async status(v) {
     const [s, r] = await Promise.all([api("GET", "/status"), api("GET", "/router").catch(() => null)]);
@@ -546,20 +631,53 @@ const views = {
         });
         return box;
       };
-      list.replaceChildren(table(["User", "Admin", "Responder", ""], us.map((u) => [u.name, role(u, "admin"), role(u, "responder"),
-        el("button", { class: "act", on: { click: async () => { await api("DELETE", "/users/" + encodeURIComponent(u.name)); refresh(); } } }, "Remove")])));
+      const tokenOut = el("p", { class: "muted" });
+      // The full name cell: text with an Edit button, or an input with Save and Cancel.
+      const nameCell = (u) => {
+        const cell = el("span");
+        const view = () => cell.replaceChildren(u.full_name || el("span", { class: "muted" }, "none"), " ",
+          el("button", { class: "act", on: { click: edit } }, "Edit"));
+        const edit = () => {
+          const f = el("input", { value: u.full_name || "", size: 24, "aria-label": "Full name of " + u.name });
+          const save = async () => {
+            await api("PUT", "/users/" + encodeURIComponent(u.name), { admin: u.admin, responder: u.responder, full_name: f.value });
+            showOk("Saved " + u.name); refresh();
+          };
+          f.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); if (e.key === "Escape") view(); });
+          cell.replaceChildren(f, " ", el("button", { class: "act", on: { click: save } }, "Save"), " ",
+            el("button", { class: "act", on: { click: view } }, "Cancel"));
+          f.focus();
+        };
+        view();
+        return cell;
+      };
+      const newToken = (u) => el("button", { class: "act", title: "Replace this user's token (also their mail password). The old one stops working.", on: { click: async () => {
+        if (!confirm("Give " + u.name + " a new token? The old token and mail password stop working at once.")) return;
+        const r = await api("POST", "/users/" + encodeURIComponent(u.name) + "/token");
+        tokenOut.textContent = "New token for " + u.name + " (shown once; also the mail password): " + r.token;
+        if (u.name === me.name) { token = r.token; sessionStorage.setItem("am-token", token); }
+      } } }, "New token");
+      list.replaceChildren(table(["User", "Full name", "Admin", "Responder", ""], us.map((u) => [u.name, nameCell(u), role(u, "admin"), role(u, "responder"),
+        el("span", {}, newToken(u), " ",
+          el("button", { class: "act", on: { click: async () => { await api("DELETE", "/users/" + encodeURIComponent(u.name)); refresh(); } } }, "Remove"))])), tokenOut);
     };
-    const name = el("input", { placeholder: "name" });
+    const people = el("div");
+    const name = el("input", { placeholder: "user name", "aria-label": "User name" });
+    const full = el("input", { placeholder: "full name (optional)", size: 24, "aria-label": "Full name" });
     const adm = el("input", { type: "checkbox" }), resp = el("input", { type: "checkbox" });
     const out = el("p", { class: "muted" });
     v.replaceChildren(list,
-      el("fieldset", {}, el("legend", {}, "Add user"), name, " ", el("label", {}, adm, " admin"), " ", el("label", {}, resp, " responder"), " ",
+      el("fieldset", {}, el("legend", {}, "Add user"),
+        el("p", { class: "muted" }, "A local account on this node, for operators and mail clients. It has no mesh address: use Add person below to give someone one."),
+        name, " ", full, " ", el("label", {}, adm, " admin"), " ", el("label", {}, resp, " responder"), " ",
         el("button", { class: "act", on: { click: async () => {
-          const r = await api("POST", "/users", { name: name.value, admin: adm.checked, responder: resp.checked });
+          const r = await api("POST", "/users", { name: name.value, full_name: full.value, admin: adm.checked, responder: resp.checked });
           out.textContent = "Token for " + name.value + " (shown once; also the mail password): " + r.token;
-          name.value = ""; adm.checked = false; resp.checked = false;
+          name.value = ""; full.value = ""; adm.checked = false; resp.checked = false;
           refresh();
-        } } }, "Add"), out));
+        } } }, "Add"), out),
+      addPersonForm(() => peopleTable(people)), people);
+    peopleTable(people).catch(() => {});
     await refresh();
   },
   async me(v) {
@@ -578,19 +696,19 @@ const views = {
       table(["", ""], [["Fingerprint", id.fingerprint], ["Signed in until", new Date(me.person.expires_min * 60000).toLocaleString()]]),
       el("fieldset", {}, el("legend", {}, "Directory"),
         el("label", {}, listed, " List me in this node's directory, so people who know my name can find my address"),
-        el("p", { class: "muted" }, "Your choice. Anyone signed in at this node can look up a name and see the addresses and fingerprints listed under it.")),
+        el("p", { class: "muted" }, "Your choice. Anyone signed in at this node can look up a name and see the addresses, full names and fingerprints listed under it. This node's administrators can also change your listing, for example if you cannot come back here.")),
       el("button", { class: "act", on: { click: async () => {
         await api("POST", "/persons/sign-out"); sessionStorage.removeItem("am-token"); location.reload();
       } } }, "Sign out"));
   },
   async directory(v) {
-    const q = el("input", { placeholder: "name, e.g. janesmith", size: 28, "aria-label": "Name to look up" });
+    const q = el("input", { placeholder: "name, e.g. janesmith or Jane Smith", size: 32, "aria-label": "Name to look up" });
     const out = el("div");
     const find = async () => {
       const name = q.value.trim(); if (!name) return;
       const rs = await api("GET", "/directory?q=" + encodeURIComponent(name));
       out.replaceChildren(rs.length
-        ? table(["Address", "Fingerprint"], rs.map((r) => [addressLine(r.address), r.fingerprint]))
+        ? table(["Address", "Full name", "Fingerprint"], rs.map((r) => [addressLine(r.address), r.full_name || "", r.fingerprint]))
         : el("p", {}, "Nobody listed here under " + name + ". The person may not have signed in at this node, or chose not to be listed: ask them for their full address."));
       if (rs.length > 1) out.prepend(el("p", { class: "warn" }, rs.length + " people chose this name. Check the fingerprint with the person before you rely on one."));
     };

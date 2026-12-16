@@ -408,25 +408,50 @@ pub async fn add_user(State(st): State<AppState>, h: HeaderMap, Json(p): Json<Pr
 
 /// Body of `PUT /users/{name}`.
 #[derive(serde::Deserialize)]
-pub struct UserRoles {
+pub struct UserEdit {
     admin: bool,
     responder: bool,
+    /// Omitted: keep the current full name.
+    #[serde(default)]
+    full_name: Option<String>,
 }
 
 pub async fn update_user(
     State(st): State<AppState>,
     h: HeaderMap,
     Path(name): Path<String>,
-    Json(r): Json<UserRoles>,
+    Json(r): Json<UserEdit>,
 ) -> R {
     admin(&st, &h)?;
-    st.node.auth().update_user(Principal {
+    let auth = st.node.auth();
+    let full_name = match r.full_name {
+        Some(f) => f,
+        None => auth
+            .users()
+            .into_iter()
+            .find(|u| u.name == name)
+            .map(|u| u.full_name)
+            .unwrap_or_default(),
+    };
+    auth.update_user(Principal {
         name,
+        full_name,
         admin: r.admin,
         responder: r.responder,
         person: None,
     })?;
     ok()
+}
+
+/// Give a user a new token; the old one stops working at once.
+pub async fn new_user_token(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Path(name): Path<String>,
+) -> R {
+    admin(&st, &h)?;
+    let token = st.node.auth().new_token(&name)?;
+    Ok(Json(json!({ "token": token })))
 }
 
 pub async fn remove_user(State(st): State<AppState>, h: HeaderMap, Path(name): Path<String>) -> R {
@@ -551,12 +576,12 @@ pub struct DirectoryParams {
     q: String,
 }
 
-/// Look up listed people by name: their full addresses and fingerprints.
+/// Look up listed people by name: their full addresses, fingerprints and full names.
 pub async fn directory(
     State(st): State<AppState>,
     h: HeaderMap,
     Q(p): Q<DirectoryParams>,
-) -> R<Vec<am_host::DirectoryEntry>> {
+) -> R<Vec<Value>> {
     principal(&st, &h)?;
     Ok(Json(
         st.node
@@ -566,4 +591,112 @@ pub async fn directory(
             .map(am_host::DirectoryEntry::public)
             .collect(),
     ))
+}
+
+/// Every directory entry, listed or not (admin only).
+pub async fn directory_entries(
+    State(st): State<AppState>,
+    h: HeaderMap,
+) -> R<Vec<am_host::DirectoryEntry>> {
+    admin(&st, &h)?;
+    Ok(Json(st.node.directory().entries()))
+}
+
+#[derive(Deserialize)]
+pub struct EntryEdit {
+    #[serde(default)]
+    listed: Option<bool>,
+    #[serde(default)]
+    full_name: Option<String>,
+}
+
+/// An admin lists, unlists or renames a person: gateways are trusted nodes, and the
+/// person may never come back to this one to do it themselves.
+pub async fn edit_directory_entry(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<EntryEdit>,
+) -> R {
+    let by = admin(&st, &h)?;
+    let full_name = b
+        .full_name
+        .as_deref()
+        .map(am_host::directory::clean_full_name)
+        .transpose()?;
+    let found = st.node.directory().update(&id, |e| {
+        if let Some(l) = b.listed {
+            e.listed = l;
+        }
+        if let Some(f) = full_name {
+            e.full_name = f;
+        }
+    });
+    if !found {
+        return Err(am_host::HostError::NotFound(format!("directory entry {id}")).into());
+    }
+    tracing::info!(admin = %by.name, entry = %id, "directory entry changed by an admin");
+    ok()
+}
+
+/// An admin forgets a person's directory entry.
+pub async fn remove_directory_entry(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> R {
+    let by = admin(&st, &h)?;
+    if !st.node.directory().remove(&id) {
+        return Err(am_host::HostError::NotFound(format!("directory entry {id}")).into());
+    }
+    tracing::info!(admin = %by.name, entry = %id, "directory entry removed by an admin");
+    ok()
+}
+
+#[derive(Deserialize)]
+pub struct NewPersonBody {
+    #[serde(default)]
+    full_name: String,
+    /// The handle's name part.
+    name: String,
+    password: String,
+    #[serde(default)]
+    card_factor: bool,
+    #[serde(default = "yes")]
+    list_in_directory: bool,
+}
+
+/// Create a person identity at the desk (admin only). Returns the archive file (base64)
+/// to hand to the person, their address with a QR code, and the recovery code.
+pub async fn create_person(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<NewPersonBody>,
+) -> R {
+    use base64::Engine as _;
+    admin(&st, &h)?;
+    let node = st.node.clone();
+    let p = tokio::task::spawn_blocking(move || {
+        node.create_person(&am_host::NewPerson {
+            full_name: &b.full_name,
+            name: &b.name,
+            password: &b.password,
+            card_factor: b.card_factor,
+            list_in_directory: b.list_in_directory,
+        })
+    })
+    .await
+    .map_err(|e| am_host::HostError::Refused(format!("create task: {e}")))??;
+    let handle = p.address.split('@').next().unwrap_or_default().to_string();
+    Ok(Json(json!({
+        "address": p.address,
+        "fingerprint": p.fingerprint,
+        "identity_id": p.identity_id,
+        "recovery_code": p.recovery_code,
+        "card_factor": b.card_factor,
+        "listed": b.list_in_directory,
+        "address_qr": am_host::qr::encode(&p.address)?,
+        "file_name": format!("{handle}.aegis"),
+        "archive": base64::engine::general_purpose::STANDARD.encode(&p.archive),
+    })))
 }

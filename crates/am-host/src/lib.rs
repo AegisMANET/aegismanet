@@ -52,7 +52,7 @@ pub use driver::{Driver, LinkEvent, LinkId, LinkSink};
 pub use error::HostError;
 pub use forwarder::{Action, Forwarder, ForwarderInput};
 pub use message::{Destination, Lifecycle, MessageClass, MessageId, MessageRecord, Submission};
-pub use node::{Node, NodeEvent, ReloadReport};
+pub use node::{CreatedPerson, NewPerson, Node, NodeEvent, ReloadReport};
 pub use persons::{PersonRef, PersonSessions, SignIn, SignedIn};
 pub use policy::{Envelope, PolicyProvider};
 pub use profile::{ModeProfile, ProfileSet};

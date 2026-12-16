@@ -15,6 +15,9 @@ use crate::util;
 pub struct Principal {
     /// User name; also the mailbox name.
     pub name: String,
+    /// The person's full name, for people to read. Optional; not unique.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub full_name: String,
     /// May change configuration, drivers, profiles and components.
     pub admin: bool,
     /// Holds a responder credential (may send responder-only classes).
@@ -30,6 +33,7 @@ impl Principal {
     pub fn user(name: &str) -> Self {
         Self {
             name: name.into(),
+            full_name: String::new(),
             admin: false,
             responder: false,
             person: None,
@@ -64,13 +68,24 @@ pub trait Authenticator: Send + Sync {
         )))
     }
 
-    /// Change a user's roles (promote or demote). The token stays the same.
+    /// Change a user's full name and roles (promote or demote). The token stays the same.
     ///
     /// # Errors
     /// [`HostError::Unsupported`] if this authenticator has a fixed user list.
     fn update_user(&self, _user: Principal) -> Result<(), HostError> {
         Err(HostError::Unsupported(format!(
             "{} cannot change users",
+            self.kind()
+        )))
+    }
+
+    /// Give a user a new token (also their mail password); the old one stops working.
+    ///
+    /// # Errors
+    /// [`HostError::Unsupported`] if this authenticator has a fixed user list.
+    fn new_token(&self, _name: &str) -> Result<String, HostError> {
+        Err(HostError::Unsupported(format!(
+            "{} cannot issue tokens",
             self.kind()
         )))
     }
@@ -90,6 +105,8 @@ pub trait Authenticator: Send + Sync {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UserEntry {
     name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    full_name: String,
     token: String,
     #[serde(default)]
     admin: bool,
@@ -101,6 +118,7 @@ impl UserEntry {
     fn principal(&self) -> Principal {
         Principal {
             name: self.name.clone(),
+            full_name: self.full_name.clone(),
             admin: self.admin,
             responder: self.responder,
             person: None,
@@ -141,6 +159,7 @@ impl TokenFileAuth {
         } else {
             let token = new_token();
             let admin = UserEntry {
+                full_name: String::new(),
                 name: "admin".into(),
                 token: token.clone(),
                 admin: true,
@@ -164,6 +183,7 @@ impl TokenFileAuth {
         let users = users
             .iter()
             .map(|(n, t, a, r)| UserEntry {
+                full_name: String::new(),
                 name: (*n).into(),
                 token: (*t).into(),
                 admin: *a,
@@ -262,6 +282,7 @@ impl Authenticator for TokenFileAuth {
             }
             users.push(UserEntry {
                 name: user.name,
+                full_name: crate::directory::clean_full_name(&user.full_name)?,
                 token: token.clone(),
                 admin: user.admin,
                 responder: user.responder,
@@ -281,10 +302,25 @@ impl Authenticator for TokenFileAuth {
                 .iter_mut()
                 .find(|u| u.name == user.name)
                 .ok_or_else(|| HostError::NotFound(format!("user {}", user.name)))?;
+            entry.full_name = crate::directory::clean_full_name(&user.full_name)?;
             entry.admin = user.admin;
             entry.responder = user.responder;
         }
         self.save()
+    }
+
+    fn new_token(&self, name: &str) -> Result<String, HostError> {
+        let token = new_token();
+        {
+            let mut users = self.users.write().expect("lock");
+            let entry = users
+                .iter_mut()
+                .find(|u| u.name == name)
+                .ok_or_else(|| HostError::NotFound(format!("user {name}")))?;
+            entry.token.clone_from(&token);
+        }
+        self.save()?;
+        Ok(token)
     }
 
     fn remove_user(&self, name: &str) -> Result<(), HostError> {

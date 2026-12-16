@@ -423,3 +423,261 @@ async fn address_is_shown_and_found_by_name() {
     .await;
     assert_eq!(code, 422);
 }
+
+#[tokio::test]
+async fn users_have_full_names_and_new_tokens() {
+    let p = start().await;
+    let h = format!("127.0.0.1:{p}");
+    let body = |s: String| -> serde_json::Value {
+        serde_json::from_str(s.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    let (code, out) = req(
+        p,
+        "POST",
+        "/api/v1/users",
+        &h,
+        Some("admintok"),
+        Some(r#"{"name":"bob","full_name":" Bob Jones ","admin":false,"responder":false}"#),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+    let bob_tok = body(out)["token"].as_str().unwrap().to_string();
+    let find = |list: serde_json::Value, n: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["name"] == n)
+            .cloned()
+            .unwrap()
+    };
+    let (_, list) = req(p, "GET", "/api/v1/users", &h, Some("admintok"), None).await;
+    assert_eq!(find(body(list), "bob")["full_name"], "Bob Jones");
+
+    // Changing roles without a full name keeps it; giving one changes it.
+    req(
+        p,
+        "PUT",
+        "/api/v1/users/bob",
+        &h,
+        Some("admintok"),
+        Some(r#"{"admin":false,"responder":true}"#),
+    )
+    .await;
+    let (_, list) = req(p, "GET", "/api/v1/users", &h, Some("admintok"), None).await;
+    let bob = find(body(list), "bob");
+    assert_eq!(
+        (bob["full_name"].as_str(), bob["responder"].as_bool()),
+        (Some("Bob Jones"), Some(true))
+    );
+    let (code, _) = req(
+        p,
+        "PUT",
+        "/api/v1/users/bob",
+        &h,
+        Some("admintok"),
+        Some(r#"{"admin":false,"responder":true,"full_name":"Robert Jones"}"#),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let (_, list) = req(p, "GET", "/api/v1/users", &h, Some("admintok"), None).await;
+    assert_eq!(find(body(list), "bob")["full_name"], "Robert Jones");
+
+    // A new token replaces the old one; only admins issue them.
+    assert_eq!(
+        req(
+            p,
+            "POST",
+            "/api/v1/users/bob/token",
+            &h,
+            Some(&bob_tok),
+            None
+        )
+        .await
+        .0,
+        403
+    );
+    let (code, out) = req(
+        p,
+        "POST",
+        "/api/v1/users/bob/token",
+        &h,
+        Some("admintok"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+    let new_tok = body(out)["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        req(p, "GET", "/api/v1/whoami", &h, Some(&bob_tok), None)
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        req(p, "GET", "/api/v1/whoami", &h, Some(&new_tok), None)
+            .await
+            .0,
+        200
+    );
+}
+
+#[tokio::test]
+async fn desk_creates_a_person_and_admins_can_override_listing() {
+    use base64::Engine as _;
+    let p = start().await;
+    let h = format!("127.0.0.1:{p}");
+    let body = |s: String| -> serde_json::Value {
+        serde_json::from_str(s.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    let create = r#"{"full_name":"Martin  Calsyn","name":"mcalsyn","password":"long enough"}"#;
+    // Only admins create people.
+    assert_eq!(
+        req(
+            p,
+            "POST",
+            "/api/v1/persons",
+            &h,
+            Some("usertok"),
+            Some(create)
+        )
+        .await
+        .0,
+        403
+    );
+    let (code, _) = req(
+        p,
+        "POST",
+        "/api/v1/persons",
+        &h,
+        Some("admintok"),
+        Some(r#"{"name":"mcalsyn","password":"short"}"#),
+    )
+    .await;
+    assert_eq!(code, 422);
+    let (code, out) = req(
+        p,
+        "POST",
+        "/api/v1/persons",
+        &h,
+        Some("admintok"),
+        Some(create),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+    let made = body(out);
+    let addr = made["address"].as_str().unwrap().to_string();
+    let id = made["identity_id"].as_str().unwrap().to_string();
+    assert!(addr.starts_with("mcalsyn-") && addr.ends_with("@user.aegis.mesh"));
+    assert_eq!(made["recovery_code"].as_str().unwrap().len(), 52 + 12);
+    assert!(made["file_name"].as_str().unwrap().ends_with(".aegis"));
+
+    // Found by handle name and by full name, with the full name shown.
+    let find = |q: &'static str| {
+        let h = h.clone();
+        async move {
+            body(
+                req(
+                    p,
+                    "GET",
+                    &format!("/api/v1/directory?q={q}"),
+                    &h,
+                    Some("usertok"),
+                    None,
+                )
+                .await
+                .1,
+            )
+        }
+    };
+    let found = find("mcalsyn").await;
+    assert_eq!(found[0]["address"], addr.as_str());
+    assert_eq!(found[0]["full_name"], "Martin Calsyn");
+    assert_eq!(find("martin%20calsyn").await.as_array().unwrap().len(), 1);
+
+    // The archive opens with the password: the person can sign in with it.
+    let a = made["archive"].as_str().unwrap();
+    base64::engine::general_purpose::STANDARD.decode(a).unwrap();
+    let (code, out) = req(
+        p,
+        "POST",
+        "/api/v1/persons/sign-in",
+        &h,
+        None,
+        Some(&format!(r#"{{"archive":"{a}","password":"long enough"}}"#)),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+
+    // An admin unlists and renames the entry, then lists it again; users cannot.
+    let path = format!("/api/v1/directory/entries/{id}");
+    assert_eq!(
+        req(
+            p,
+            "PUT",
+            &path,
+            &h,
+            Some("usertok"),
+            Some(r#"{"listed":false}"#)
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        req(
+            p,
+            "PUT",
+            &path,
+            &h,
+            Some("admintok"),
+            Some(r#"{"listed":false,"full_name":"M. Calsyn"}"#)
+        )
+        .await
+        .0,
+        200
+    );
+    assert!(find("mcalsyn").await.as_array().unwrap().is_empty());
+    let (_, all) = req(
+        p,
+        "GET",
+        "/api/v1/directory/entries",
+        &h,
+        Some("admintok"),
+        None,
+    )
+    .await;
+    let all = body(all);
+    let e = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["identity_id"] == id.as_str())
+        .unwrap();
+    assert_eq!(
+        (e["listed"].as_bool(), e["full_name"].as_str()),
+        (Some(false), Some("M. Calsyn"))
+    );
+    assert_eq!(
+        req(
+            p,
+            "PUT",
+            &path,
+            &h,
+            Some("admintok"),
+            Some(r#"{"listed":true}"#)
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(find("mcalsyn").await.as_array().unwrap().len(), 1);
+    assert_eq!(
+        req(p, "DELETE", &path, &h, Some("admintok"), None).await.0,
+        200
+    );
+    assert!(find("mcalsyn").await.as_array().unwrap().is_empty());
+    assert_eq!(
+        req(p, "DELETE", &path, &h, Some("admintok"), None).await.0,
+        404
+    );
+}

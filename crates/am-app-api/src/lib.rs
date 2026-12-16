@@ -169,7 +169,7 @@ pub fn router(st: AppState) -> Router {
             "/drivers/{name}",
             put(h::replace_driver).delete(h::remove_driver),
         )
-        .route("/persons", get(h::persons))
+        .route("/persons", get(h::persons).post(h::create_person))
         .route(
             "/persons/sign-in",
             axum::routing::post(h::person_sign_in)
@@ -179,8 +179,17 @@ pub fn router(st: AppState) -> Router {
         .route("/persons/me/identity", get(h::person_identity))
         .route("/persons/me/directory", put(h::person_listing))
         .route("/directory", get(h::directory))
+        .route("/directory/entries", get(h::directory_entries))
+        .route(
+            "/directory/entries/{id}",
+            put(h::edit_directory_entry).delete(h::remove_directory_entry),
+        )
         .route("/users", get(h::users).post(h::add_user))
         .route("/users/{name}", put(h::update_user).delete(h::remove_user))
+        .route(
+            "/users/{name}/token",
+            axum::routing::post(h::new_user_token),
+        )
         .route("/config", get(h::config))
         .route("/config/save", axum::routing::post(h::save_config));
     Router::new()
