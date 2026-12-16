@@ -181,6 +181,10 @@ pub fn router(st: AppState) -> Router {
         .route("/directory", get(h::directory))
         .route("/users", get(h::users).post(h::add_user))
         .route("/users/{name}", put(h::update_user).delete(h::remove_user))
+        .route(
+            "/users/{name}/token",
+            axum::routing::post(h::new_user_token),
+        )
         .route("/config", get(h::config))
         .route("/config/save", axum::routing::post(h::save_config));
     Router::new()

@@ -546,18 +546,48 @@ const views = {
         });
         return box;
       };
-      list.replaceChildren(table(["User", "Admin", "Responder", ""], us.map((u) => [u.name, role(u, "admin"), role(u, "responder"),
-        el("button", { class: "act", on: { click: async () => { await api("DELETE", "/users/" + encodeURIComponent(u.name)); refresh(); } } }, "Remove")])));
+      const tokenOut = el("p", { class: "muted" });
+      // The full name cell: text with an Edit button, or an input with Save and Cancel.
+      const nameCell = (u) => {
+        const cell = el("span");
+        const view = () => cell.replaceChildren(u.full_name || el("span", { class: "muted" }, "none"), " ",
+          el("button", { class: "act", on: { click: edit } }, "Edit"));
+        const edit = () => {
+          const f = el("input", { value: u.full_name || "", size: 24, "aria-label": "Full name of " + u.name });
+          const save = async () => {
+            await api("PUT", "/users/" + encodeURIComponent(u.name), { admin: u.admin, responder: u.responder, full_name: f.value });
+            showOk("Saved " + u.name); refresh();
+          };
+          f.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); if (e.key === "Escape") view(); });
+          cell.replaceChildren(f, " ", el("button", { class: "act", on: { click: save } }, "Save"), " ",
+            el("button", { class: "act", on: { click: view } }, "Cancel"));
+          f.focus();
+        };
+        view();
+        return cell;
+      };
+      const newToken = (u) => el("button", { class: "act", title: "Replace this user's token (also their mail password). The old one stops working.", on: { click: async () => {
+        if (!confirm("Give " + u.name + " a new token? The old token and mail password stop working at once.")) return;
+        const r = await api("POST", "/users/" + encodeURIComponent(u.name) + "/token");
+        tokenOut.textContent = "New token for " + u.name + " (shown once; also the mail password): " + r.token;
+        if (u.name === me.name) { token = r.token; sessionStorage.setItem("am-token", token); }
+      } } }, "New token");
+      list.replaceChildren(table(["User", "Full name", "Admin", "Responder", ""], us.map((u) => [u.name, nameCell(u), role(u, "admin"), role(u, "responder"),
+        el("span", {}, newToken(u), " ",
+          el("button", { class: "act", on: { click: async () => { await api("DELETE", "/users/" + encodeURIComponent(u.name)); refresh(); } } }, "Remove"))])), tokenOut);
     };
-    const name = el("input", { placeholder: "name" });
+    const name = el("input", { placeholder: "user name", "aria-label": "User name" });
+    const full = el("input", { placeholder: "full name (optional)", size: 24, "aria-label": "Full name" });
     const adm = el("input", { type: "checkbox" }), resp = el("input", { type: "checkbox" });
     const out = el("p", { class: "muted" });
     v.replaceChildren(list,
-      el("fieldset", {}, el("legend", {}, "Add user"), name, " ", el("label", {}, adm, " admin"), " ", el("label", {}, resp, " responder"), " ",
+      el("fieldset", {}, el("legend", {}, "Add user"),
+        el("p", { class: "muted" }, "A local account on this node, for operators and mail clients. It has no mesh person address: people get one by creating an identity and signing in with it."),
+        name, " ", full, " ", el("label", {}, adm, " admin"), " ", el("label", {}, resp, " responder"), " ",
         el("button", { class: "act", on: { click: async () => {
-          const r = await api("POST", "/users", { name: name.value, admin: adm.checked, responder: resp.checked });
+          const r = await api("POST", "/users", { name: name.value, full_name: full.value, admin: adm.checked, responder: resp.checked });
           out.textContent = "Token for " + name.value + " (shown once; also the mail password): " + r.token;
-          name.value = ""; adm.checked = false; resp.checked = false;
+          name.value = ""; full.value = ""; adm.checked = false; resp.checked = false;
           refresh();
         } } }, "Add"), out));
     await refresh();

@@ -183,6 +183,7 @@ impl PersonSessions {
         );
         let principal = Principal {
             name: handle.clone(),
+            full_name: String::new(),
             admin: false,
             responder,
             person: Some(PersonRef {
@@ -365,6 +366,9 @@ impl Authenticator for PersonAuth {
     }
     fn update_user(&self, user: Principal) -> Result<(), HostError> {
         self.inner.update_user(user)
+    }
+    fn new_token(&self, name: &str) -> Result<String, HostError> {
+        self.inner.new_token(name)
     }
     fn remove_user(&self, name: &str) -> Result<(), HostError> {
         self.inner.remove_user(name)

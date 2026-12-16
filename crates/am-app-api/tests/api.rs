@@ -423,3 +423,100 @@ async fn address_is_shown_and_found_by_name() {
     .await;
     assert_eq!(code, 422);
 }
+
+#[tokio::test]
+async fn users_have_full_names_and_new_tokens() {
+    let p = start().await;
+    let h = format!("127.0.0.1:{p}");
+    let body = |s: String| -> serde_json::Value {
+        serde_json::from_str(s.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    let (code, out) = req(
+        p,
+        "POST",
+        "/api/v1/users",
+        &h,
+        Some("admintok"),
+        Some(r#"{"name":"bob","full_name":" Bob Jones ","admin":false,"responder":false}"#),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+    let bob_tok = body(out)["token"].as_str().unwrap().to_string();
+    let find = |list: serde_json::Value, n: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["name"] == n)
+            .cloned()
+            .unwrap()
+    };
+    let (_, list) = req(p, "GET", "/api/v1/users", &h, Some("admintok"), None).await;
+    assert_eq!(find(body(list), "bob")["full_name"], "Bob Jones");
+
+    // Changing roles without a full name keeps it; giving one changes it.
+    req(
+        p,
+        "PUT",
+        "/api/v1/users/bob",
+        &h,
+        Some("admintok"),
+        Some(r#"{"admin":false,"responder":true}"#),
+    )
+    .await;
+    let (_, list) = req(p, "GET", "/api/v1/users", &h, Some("admintok"), None).await;
+    let bob = find(body(list), "bob");
+    assert_eq!(
+        (bob["full_name"].as_str(), bob["responder"].as_bool()),
+        (Some("Bob Jones"), Some(true))
+    );
+    let (code, _) = req(
+        p,
+        "PUT",
+        "/api/v1/users/bob",
+        &h,
+        Some("admintok"),
+        Some(r#"{"admin":false,"responder":true,"full_name":"Robert Jones"}"#),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let (_, list) = req(p, "GET", "/api/v1/users", &h, Some("admintok"), None).await;
+    assert_eq!(find(body(list), "bob")["full_name"], "Robert Jones");
+
+    // A new token replaces the old one; only admins issue them.
+    assert_eq!(
+        req(
+            p,
+            "POST",
+            "/api/v1/users/bob/token",
+            &h,
+            Some(&bob_tok),
+            None
+        )
+        .await
+        .0,
+        403
+    );
+    let (code, out) = req(
+        p,
+        "POST",
+        "/api/v1/users/bob/token",
+        &h,
+        Some("admintok"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+    let new_tok = body(out)["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        req(p, "GET", "/api/v1/whoami", &h, Some(&bob_tok), None)
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        req(p, "GET", "/api/v1/whoami", &h, Some(&new_tok), None)
+            .await
+            .0,
+        200
+    );
+}

@@ -408,25 +408,50 @@ pub async fn add_user(State(st): State<AppState>, h: HeaderMap, Json(p): Json<Pr
 
 /// Body of `PUT /users/{name}`.
 #[derive(serde::Deserialize)]
-pub struct UserRoles {
+pub struct UserEdit {
     admin: bool,
     responder: bool,
+    /// Omitted: keep the current full name.
+    #[serde(default)]
+    full_name: Option<String>,
 }
 
 pub async fn update_user(
     State(st): State<AppState>,
     h: HeaderMap,
     Path(name): Path<String>,
-    Json(r): Json<UserRoles>,
+    Json(r): Json<UserEdit>,
 ) -> R {
     admin(&st, &h)?;
-    st.node.auth().update_user(Principal {
+    let auth = st.node.auth();
+    let full_name = match r.full_name {
+        Some(f) => f,
+        None => auth
+            .users()
+            .into_iter()
+            .find(|u| u.name == name)
+            .map(|u| u.full_name)
+            .unwrap_or_default(),
+    };
+    auth.update_user(Principal {
         name,
+        full_name,
         admin: r.admin,
         responder: r.responder,
         person: None,
     })?;
     ok()
+}
+
+/// Give a user a new token; the old one stops working at once.
+pub async fn new_user_token(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Path(name): Path<String>,
+) -> R {
+    admin(&st, &h)?;
+    let token = st.node.auth().new_token(&name)?;
+    Ok(Json(json!({ "token": token })))
 }
 
 pub async fn remove_user(State(st): State<AppState>, h: HeaderMap, Path(name): Path<String>) -> R {
