@@ -2116,8 +2116,11 @@ impl<P: ForwardingPolicy> World<P> {
         self.m.registered += 1;
         for g in 0..self.engines.len() as u32 {
             if self.uplink_ok(g) {
-                let ids: Vec<BundleId> =
-                    self.engines[g as usize].store().iter().map(|m| m.id).collect();
+                let ids: Vec<BundleId> = self.engines[g as usize]
+                    .store()
+                    .iter()
+                    .map(|m| m.id)
+                    .collect();
                 for b in ids {
                     self.redirect(g, b);
                 }
