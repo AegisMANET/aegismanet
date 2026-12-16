@@ -39,6 +39,7 @@ fn body(n: u8, at: (f64, f64), seq: u64) -> RecordBody {
         home: home(at),
         regions: vec![region(at)],
         egress: Egress::LICENCE_FREE.with(Egress::AMATEUR),
+        reach: Reach::UNKNOWN,
         endpoints: vec![b"192.0.2.1:4717".to_vec()],
         credential: Vec::new(),
     }
@@ -322,4 +323,73 @@ fn fingerprints_ignore_order() {
         sync::fingerprint(&[(pk(1), 1), (pk(2), 6)])
     );
     assert_ne!(sync::fingerprint(&x[..1]), sync::fingerprint(&x));
+}
+
+#[test]
+fn endpoints_parse_and_order() {
+    let raw: Vec<Vec<u8>> = [
+        "relay:https://relay.example.org",
+        "203.0.113.5:7400",
+        "[2001:db8::7]:7400",
+        "nonsense",
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    let e = endpoints(&raw);
+    assert_eq!(e.len(), 3);
+    assert!(matches!(e[0], Endpoint::Direct(a) if a.is_ipv6()));
+    assert!(matches!(e[1], Endpoint::Direct(a) if a.is_ipv4()));
+    assert_eq!(e[2], Endpoint::Relay("https://relay.example.org".into()));
+    for x in &e {
+        assert_eq!(Endpoint::parse(&x.to_bytes()).as_ref(), Ok(x));
+    }
+    for bad in [
+        "relay:http://relay.example.org",
+        "relay:https://",
+        "[::1]:7400",
+        "[fe80::1]:7400",
+        "127.0.0.1:7400",
+        "0.0.0.0:7400",
+        "203.0.113.5:0",
+        "[ff02::1]:7400",
+    ] {
+        assert_eq!(Endpoint::parse(bad.as_bytes()), Err(BadEndpoint), "{bad}");
+    }
+}
+
+#[test]
+fn reach_is_signed_and_round_trips() {
+    let mut b = body(1, VLC, 1);
+    b.reach = Reach::V6_FIREWALLED.with(Reach::RELAY);
+    let r = b.sign(|m| key(1).sign(m).to_bytes()).unwrap();
+    let back = Record::decode(&r.encode()).unwrap();
+    assert_eq!(back.reach, r.reach);
+    // Changing the reach byte breaks the signature.
+    let mut bytes = r.encode();
+    // key, seq, issued, expires, home, one region, egress, then reach.
+    let at = 32 + 8 + 4 + 4 + 8 + 1 + 8 + 1;
+    assert_eq!(bytes[at], r.reach.0);
+    bytes[at] = Reach::V6_OPEN.0;
+    assert_eq!(Record::decode(&bytes), Err(RecordError::BadSignature));
+}
+
+#[test]
+fn reachable_exits_rank_first() {
+    let mut c = Catalog::new(Policy::default());
+    let mut b = body(1, VLC, 1);
+    b.reach = Reach::V4_NAT;
+    c.insert(b.sign(|m| key(1).sign(m).to_bytes()).unwrap(), NOW)
+        .unwrap();
+    let mut b = body(2, VLC, 1);
+    b.reach = Reach::RELAY;
+    c.insert(b.sign(|m| key(2).sign(m).to_bytes()).unwrap(), NOW)
+        .unwrap();
+    let mut b = body(3, VLC, 1);
+    b.reach = Reach::V6_OPEN;
+    c.insert(b.sign(|m| key(3).sign(m).to_bytes()).unwrap(), NOW)
+        .unwrap();
+    let ex = c.exits(region(VLC), Protection::SignedOnly, false, 3, &pk(9), NOW);
+    let keys: Vec<_> = ex.iter().map(|e| e.record.key).collect();
+    assert_eq!(keys, vec![pk(3), pk(2), pk(1)]);
 }

@@ -185,6 +185,7 @@ impl Gateways {
             home,
             regions,
             egress,
+            reach: am_catalog::Reach::V4_OPEN,
             endpoints: vec![format!("10.0.{}.{}:4717", i / 256, i % 256).into_bytes()],
             credential: self.credential.get(&i).cloned().unwrap_or_default(),
         };
