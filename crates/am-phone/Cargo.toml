@@ -18,6 +18,7 @@ am-identity = { workspace = true, features = ["std"] }
 am-crypto = { workspace = true, features = ["std", "suite-default"] }
 am-types = { workspace = true, features = ["std"] }
 getrandom = { workspace = true }
+qrcodegen = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 # MPL-2.0 (allowed in deny.toml). Only the scaffolding is linked into the app; the

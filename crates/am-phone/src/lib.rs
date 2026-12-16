@@ -8,12 +8,14 @@
 //!   GATT fragments in to GATT fragments out.
 //! - [`frame`]: signed bundles in the live router's frame format, and its answers.
 //! - [`identity`]: the phone's node key and the person identity (`am-identity`).
+//! - [`qr`]: QR codes of the person's address, to show for scanning.
 //!
 //! The phone is a leaf: it originates and receives, never relays.
 
 pub mod client;
 pub mod frame;
 pub mod identity;
+pub mod qr;
 
 pub use client::{ClientEvent, LeafClient, OutboxEntry, OutboxState, Step};
 pub use frame::{LeafClass, LeafDestination, RouterAck};
@@ -21,6 +23,7 @@ pub use identity::{
     create_person, new_node_seed, node_id_of_seed, renew_device_cert, suggest_handle_name,
     NewPerson,
 };
+pub use qr::{qr_code, QrCode};
 
 uniffi::setup_scaffolding!();
 
