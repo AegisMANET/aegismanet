@@ -103,7 +103,12 @@ fn main() -> ExitCode {
     #[cfg(feature = "parallel")]
     let results: Vec<Summary> = {
         use rayon::prelude::*;
-        seed_list.par_iter().map(|&s| run(&sc, s)).collect()
+        // Engines with large stores are built on the stack before they are boxed.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .stack_size(256 << 20)
+            .build()
+            .expect("thread pool");
+        pool.install(|| seed_list.par_iter().map(|&s| run(&sc, s)).collect())
     };
     #[cfg(not(feature = "parallel"))]
     let results: Vec<Summary> = seed_list.iter().map(|&s| run(&sc, s)).collect();

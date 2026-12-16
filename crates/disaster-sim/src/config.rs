@@ -18,8 +18,13 @@ pub struct Scenario {
     pub area_m: [f64; 2],
     /// Number of nodes.
     pub nodes: u32,
-    /// Bundles each node can store (at most the compiled capacity).
+    /// Bundles each node can store (at most the compiled capacity). With
+    /// `store_bundles_static`, this is for mobile nodes (MCU-class, carried by people).
     pub store_bundles: usize,
+    /// Bundles each static node (shelter, relay or gateway site: PC-class hardware)
+    /// can store. Absent: `store_bundles`.
+    #[serde(default)]
+    pub store_bundles_static: Option<usize>,
     /// Charge airtime and duty cycle for hellos (summary vectors and routing gossip).
     #[serde(default = "yes")]
     pub control_airtime: bool,

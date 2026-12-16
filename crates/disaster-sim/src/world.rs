@@ -28,7 +28,7 @@ use crate::metrics::{Counters, FanMsg, Msg};
 use crate::rng::Rng;
 
 /// Compiled store capacity per node, in bundles.
-pub const STORE_CAP: usize = 2048;
+pub const STORE_CAP: usize = 8192;
 /// Compiled limit on concurrent contacts per node.
 pub const PEER_CAP: usize = 96;
 /// Bytes of per-frame header charged on top of each bundle payload.
@@ -326,6 +326,7 @@ impl<P: ForwardingPolicy> World<P> {
         let n = (sc.nodes + handsets) as usize;
         assert!(
             sc.store_bundles <= STORE_CAP
+                && sc.store_bundles_static.is_none_or(|s| s <= STORE_CAP)
                 && hs.as_ref().is_none_or(|h| h.store_bundles <= STORE_CAP),
             "store_bundles above the compiled STORE_CAP"
         );
@@ -369,7 +370,11 @@ impl<P: ForwardingPolicy> World<P> {
             let mut e = Engine::new(id(i), reg, make_policy(id(i)));
             e.set_legal_matrix(legal);
             e.set_routing_matrix(routing);
-            e.set_store_limit(sc.store_bundles, am_types::Timestamp(0));
+            let limit = match sc.store_bundles_static {
+                Some(s) if !mobile[i as usize] => s,
+                _ => sc.store_bundles,
+            };
+            e.set_store_limit(limit, am_types::Timestamp(0));
             e.set_credentialed(credentialed[i as usize]);
             e.set_policing(dtn_core::Policing {
                 enabled: sc.policing,
@@ -794,6 +799,32 @@ impl<P: ForwardingPolicy> World<P> {
             self.m.tombstones_refused += u64::from(e.tombstones_refused());
         }
         self.m.channel_copies_at_end = self.channel_copies();
+        let mut held: HashMap<BundleId, u32> = HashMap::new();
+        for e in &self.engines {
+            for m in e.store().iter() {
+                *held.entry(m.id).or_default() += 1;
+            }
+        }
+        let ids: Vec<(BundleId, usize)> = self.msg_index.iter().map(|(b, k)| (*b, *k)).collect();
+        for (b, k) in ids {
+            let (_, expires) = self.msg_dst[k];
+            let m = &mut self.msgs[k];
+            if m.delivered_ms.is_some() || m.fate != crate::metrics::Fate::None {
+                continue;
+            }
+            let copies = held.get(&b).copied().unwrap_or(0);
+            m.fate = if m.relayed == 0 && m.evicted > 0 {
+                crate::metrics::Fate::EvictedAtSource
+            } else if m.relayed == 0 {
+                crate::metrics::Fate::NeverRelayed
+            } else if copies > 0 && expires > end {
+                crate::metrics::Fate::InTransitAtEnd
+            } else if m.evicted > m.relayed {
+                crate::metrics::Fate::Evicted
+            } else {
+                crate::metrics::Fate::Expired
+            };
+        }
         for (m, &(dst, expires)) in self.msgs.iter_mut().zip(&self.msg_dst) {
             let before = |g: u64| g < expires && m.delivered_ms.is_none_or(|d| g < d);
             if let Some(g) = self.moved_at.get(dst as usize).copied().flatten() {
@@ -1327,6 +1358,9 @@ impl<P: ForwardingPolicy> World<P> {
             Received::Stored => stored = true,
             Received::StoredEvicting(v) => {
                 self.m.evictions += 1;
+                if let Some(&k) = self.msg_index.get(&v.id) {
+                    self.msgs[k].evicted += 1;
+                }
                 self.tainted.remove(&(to, v.id));
                 self.via_backbone.remove(&(to, v.id));
                 stored = true;
@@ -1365,6 +1399,9 @@ impl<P: ForwardingPolicy> World<P> {
             self.via_backbone.insert((to, meta.id));
         }
         if stored {
+            if let Some(&k) = self.msg_index.get(&meta.id) {
+                self.msgs[k].relayed += 1;
+            }
             self.redirect(to, meta.id);
         }
         self.pump((a, b, r));
@@ -1556,6 +1593,9 @@ impl<P: ForwardingPolicy> World<P> {
             attack: false,
             dst_left: false,
             dst_moved: false,
+            relayed: 0,
+            evicted: 0,
+            fate: crate::metrics::Fate::None,
         };
         self.msg_src.push((src, from));
         match r {
@@ -1571,7 +1611,10 @@ impl<P: ForwardingPolicy> World<P> {
             }
             Err(_) => {
                 self.m.originate_failed += 1;
-                self.msgs.push(msg);
+                self.msgs.push(Msg {
+                    fate: crate::metrics::Fate::Refused,
+                    ..msg
+                });
                 self.msg_dst.push((dst, self.now));
             }
         }
@@ -1709,6 +1752,9 @@ impl<P: ForwardingPolicy> World<P> {
                 attack: true,
                 dst_left: false,
                 dst_moved: false,
+                relayed: 0,
+                evicted: 0,
+                fate: crate::metrics::Fate::None,
             });
             self.msg_dst.push((u32::MAX, 0));
             self.msg_src.push((u32::MAX, n));

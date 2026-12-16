@@ -75,6 +75,8 @@ def run(args, case):
         return
     cmd = [args.sim, args.scenario, "--seeds", str(args.seeds), "--first-seed", "1",
            "--out", args.out, "--tag", name, "--set", "traffic.contacts=4"]
+    for kv in args.set:
+        cmd += ["--set", kv]
     if ROUTERS[r]:
         cmd += ["--set", f"backbone={ROUTERS[r]}"]
     if CASES[c]:
@@ -145,6 +147,8 @@ def main():
     ap.add_argument("--routers", nargs="+", default=list(ROUTERS), choices=list(ROUTERS))
     ap.add_argument("--jobs", type=int, default=4, help="cases run at once")
     ap.add_argument("--summary-only", action="store_true")
+    ap.add_argument("--set", action="append", default=[],
+                    help="extra scenario setting for every run, e.g. store_bundles=1024")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     if not args.summary_only:

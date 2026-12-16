@@ -36,6 +36,48 @@ pub struct Msg {
     /// The destination was relocated (see `config::Relocate`) before the message
     /// reached it and before it expired.
     pub dst_moved: bool,
+    /// Copies other nodes stored (the source's own copy not counted).
+    pub relayed: u32,
+    /// Copies evicted from a full store (the source's included).
+    pub evicted: u32,
+    /// What became of it, if it was not delivered (set at the end of the run).
+    pub fate: Fate,
+}
+
+/// What became of an undelivered message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Fate {
+    /// Delivered, or not classified.
+    #[default]
+    None,
+    /// The source's router refused it (store full, too large).
+    Refused,
+    /// No other node ever stored a copy, and the source's copy was evicted.
+    EvictedAtSource,
+    /// No other node ever stored a copy.
+    NeverRelayed,
+    /// Copies are still held at the end of the run, and its lifetime runs past the end.
+    InTransitAtEnd,
+    /// Every copy was evicted from a full store before it expired.
+    Evicted,
+    /// Its lifetime ended while copies were still held.
+    Expired,
+}
+
+impl Fate {
+    /// Name in summaries.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Refused => "refused_at_source",
+            Self::EvictedAtSource => "evicted_at_source",
+            Self::NeverRelayed => "never_relayed",
+            Self::InTransitAtEnd => "in_transit_at_end",
+            Self::Evicted => "evicted",
+            Self::Expired => "expired",
+        }
+    }
 }
 
 /// One message sent to the channel.
@@ -349,6 +391,9 @@ pub struct Summary {
     /// Whether the destination stayed ("stayed") or left for good before delivery
     /// ("left"); only with churn.
     pub by_presence: BTreeMap<String, Group>,
+    /// Undelivered messages by what became of them, for "local", "cross" and "all".
+    #[serde(default)]
+    pub fate: BTreeMap<String, BTreeMap<String, u64>>,
     /// (unicast transmissions − delivered) / delivered.
     pub overhead_ratio: f64,
     /// Channel traffic, if any was sent.
@@ -452,6 +497,16 @@ pub fn summarise(
             }
         }
     }
+    let mut fate: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    for m in msgs.iter().filter(|m| m.delivered_ms.is_none()) {
+        for k in ["all", if m.cross { "cross" } else { "local" }] {
+            *fate
+                .entry(k.to_owned())
+                .or_default()
+                .entry(m.fate.name().to_owned())
+                .or_default() += 1;
+        }
+    }
     let overhead_ratio = if all.delivered > 0 {
         ((counters.transmissions - counters.channel_transmissions) as f64 - all.delivered as f64)
             / all.delivered as f64
@@ -470,6 +525,7 @@ pub fn summarise(
         by_reach,
         cross_by_protection,
         by_presence,
+        fate,
         overhead_ratio,
         fanout,
         counters,
