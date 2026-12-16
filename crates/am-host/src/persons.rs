@@ -33,6 +33,9 @@ pub struct PersonRef {
     pub identity_id: String,
     /// Person address, `<handle>@user.aegis.mesh`.
     pub address: String,
+    /// Identity fingerprint (`1a2b-3c4d-…`), for people to compare.
+    #[serde(default)]
+    pub fingerprint: String,
     /// Reference of the session's device certificate, 16 hex digits.
     pub device: String,
     /// When the session ends, unix minutes.
@@ -50,6 +53,9 @@ pub struct SignIn<'a> {
     pub password: &'a [u8],
     /// The recovery card code, if the archive needs it.
     pub card: Option<&'a str>,
+    /// The person's choice to be listed in this node's directory (see
+    /// [`crate::directory`]). Sign-in forms show it ticked; only the person changes it.
+    pub list_in_directory: bool,
 }
 
 /// A successful sign-in.
@@ -182,6 +188,7 @@ impl PersonSessions {
             person: Some(PersonRef {
                 identity_id: util::hex(&doc.identity_id().0),
                 address: doc.handle().address(),
+                fingerprint: am_identity::fingerprint(&doc.identity_id()),
                 device: util::hex(&cert.reference().0),
                 expires_min: cert.not_after(),
             }),
@@ -393,6 +400,7 @@ mod tests {
             archive: a,
             password: pw,
             card: None,
+            list_in_directory: true,
         };
         p.sign_in_with(&req, trust, &|n| n == "admin", &LAX, now_min())
     }

@@ -159,6 +159,7 @@ struct Inner {
     store: Arc<dyn MessageStore>,
     auth: Arc<dyn Authenticator>,
     persons: Arc<PersonSessions>,
+    directory: Arc<crate::directory::PersonDirectory>,
     links: RwLock<BTreeMap<LinkId, LinkEntry>>,
     drivers: Mutex<BTreeMap<String, DriverInstance>>,
     link_tx: mpsc::Sender<LinkEvent>,
@@ -226,6 +227,7 @@ impl Node {
         let store = registry.store(&comps.store.kind, &cc(&state_dir, &comps.store))?;
         let local_auth = registry.auth(&comps.auth.kind, &cc(&state_dir, &comps.auth))?;
         let persons = Arc::new(PersonSessions::new());
+        let directory = Arc::new(crate::directory::PersonDirectory::load(&state_dir)?);
         let auth: Arc<dyn Authenticator> = Arc::new(PersonAuth::new(local_auth, persons.clone()));
 
         let (link_tx, link_rx) = mpsc::channel(1024);
@@ -248,6 +250,7 @@ impl Node {
                 store,
                 auth,
                 persons,
+                directory,
                 links: RwLock::new(BTreeMap::new()),
                 drivers: Mutex::new(BTreeMap::new()),
                 link_tx,
@@ -325,9 +328,36 @@ impl Node {
             .into_iter()
             .map(|u| u.name)
             .collect();
-        self.inner.persons.sign_in(req, &trust, &|n| {
+        let signed = self.inner.persons.sign_in(req, &trust, &|n| {
             local.iter().any(|l| l.eq_ignore_ascii_case(n))
-        })
+        })?;
+        if let Some(p) = &signed.principal.person {
+            self.set_listed(p, req.list_in_directory);
+        }
+        Ok(signed)
+    }
+
+    /// The people who chose to be listed here, for looking up an address by name.
+    #[must_use]
+    pub fn directory(&self) -> Arc<crate::directory::PersonDirectory> {
+        self.inner.directory.clone()
+    }
+
+    /// List a signed-in person in the directory, or take them off it: their own choice,
+    /// made at sign-in or later from their profile.
+    pub fn set_listed(&self, person: &crate::persons::PersonRef, listed: bool) {
+        if listed {
+            self.inner
+                .directory
+                .register(crate::directory::DirectoryEntry {
+                    address: person.address.clone(),
+                    fingerprint: person.fingerprint.clone(),
+                    identity_id: person.identity_id.clone(),
+                    seen_min: 0,
+                });
+        } else {
+            self.inner.directory.remove(&person.identity_id);
+        }
     }
 
     /// The authenticator in use.

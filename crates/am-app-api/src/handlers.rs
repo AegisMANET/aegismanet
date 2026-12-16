@@ -454,6 +454,14 @@ pub struct SignInBody {
     /// Recovery card code, if the archive needs it.
     #[serde(default)]
     card: Option<String>,
+    /// The person's choice to be listed in this node's directory. Ticked unless they
+    /// untick it.
+    #[serde(default = "yes")]
+    list_in_directory: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Sign a person in from their archive. Needs no token: the archive and password are
@@ -472,6 +480,7 @@ pub async fn person_sign_in(
             archive: &archive,
             password: b.password.as_bytes(),
             card: b.card.as_deref(),
+            list_in_directory: b.list_in_directory,
         })
     })
     .await
@@ -504,10 +513,57 @@ pub async fn person_identity(State(st): State<AppState>, h: HeaderMap) -> R {
         .persons()
         .identity_doc(token)
         .ok_or(am_host::HostError::Unauthorized)?;
+    let address = doc.handle().address();
+    let identity_id = am_host::util::hex(&doc.identity_id().0);
     Ok(Json(json!({
-        "address": doc.handle().address(),
-        "identity_id": am_host::util::hex(&doc.identity_id().0),
+        "address": address,
+        "handle": doc.handle().as_str(),
+        "identity_id": identity_id,
         "fingerprint": am_host::am_identity::fingerprint(&doc.identity_id()),
+        "listed": st.node.directory().is_listed(&identity_id),
+        "address_qr": am_host::qr::encode(&address)?,
         "document": base64::engine::general_purpose::STANDARD.encode(doc.encode()),
     })))
+}
+
+#[derive(Deserialize)]
+pub struct ListedBody {
+    listed: bool,
+}
+
+/// The caller's own choice to be listed in this node's directory, or not.
+pub async fn person_listing(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<ListedBody>,
+) -> R {
+    let p = principal(&st, &h)?;
+    let person = p.person.ok_or_else(|| {
+        am_host::HostError::Refused("only a signed-in person can be listed".into())
+    })?;
+    st.node.set_listed(&person, b.listed);
+    Ok(Json(json!({ "listed": b.listed })))
+}
+
+#[derive(Deserialize)]
+pub struct DirectoryParams {
+    /// A name (`janesmith`), handle or address.
+    q: String,
+}
+
+/// Look up listed people by name: their full addresses and fingerprints.
+pub async fn directory(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Q(p): Q<DirectoryParams>,
+) -> R<Vec<am_host::DirectoryEntry>> {
+    principal(&st, &h)?;
+    Ok(Json(
+        st.node
+            .directory()
+            .lookup(&p.q)
+            .iter()
+            .map(am_host::DirectoryEntry::public)
+            .collect(),
+    ))
 }

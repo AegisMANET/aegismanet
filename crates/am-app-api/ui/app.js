@@ -274,6 +274,31 @@ function peerSection(d) {
   };
 }
 
+// Copy text. navigator.clipboard needs a secure context (HTTPS or localhost), and a node
+// is usually reached over plain HTTP on the local network, so fall back to a selection.
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); }
+  catch {
+    const ta = el("textarea", { readonly: "", style: "position:fixed;opacity:0" }); ta.value = t;
+    document.body.append(ta); ta.select();
+    const done = document.execCommand("copy"); ta.remove();
+    if (!done) { showErr("Could not copy: select the address and copy it by hand."); return; }
+  }
+  showOk("Copied " + t);
+}
+// Draw a QR code ({size, rows of "0"/"1"}) on a canvas, with the four-module quiet zone.
+function qrCanvas(q, px = 6) {
+  const n = q.size + 8, c = el("canvas", { width: n * px, height: n * px, role: "img", "aria-label": "QR code" });
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, n * px, n * px); g.fillStyle = "#000";
+  q.rows.forEach((r, y) => { for (let x = 0; x < r.length; x++) if (r[x] === "1") g.fillRect((x + 4) * px, (y + 4) * px, px, px); });
+  return c;
+}
+function addressLine(a) {
+  return el("span", {}, el("code", { class: "addr" }, a), " ",
+    el("button", { class: "act", on: { click: () => copyText(a) } }, "Copy"));
+}
+
 const views = {
   async status(v) {
     const [s, r] = await Promise.all([api("GET", "/status"), api("GET", "/router").catch(() => null)]);
@@ -537,6 +562,43 @@ const views = {
         } } }, "Add"), out));
     await refresh();
   },
+  async me(v) {
+    const id = await api("GET", "/persons/me/identity");
+    const listed = el("input", { type: "checkbox" }); listed.checked = id.listed;
+    listed.addEventListener("change", async () => {
+      try { await api("PUT", "/persons/me/directory", { listed: listed.checked }); }
+      catch { listed.checked = !listed.checked; return; }
+      showOk(listed.checked ? "Listed: people here can find your address by name" : "Not listed: people need your full address");
+    });
+    v.replaceChildren(
+      el("h2", {}, "Your address"),
+      el("p", {}, addressLine(id.address)),
+      el("p", { class: "muted" }, "Give people this whole address, number included: other people may have chosen the same name. They can scan the code below with the AegisMANET app or copy it from here."),
+      qrCanvas(id.address_qr),
+      table(["", ""], [["Fingerprint", id.fingerprint], ["Signed in until", new Date(me.person.expires_min * 60000).toLocaleString()]]),
+      el("fieldset", {}, el("legend", {}, "Directory"),
+        el("label", {}, listed, " List me in this node's directory, so people who know my name can find my address"),
+        el("p", { class: "muted" }, "Your choice. Anyone signed in at this node can look up a name and see the addresses and fingerprints listed under it.")),
+      el("button", { class: "act", on: { click: async () => {
+        await api("POST", "/persons/sign-out"); sessionStorage.removeItem("am-token"); location.reload();
+      } } }, "Sign out"));
+  },
+  async directory(v) {
+    const q = el("input", { placeholder: "name, e.g. janesmith", size: 28, "aria-label": "Name to look up" });
+    const out = el("div");
+    const find = async () => {
+      const name = q.value.trim(); if (!name) return;
+      const rs = await api("GET", "/directory?q=" + encodeURIComponent(name));
+      out.replaceChildren(rs.length
+        ? table(["Address", "Fingerprint"], rs.map((r) => [addressLine(r.address), r.fingerprint]))
+        : el("p", {}, "Nobody listed here under " + name + ". The person may not have signed in at this node, or chose not to be listed: ask them for their full address."));
+      if (rs.length > 1) out.prepend(el("p", { class: "warn" }, rs.length + " people chose this name. Check the fingerprint with the person before you rely on one."));
+    };
+    q.addEventListener("keydown", (e) => { if (e.key === "Enter") find(); });
+    v.replaceChildren(
+      el("p", {}, "Find someone's full address from their name. Only people who chose to be listed when they signed in at this node appear."),
+      q, " ", el("button", { class: "act", on: { click: find } }, "Look up"), out);
+  },
   async events() {},
 };
 
@@ -572,12 +634,28 @@ async function start() {
   try { me = await api("GET", "/whoami"); } catch { $("#login").classList.remove("hidden"); return; }
   sessionStorage.setItem("am-token", token);
   $("#login").classList.add("hidden");
-  $("#who").textContent = me.name + (me.admin ? " (admin)" : "");
-  const tabs = ["status", "router", "links", "drivers", "mode", "messages"].concat(me.admin ? ["users", "events"] : []);
+  $("#who").textContent = (me.person ? me.person.address : me.name) + (me.admin ? " (admin)" : "");
+  const tabs = (me.person ? ["me"] : []).concat(["status", "router", "links", "drivers", "mode", "messages", "directory"], me.admin ? ["users", "events"] : []);
   $("#tabs").replaceChildren(...tabs.map((t) => el("button", { "data-v": t, on: { click: () => show(t) } }, t[0].toUpperCase() + t.slice(1))));
-  show("status");
+  show(me.person ? "me" : "status");
   refreshSaved();
   events().catch(() => {});
 }
 $("#go").addEventListener("click", () => { token = $("#tok").value.trim(); start(); });
+// A person signs in with their identity archive and its password.
+$("#p-go").addEventListener("click", async () => {
+  const f = $("#p-archive").files[0];
+  if (!f) { showErr("Choose your identity archive file."); return; }
+  const bytes = new Uint8Array(await f.arrayBuffer());
+  let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  const body = { archive: btoa(bin), password: $("#p-pw").value, list_in_directory: $("#p-list").checked };
+  const card = $("#p-card").value.trim(); if (card) body.card = card;
+  $("#p-go").disabled = true;
+  try {
+    const r = await fetch("/api/v1/persons/sign-in", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { showErr(r.status === 401 ? "Wrong password or recovery code." : d.error || r.statusText); return; }
+    $("#p-pw").value = ""; token = d.token; start();
+  } finally { $("#p-go").disabled = false; }
+});
 if (token) start();
