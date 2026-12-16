@@ -12,7 +12,9 @@ believes they are at (see `config::Relocate` in disaster-sim):
 - `reply`: reply-via only (a correspondent learns the new node from a message);
 - `notice`: attach notices only (one to each contact on signing in);
 - `both`: reply-via and notices (the design's default);
-- `oracle`: everyone knows the new node from the moment the person leaves (bound).
+- `oracle`: everyone knows the new node from the moment the person leaves (bound);
+- `directory`: on signing in, the person registers with the gateways' directory, and
+  any working gateway holding mail for them re-addresses it to the new node.
 
 `base` has contacts but no evacuation. Each case runs with plain PRoPHET and with
 backbone routing (direct, exclusive hand-off). Writes per-run JSON plus
@@ -46,6 +48,7 @@ MODES = {
     "notice": "reply_via=false,notice=true",
     "both": "reply_via=true,notice=true",
     "oracle": "reply_via=false,notice=false,oracle=true",
+    "directory": "reply_via=false,notice=false,directory=true",
 }
 
 

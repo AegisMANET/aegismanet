@@ -253,6 +253,10 @@ pub struct World<P: ForwardingPolicy> {
     belief: HashMap<(u32, u32), (u32, u64)>,
     /// Attach notices in flight: bundle -> (contact, person, node, sign-in time).
     notices: HashMap<BundleId, (u32, u32, u32, u64)>,
+    /// Directory registrations in flight: bundle to (person, node).
+    registrations: HashMap<BundleId, (u32, u32)>,
+    /// The gateways' directory: person to the node they signed in at.
+    directory: HashMap<u32, u32>,
     /// Contacts, relocation and notices.
     rng_people: Rng,
     msg_index: HashMap<BundleId, usize>,
@@ -640,6 +644,8 @@ impl<P: ForwardingPolicy> World<P> {
             contacts: Vec::new(),
             belief: HashMap::new(),
             notices: HashMap::new(),
+            registrations: HashMap::new(),
+            directory: HashMap::new(),
             rng_people: Rng::new(seed, 16),
             msg_index: HashMap::new(),
             members,
@@ -1313,6 +1319,8 @@ impl<P: ForwardingPolicy> World<P> {
                 } else if let Some((contact, person, node, t)) = self.notices.remove(&meta.id) {
                     self.m.notices_delivered += 1;
                     self.learn(contact, person, node, t);
+                } else if let Some((person, node)) = self.registrations.remove(&meta.id) {
+                    self.register(person, node);
                 }
             }
             Received::DuplicateDelivery => self.m.duplicate_deliveries += 1,
@@ -1355,6 +1363,9 @@ impl<P: ForwardingPolicy> World<P> {
         }
         if stored && backbone {
             self.via_backbone.insert((to, meta.id));
+        }
+        if stored {
+            self.redirect(to, meta.id);
         }
         self.pump((a, b, r));
         if stored {
@@ -1555,6 +1566,7 @@ impl<P: ForwardingPolicy> World<P> {
                     ..msg
                 });
                 self.msg_dst.push((dst, self.now + meta.lifetime_ms));
+                self.redirect(from, meta.id);
                 self.pump_node(from);
             }
             Err(_) => {
@@ -2004,6 +2016,9 @@ impl<P: ForwardingPolicy> World<P> {
         for ix in self.held.remove(&person).unwrap_or_default() {
             self.hand_over(ix);
         }
+        if self.relocation().is_some_and(|r| r.directory) {
+            self.send_registration(person, node);
+        }
         if !self.relocation().is_some_and(|r| r.notice) {
             return;
         }
@@ -2043,6 +2058,107 @@ impl<P: ForwardingPolicy> World<P> {
             }
         }
         self.pump_node(node);
+    }
+
+    // ---- the gateways' directory --------------------------------------------------
+
+    /// Register `person` at `node` with the gateways: at once if `node` is a working
+    /// gateway, else by a small bundle to a gateway of its town.
+    fn send_registration(&mut self, person: u32, node: u32) {
+        if self.uplink_ok(node) {
+            self.register(person, node);
+            return;
+        }
+        let Some(g) = self.group[node as usize] else {
+            return;
+        };
+        let gws: Vec<u32> = self.by_group[g]
+            .iter()
+            .copied()
+            .filter(|&x| self.net_radio.is_some_and(|ri| self.fitted[x as usize][ri]))
+            .collect();
+        if gws.is_empty() {
+            return;
+        }
+        let to = gws[self.rng_people.below(gws.len() as u32) as usize];
+        let class = am_types::MessageClass::Chat;
+        let opts = Originate {
+            hop_limit: 0,
+            copies: None,
+            region: self.hint(to),
+        };
+        match self.engines[node as usize].originate_with(
+            Destination::Node(id(to)),
+            class,
+            class.rules().default_tier,
+            am_types::Protection::EndToEnd,
+            NOTICE_BYTES,
+            None,
+            opts,
+            am_types::Timestamp(self.now),
+        ) {
+            Ok(meta) => {
+                self.registrations.insert(meta.id, (person, node));
+                self.m.registrations_sent += 1;
+                self.pump_node(node);
+            }
+            Err(_) => self.m.originate_failed += 1,
+        }
+    }
+
+    /// The directory learns that `person` is at `node`. It is shared over the backbone
+    /// (instantly here), so every working gateway re-addresses what it holds for them.
+    fn register(&mut self, person: u32, node: u32) {
+        if self.person_at[person as usize] != Some(node) {
+            return; // stale: they moved on
+        }
+        self.directory.insert(person, node);
+        self.m.registered += 1;
+        for g in 0..self.engines.len() as u32 {
+            if self.uplink_ok(g) {
+                let ids: Vec<BundleId> =
+                    self.engines[g as usize].store().iter().map(|m| m.id).collect();
+                for b in ids {
+                    self.redirect(g, b);
+                }
+            }
+        }
+    }
+
+    /// If gateway `g` holds bundle `b` for a person the directory places elsewhere,
+    /// re-address it to their node.
+    fn redirect(&mut self, g: u32, b: BundleId) {
+        if self.directory.is_empty() || !self.uplink_ok(g) {
+            return;
+        }
+        let Some(&ix) = self.msg_index.get(&b) else {
+            return;
+        };
+        if self.msgs[ix].delivered_ms.is_some() {
+            return;
+        }
+        let person = self.msg_dst[ix].0;
+        let Some(&node) = self.directory.get(&person) else {
+            return;
+        };
+        let e = &mut self.engines[g as usize];
+        let Some(meta) = e.store().get(&b).copied() else {
+            return;
+        };
+        if meta.dst.node() == Some(id(node)) || g == node {
+            return;
+        }
+        let Some(mut m) = e.discard(&b) else {
+            return;
+        };
+        m.dst = Destination::Node(id(node));
+        m.region = self.hint(node);
+        m.backboned = false;
+        let t = am_types::Timestamp(self.now);
+        if self.engines[g as usize].inject(m, t).is_ok() {
+            self.m.redirected += 1;
+            self.pump_node(g);
+        }
     }
 
     // ---- backbone gateways ------------------------------------------------------------

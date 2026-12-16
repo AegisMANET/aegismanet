@@ -190,6 +190,15 @@ pub struct Counters {
     pub notices_sent: u64,
     /// Attach notices delivered to the contact's node.
     pub notices_delivered: u64,
+    /// Directory registrations sent by radio to a gateway (`Relocate::directory`).
+    #[serde(default)]
+    pub registrations_sent: u64,
+    /// People entered in the gateways' directory.
+    #[serde(default)]
+    pub registered: u64,
+    /// Bundles a gateway re-addressed from the directory.
+    #[serde(default)]
+    pub redirected: u64,
     /// Nodes present, summed over each minute (divide by run minutes for the mean).
     pub present_node_minutes: u64,
     /// Transmissions the true link's law forbids (only non-zero when law-oblivious).
