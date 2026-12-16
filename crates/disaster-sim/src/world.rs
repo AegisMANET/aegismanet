@@ -37,8 +37,22 @@ pub const FRAME_HEADER: u32 = 48;
 /// The engine type every simulated node runs.
 pub type SimEngine<P> = Engine<P, STORE_CAP, PEER_CAP>;
 
+/// A change in whether a node is present (see `config::Churn`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Change {
+    Arrive,
+    Leave,
+    Flat,
+    Recharge,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Ev {
+    /// A node arrives, leaves, goes flat or is recharged.
+    Presence {
+        node: u32,
+        change: Change,
+    },
     Step,
     Tick,
     Generate,
@@ -209,6 +223,8 @@ pub struct World<P: ForwardingPolicy> {
     rng_traffic: Rng,
     rng_loss: Rng,
     msgs: Vec<Msg>,
+    /// Per message in `msgs`: its destination and when it expires (ms).
+    msg_dst: Vec<(u32, u64)>,
     msg_index: HashMap<BundleId, usize>,
     /// Per node: subscribed to the channel.
     members: Vec<u32>,
@@ -222,6 +238,12 @@ pub struct World<P: ForwardingPolicy> {
     /// Per node and radio: the node's link on that radio is up (see `availability_s`).
     up: Vec<Vec<bool>>,
     rng_avail: Rng,
+    /// Per node: present (see `config::Churn`).
+    present: Vec<bool>,
+    /// Per node: when it left for good, if it did.
+    gone_at: Vec<Option<u64>>,
+    /// Battery lives and recharges, with churn.
+    rng_battery: Rng,
     /// Nodes (not handsets) per mobility group; the last entry holds roamers.
     by_group: Vec<Vec<u32>>,
     /// Backbone gateways and their catalogs, with `sc.backbone`.
@@ -579,6 +601,7 @@ impl<P: ForwardingPolicy> World<P> {
             rng_traffic,
             rng_loss,
             msgs: Vec::new(),
+            msg_dst: Vec::new(),
             msg_index: HashMap::new(),
             members,
             fan: Vec::new(),
@@ -588,6 +611,9 @@ impl<P: ForwardingPolicy> World<P> {
             via_backbone: HashSet::new(),
             up: vec![vec![true; sc.radios.len()]; n],
             rng_avail: Rng::new(seed, 13),
+            present: vec![true; n],
+            gone_at: vec![None; n],
+            rng_battery: Rng::new(seed, 15),
             by_group,
             gw,
             net_radio,
@@ -612,6 +638,7 @@ impl<P: ForwardingPolicy> World<P> {
     pub fn run(mut self) -> (Scenario, Vec<Msg>, Vec<FanMsg>, Counters) {
         let end = self.sc.duration_s * 1000;
         self.backbone_roles();
+        self.churn_setup();
         self.at(0, Ev::Step);
         self.at(60_000, Ev::Tick);
         let first = self.sc.traffic.start_s * 1000 + self.next_gap();
@@ -662,6 +689,7 @@ impl<P: ForwardingPolicy> World<P> {
             }
             self.now = t;
             match ev {
+                Ev::Presence { node, change } => self.presence(node, change),
                 Ev::Step => self.step(),
                 Ev::Tick => self.tick(),
                 Ev::Generate => self.generate(),
@@ -719,6 +747,11 @@ impl<P: ForwardingPolicy> World<P> {
             self.m.tombstones_refused += u64::from(e.tombstones_refused());
         }
         self.m.channel_copies_at_end = self.channel_copies();
+        for (m, &(dst, expires)) in self.msgs.iter_mut().zip(&self.msg_dst) {
+            if let Some(g) = self.gone_at.get(dst as usize).copied().flatten() {
+                m.dst_left = g < expires && m.delivered_ms.is_none_or(|d| g < d);
+            }
+        }
         if let Some(g) = &self.gw {
             self.m.catalog_sync_bytes = g.sync_bytes;
             self.m.catalog_refused = g.refused;
@@ -839,7 +872,7 @@ impl<P: ForwardingPolicy> World<P> {
             };
             // Counting sort of fitted nodes into a dense grid.
             let mut start = vec![0u32; gw * gh + 1];
-            let on = |i: usize| self.fitted[i][ri] && self.up[i][ri];
+            let on = |i: usize| self.fitted[i][ri] && self.up[i][ri] && self.present[i];
             for (i, p) in self.pos.iter().enumerate() {
                 if on(i) {
                     let (cx, cy) = cell_of(*p);
@@ -1306,10 +1339,24 @@ impl<P: ForwardingPolicy> World<P> {
         if n < 2 {
             return;
         }
-        let src = base + self.rng_traffic.below(n);
+        let mut src = base + self.rng_traffic.below(n);
         let mut dst = base + self.rng_traffic.below(n - 1);
         if dst >= src {
             dst += 1;
+        }
+        // With churn, people only write from and to someone present. Without it every
+        // node is present and nothing more is drawn.
+        let mut tries = 0;
+        while !(self.present[src as usize] && self.present[dst as usize]) {
+            tries += 1;
+            if tries > 100 {
+                return;
+            }
+            src = base + self.rng_traffic.below(n);
+            dst = base + self.rng_traffic.below(n - 1);
+            if dst >= src {
+                dst += 1;
+            }
         }
         // With a local fraction, nodes' messages stay in the sender's town that often
         // and otherwise go to another town.
@@ -1320,7 +1367,7 @@ impl<P: ForwardingPolicy> World<P> {
                 self.by_group[g]
                     .iter()
                     .copied()
-                    .filter(|&d| d != src)
+                    .filter(|&d| d != src && self.present[d as usize])
                     .collect()
             } else {
                 self.by_group
@@ -1328,6 +1375,7 @@ impl<P: ForwardingPolicy> World<P> {
                     .enumerate()
                     .filter(|(k, _)| *k != g)
                     .flat_map(|(_, m)| m.iter().copied())
+                    .filter(|&d| self.present[d as usize])
                     .collect()
             };
             if pool.is_empty() {
@@ -1351,9 +1399,20 @@ impl<P: ForwardingPolicy> World<P> {
                 | am_types::MessageClass::SosAck
                 | am_types::MessageClass::Bulletin
         );
-        let mut src = src;
         if needs_credential && !self.responders.is_empty() && !self.responders.contains(&src) {
-            src = self.responders[self.rng_traffic.below(self.responders.len() as u32) as usize];
+            let here: Vec<u32> = if self.sc.churn.is_some() {
+                self.responders
+                    .iter()
+                    .copied()
+                    .filter(|&r| self.present[r as usize])
+                    .collect()
+            } else {
+                self.responders.clone()
+            };
+            if here.is_empty() {
+                return;
+            }
+            src = here[self.rng_traffic.below(here.len() as u32) as usize];
             if src == dst {
                 return;
             }
@@ -1429,6 +1488,7 @@ impl<P: ForwardingPolicy> World<P> {
             cross: self.group[src as usize] != self.group[dst as usize],
             honest: self.role[src as usize].is_none() && self.role[dst as usize].is_none(),
             attack: false,
+            dst_left: false,
         };
         match r {
             Ok(meta) => {
@@ -1437,11 +1497,13 @@ impl<P: ForwardingPolicy> World<P> {
                     tier: meta.tier,
                     ..msg
                 });
+                self.msg_dst.push((dst, self.now + meta.lifetime_ms));
                 self.pump_node(src);
             }
             Err(_) => {
                 self.m.originate_failed += 1;
                 self.msgs.push(msg);
+                self.msg_dst.push((dst, self.now));
             }
         }
     }
@@ -1505,6 +1567,9 @@ impl<P: ForwardingPolicy> World<P> {
             if self.now + gap < self.sc.traffic.end_s * 1000 {
                 self.at(self.now + gap, Ev::Attack { node: n });
             }
+        }
+        if !self.present[n as usize] {
+            return;
         }
         let Some(b) = self.behaviour(n) else {
             return;
@@ -1573,9 +1638,135 @@ impl<P: ForwardingPolicy> World<P> {
                 cross: false,
                 honest: false,
                 attack: true,
+                dst_left: false,
             });
+            self.msg_dst.push((u32::MAX, 0));
             self.m.attack_bundles += 1;
             self.pump_node(n);
+        }
+    }
+
+    // ---- membership churn -------------------------------------------------------------
+
+    /// Decide who is a transient or an evacuee, and schedule arrivals, departures and
+    /// the first flat batteries. Uses its own random streams, so a scenario without
+    /// churn runs exactly as before.
+    fn churn_setup(&mut self) {
+        let Some(c) = self.sc.churn.clone() else {
+            return;
+        };
+        let mut r = Rng::new(self.seed, 14);
+        let lerp = |w: [f64; 2], u: f64| ((w[0] + (w[1] - w[0]) * u) * 1000.0) as u64;
+        for i in 0..self.sc.nodes {
+            let k = i as usize;
+            // Four draws per node whatever its fate, so changing one fraction does not
+            // reshuffle everyone else.
+            let (u_kind, u_evac, u_t1, u_t2) = (r.f64(), r.f64(), r.f64(), r.f64());
+            if !self.mobile[k] {
+                continue;
+            }
+            if u_kind < c.transient_fraction {
+                self.present[k] = false;
+                let arrive = lerp(c.arrive_s, u_t1);
+                let leave = arrive + lerp(c.dwell_s, u_t2);
+                self.at(
+                    arrive,
+                    Ev::Presence {
+                        node: i,
+                        change: Change::Arrive,
+                    },
+                );
+                self.at(
+                    leave,
+                    Ev::Presence {
+                        node: i,
+                        change: Change::Leave,
+                    },
+                );
+                continue;
+            }
+            if u_evac < c.evacuate_fraction {
+                self.at(
+                    lerp(c.evacuate_s, u_t1),
+                    Ev::Presence {
+                        node: i,
+                        change: Change::Leave,
+                    },
+                );
+            }
+            self.schedule_flat(i);
+        }
+    }
+
+    fn schedule_flat(&mut self, node: u32) {
+        let Some(life) = self.sc.churn.as_ref().and_then(|c| c.battery_s) else {
+            return;
+        };
+        let t = self.now + (self.rng_battery.range(life[0], life[1]) * 1000.0) as u64;
+        self.at(
+            t,
+            Ev::Presence {
+                node,
+                change: Change::Flat,
+            },
+        );
+    }
+
+    fn presence(&mut self, node: u32, change: Change) {
+        let k = node as usize;
+        if self.gone_at[k].is_some() {
+            return;
+        }
+        match change {
+            Change::Arrive => {
+                self.present[k] = true;
+                self.m.arrivals += 1;
+                let edge = self.sc.churn.as_ref().is_some_and(|c| c.arrive_at_edge);
+                let b = self.home[k];
+                let r = &mut self.rng_battery;
+                let y = r.range(b[1], b[3]);
+                self.pos[k] = if edge {
+                    [if r.chance(0.5) { b[0] } else { b[2] }, y]
+                } else {
+                    [r.range(b[0], b[2]), y]
+                };
+                self.pause_until[k] = self.now;
+                self.schedule_flat(node);
+            }
+            Change::Leave => {
+                self.present[k] = false;
+                self.gone_at[k] = Some(self.now);
+                self.m.departures += 1;
+            }
+            Change::Flat => {
+                if !self.present[k] {
+                    return;
+                }
+                self.present[k] = false;
+                self.m.battery_flat += 1;
+                let (p, w) = self
+                    .sc
+                    .churn
+                    .as_ref()
+                    .map_or((0.0, [0.0, 0.0]), |c| (c.recharge_fraction, c.recharge_s));
+                if self.rng_battery.chance(p) {
+                    let t = self.now + (self.rng_battery.range(w[0], w[1]) * 1000.0) as u64;
+                    self.at(
+                        t,
+                        Ev::Presence {
+                            node,
+                            change: Change::Recharge,
+                        },
+                    );
+                } else {
+                    self.gone_at[k] = Some(self.now);
+                }
+            }
+            Change::Recharge => {
+                self.present[k] = true;
+                self.m.recharged += 1;
+                self.schedule_flat(node);
+            }
         }
     }
 
@@ -1681,6 +1872,10 @@ impl<P: ForwardingPolicy> World<P> {
 
     fn tick(&mut self) {
         self.backbone_tick();
+        if self.sc.churn.is_some() {
+            let n = self.sc.nodes as usize;
+            self.m.present_node_minutes += self.present[..n].iter().filter(|&&p| p).count() as u64;
+        }
         let t = am_types::Timestamp(self.now);
         let mut expired = 0u64;
         for e in &mut self.engines {

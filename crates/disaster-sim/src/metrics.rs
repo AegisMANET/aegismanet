@@ -30,6 +30,9 @@ pub struct Msg {
     pub honest: bool,
     /// Injected by an adversary.
     pub attack: bool,
+    /// The destination left for good (departed, or a flat battery never recharged)
+    /// before the message reached it and before it expired.
+    pub dst_left: bool,
 }
 
 /// One message sent to the channel.
@@ -168,6 +171,16 @@ pub struct Counters {
     pub catalog_sync_bytes: u64,
     /// Gateway records a catalog replica refused.
     pub catalog_refused: u64,
+    /// Transient nodes that arrived.
+    pub arrivals: u64,
+    /// Nodes that left for good (transients and evacuees).
+    pub departures: u64,
+    /// Times a node's battery went flat.
+    pub battery_flat: u64,
+    /// Times a flat node was recharged.
+    pub recharged: u64,
+    /// Nodes present, summed over each minute (divide by run minutes for the mean).
+    pub present_node_minutes: u64,
     /// Transmissions the true link's law forbids (only non-zero when law-oblivious).
     pub violations: u64,
     /// Relayed copies the receiver already held.
@@ -313,6 +326,9 @@ pub struct Summary {
     pub by_reach: BTreeMap<String, Group>,
     /// Cross-region messages by protection.
     pub cross_by_protection: BTreeMap<String, Group>,
+    /// Whether the destination stayed ("stayed") or left for good before delivery
+    /// ("left"); only with churn.
+    pub by_presence: BTreeMap<String, Group>,
     /// (unicast transmissions − delivered) / delivered.
     pub overhead_ratio: f64,
     /// Channel traffic, if any was sent.
@@ -402,6 +418,13 @@ pub fn summarise(
             cross_by_protection.insert(label(&p), g);
         }
     }
+    let mut by_presence = BTreeMap::new();
+    if msgs.iter().any(|m| m.dst_left) {
+        for (name, left) in [("stayed", false), ("left", true)] {
+            let g = Group::from(msgs.iter().filter(|m| m.dst_left == left));
+            by_presence.insert(name.to_owned(), g);
+        }
+    }
     let overhead_ratio = if all.delivered > 0 {
         ((counters.transmissions - counters.channel_transmissions) as f64 - all.delivered as f64)
             / all.delivered as f64
@@ -419,6 +442,7 @@ pub fn summarise(
         by_protection,
         by_reach,
         cross_by_protection,
+        by_presence,
         overhead_ratio,
         fanout,
         counters,

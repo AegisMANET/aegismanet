@@ -72,6 +72,10 @@ pub struct Scenario {
     /// if any, are ordinary links for the router.
     #[serde(default)]
     pub backbone: Option<BackboneCfg>,
+    /// Membership churn: people passing through, evacuations and flat batteries.
+    /// Absent: every node is present for the whole run.
+    #[serde(default)]
+    pub churn: Option<Churn>,
     /// Node movement.
     pub mobility: Mobility,
     /// Radio classes. A pair of nodes in range on several uses the fastest.
@@ -101,6 +105,61 @@ fn sixty() -> f64 {
 
 fn yes() -> bool {
     true
+}
+
+/// Membership churn. Only mobile nodes (not handsets, not static sites) churn, and
+/// each is one of: **resident** (present from the start), **evacuee** (a resident
+/// who leaves for good) or **transient** (arrives during the run, stays a while and
+/// leaves, as people moving through do). Any mobile node may also go dark when its
+/// battery runs flat, and come back if it is recharged; its store survives, as a
+/// device's flash does. A departed node is out of range of everyone. Traffic is only
+/// sent from and to nodes present at the time.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Churn {
+    /// Fraction of mobile nodes that are transients.
+    #[serde(default)]
+    pub transient_fraction: f64,
+    /// Window in which transients arrive, uniformly (s).
+    #[serde(default = "whole_day")]
+    pub arrive_s: [f64; 2],
+    /// How long a transient stays, uniform between the two (s).
+    #[serde(default = "six_hours")]
+    pub dwell_s: [f64; 2],
+    /// Transients arrive at the edge of their group's box (otherwise anywhere in it).
+    #[serde(default = "yes")]
+    pub arrive_at_edge: bool,
+    /// Fraction of resident mobile nodes evacuated.
+    #[serde(default)]
+    pub evacuate_fraction: f64,
+    /// Window in which evacuees leave, uniformly (s).
+    #[serde(default = "first_half_day")]
+    pub evacuate_s: [f64; 2],
+    /// Battery life from full, uniform between the two (s). Absent: batteries last.
+    #[serde(default)]
+    pub battery_s: Option<[f64; 2]>,
+    /// Fraction of flat nodes that get recharged (at a shelter, from a car).
+    #[serde(default)]
+    pub recharge_fraction: f64,
+    /// Time from flat to recharged, uniform between the two (s).
+    #[serde(default = "recharge_time")]
+    pub recharge_s: [f64; 2],
+}
+
+fn whole_day() -> [f64; 2] {
+    [0.0, 86_400.0]
+}
+
+fn six_hours() -> [f64; 2] {
+    [3_600.0, 21_600.0]
+}
+
+fn first_half_day() -> [f64; 2] {
+    [3_600.0, 43_200.0]
+}
+
+fn recharge_time() -> [f64; 2] {
+    [1_800.0, 7_200.0]
 }
 
 /// Backbone gateways and their catalog.
