@@ -103,6 +103,7 @@ fn care_of_addresses_reach_relocated_people() {
         notice: false,
         oracle: false,
         at_gateway: false,
+        directory: false,
     };
     let mut sc = towns();
     sc.churn = Some(evacuate(none.clone()));
@@ -128,5 +129,16 @@ fn care_of_addresses_reach_relocated_people() {
     let s = run(&sc, 1);
     let c = &s.counters;
     assert!(c.notices_sent > 0 && c.notices_delivered > 0);
+    assert!(s.by_presence["moved"].delivered > 0);
+
+    // The gateways' directory: registrations reach it and gateways re-address mail.
+    sc.churn = Some(evacuate(Relocate {
+        directory: true,
+        ..none
+    }));
+    let s = run(&sc, 1);
+    let c = &s.counters;
+    assert_eq!(c.notices_sent, 0);
+    assert!(c.registered > 0 && c.redirected > 0, "{} {}", c.registered, c.redirected);
     assert!(s.by_presence["moved"].delivered > 0);
 }

@@ -178,6 +178,12 @@ pub struct Relocate {
     /// at any fixed node.
     #[serde(default)]
     pub at_gateway: bool,
+    /// A directory held by the gateways: on signing in, the person registers their new
+    /// node (a small bundle to a gateway of that town, or at once at a gateway site),
+    /// the directory is shared over the backbone, and any working gateway that holds
+    /// mail for the person addressed elsewhere re-addresses it to the new node.
+    #[serde(default)]
+    pub directory: bool,
 }
 
 fn travel_time() -> [f64; 2] {
