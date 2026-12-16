@@ -43,7 +43,7 @@ pub enum PolicyKind {
 }
 
 /// `[components.forwarder.config]` for `kind = "dtn"`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RouterConfig {
     /// Unicast policy.
@@ -85,11 +85,18 @@ pub struct RouterConfig {
     /// Run as a leaf: send and receive own bundles only, carry nothing for others.
     #[serde(default)]
     pub leaf: bool,
-    /// This node is an internet gateway (a backbone "super node"): its hellos say so,
-    /// and neighbours list it. Until `am-node` detects uplinks and publishes catalog
-    /// records, the operator's say-so (docs/design/super-node-ux.md).
+    /// The operator designates this node an internet gateway (a backbone "super
+    /// node"); its hellos say so. It serves as one only while the backbone driver
+    /// reports a working uplink and a published catalog record; until then its hellos
+    /// also say it is out of service, and neighbours hand it no distant bundles.
     #[serde(default)]
     pub gateway: bool,
+    /// Where this node is, `[latitude, longitude]` in degrees. Gives its region for
+    /// backbone routing (where the backbone delivers to, and the hint on replies); a
+    /// gateway needs it to publish its record. Coarse is enough: the region is about
+    /// 12,400 km².
+    #[serde(default)]
+    pub position: Option<[f64; 2]>,
 }
 
 const fn d_copies() -> u16 {
@@ -149,6 +156,13 @@ impl RouterConfig {
                 "dtn: store_limit must be 1 to {}",
                 router::STORE
             )));
+        }
+        if let Some([lat, lng]) = self.position {
+            if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lng) {
+                return Err(HostError::Config(
+                    "dtn: position is [latitude, longitude] in degrees".into(),
+                ));
+            }
         }
         if self.copies == 0 || self.fanout_copies == 0 {
             return Err(HostError::Config(

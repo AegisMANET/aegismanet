@@ -28,6 +28,7 @@ pub mod config;
 pub mod driver;
 pub mod error;
 pub mod forwarder;
+pub mod gateway;
 pub mod identity;
 pub mod message;
 pub mod node;

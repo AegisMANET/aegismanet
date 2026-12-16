@@ -739,7 +739,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             }
             let mut out = *m;
             out.hops = out.hops.saturating_add(1);
-            out.backboned |= env.carrier == CarrierClass::Internet;
+            out.backboned |= self.policy.backbone_hop(peer, env.carrier);
             if m.copies != UNLIMITED_COPIES {
                 out.copies = if give == 0 { 1 } else { give };
             }

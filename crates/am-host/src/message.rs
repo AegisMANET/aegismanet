@@ -206,6 +206,12 @@ pub struct Submission {
     pub content_type: String,
     /// Payload text.
     pub body: String,
+    /// Where a node destination is believed to be: an H3 cell (hex) of resolution 3 or
+    /// finer. Lets the router send the message over the internet backbone to that
+    /// region. Without it the router uses the region the recipient last sent from, if
+    /// it knows one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
 }
 
 fn default_content_type() -> String {
@@ -387,6 +393,7 @@ mod tests {
             protection: Protection::Signed,
             content_type: default_content_type(),
             body: body.into(),
+            region: None,
         }
     }
 

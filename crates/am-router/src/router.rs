@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use am_crypto::NodeKey;
 use am_host::caps::{CarrierClass as HostCarrier, InterfaceKind};
 use am_host::forwarder::{Action, Forwarder, ForwarderCtx, ForwarderInput, LinkView};
+use am_host::gateway::GatewayDirectory;
 use am_host::message::{
     Destination, Flow, Lifecycle, MessageClass as HostClass, MessageId, MessageRecord,
     Protection as HostProtection, Submission,
@@ -27,7 +28,9 @@ use am_host::profile::MeshMode as HostMode;
 use am_host::{util, HostError, LinkId};
 use am_types::{CarrierClass, MeshMode, MessageClass, NodeId, Priority, Protection, Timestamp};
 use dtn_core::bloom::Summary;
-use dtn_core::policy::{Epidemic, SprayAndWait};
+use dtn_core::policy::{
+    Backbone, BackboneGossip, BackboneParams, Epidemic, ExitRoute, SprayAndWait,
+};
 use dtn_core::{
     Auth, BundleId, BundleMeta, Ctx, Engine, Forward, ForwardingPolicy, LinkProfile, Originate,
     Received, RegProfile, Tombstone, UNLIMITED_COPIES,
@@ -60,8 +63,13 @@ const GATEWAY_FORGET_MS: u64 = 24 * 3_600_000;
 const GATEWAYS_KEPT: usize = 64;
 const FRAG_TTL_MS: u64 = 30_000;
 const UNKNOWN_TOMBSTONE_MS: u64 = 7 * 24 * 3_600_000;
+/// Most regions with exits (from the backbone driver's catalog).
+const EXITS: usize = 64;
+/// Most nodes whose last region is remembered (for replies over the backbone).
+const REGIONS_KEPT: usize = 4096;
 
-type Eng = Engine<HostPolicy, STORE, PEERS>;
+type Policy = Backbone<HostPolicy, PEERS, EXITS>;
+type Eng = Engine<Policy, STORE, PEERS>;
 
 /// The unicast policies the router offers. Their gossip is empty, so hellos carry none.
 #[derive(Debug, Clone, Copy)]
@@ -141,6 +149,8 @@ struct Flight {
 #[derive(Debug, Clone, Copy)]
 struct HeardGateway {
     carrier: CarrierClass,
+    /// Its last hello did not say it is out of service.
+    serving: bool,
     first_heard_ms: u64,
     last_heard_ms: u64,
 }
@@ -208,6 +218,14 @@ pub struct Router {
     tomb_sigs: HashMap<BundleId, WireTombstone>,
     /// Neighbours heard claiming to be internet gateways, by node.
     gateways: BTreeMap<NodeId, HeardGateway>,
+    /// This node's region (H3 resolution 3), from the configured position.
+    region: Option<u64>,
+    /// The backbone driver says the uplink works and the record is published.
+    serving: bool,
+    /// Exits last handed to the policy.
+    exits: Vec<ExitRoute>,
+    /// The region each node last sent from, and when (from signed origin hints).
+    regions: HashMap<NodeId, (u64, u64)>,
     channels: Vec<(String, u32)>,
     stats: Counters,
     frag_msg: u32,
@@ -346,6 +364,8 @@ const fn rank(i: InterfaceKind) -> u8 {
         InterfaceKind::Ethernet => 0,
         InterfaceKind::Wifi => 1,
         InterfaceKind::Simulated | InterfaceKind::Other => 2,
+        // Last: a peer that is also a radio or LAN neighbour is reached that way.
+        InterfaceKind::Backbone => 5,
         InterfaceKind::Ble => 3,
         InterfaceKind::AttachedRadio => 4,
     }
@@ -394,8 +414,8 @@ fn meta_of(w: &WireBundle, p: &Payload) -> Option<BundleMeta> {
         hops: w.hops,
         hop_limit: w.hop_limit,
         auth: Auth::Signed,
-        region: None,
-        backboned: false,
+        region: w.region,
+        backboned: w.backboned,
     })
 }
 
@@ -433,6 +453,13 @@ impl Router {
             PolicyKind::Epidemic => HostPolicy::Epidemic(Epidemic),
             PolicyKind::SprayAndWait => HostPolicy::Spray(SprayAndWait { copies: cfg.copies }),
         };
+        let region = cfg.position.and_then(|[lat, lng]| {
+            am_geo::Cell::from_lat_lng(lat, lng, am_geo::Cell::REGION_RES)
+                .ok()
+                .map(am_geo::Cell::to_u64)
+        });
+        let mut policy = Backbone::new(policy, BackboneParams::default());
+        policy.set_backbone(region, false);
         let mut engine = Box::new(Eng::new(me, RegProfile::default(), policy));
         engine.set_store_limit(cfg.store_limit, ts(now));
         engine.set_credentialed(cfg.credentialed);
@@ -465,6 +492,10 @@ impl Router {
             contacts: BTreeMap::new(),
             tomb_sigs: HashMap::new(),
             gateways: BTreeMap::new(),
+            region,
+            serving: false,
+            exits: Vec::new(),
+            regions: HashMap::new(),
             channels,
             stats: Counters::default(),
             frag_msg: 0,
@@ -600,6 +631,18 @@ impl Router {
         if *self.engine.reg() != reg {
             self.engine.set_reg(reg);
         }
+        if self.share_gateway(ctx.gateway, reg.amateur_licensed) {
+            // Neighbours learn at once that this node started or stopped serving.
+            let open: Vec<_> = self
+                .contacts
+                .iter()
+                .filter(|(_, c)| c.hello_rcvd_ms.is_some())
+                .map(|(k, _)| *k)
+                .collect();
+            for key in open {
+                self.send_refresh(key, now, out);
+            }
+        }
         for l in ctx.links {
             self.ensure_link(l);
         }
@@ -612,6 +655,46 @@ impl Router {
         for id in gone {
             self.link_down(&id, now, out);
         }
+    }
+
+    /// Tell the backbone driver what the router knows about this node's gateway role,
+    /// and take what the driver knows: whether it serves, and the exits per region.
+    /// True if this node started or stopped serving.
+    fn share_gateway(&mut self, dir: &GatewayDirectory, amateur: bool) -> bool {
+        let (serving, exits) = {
+            let Ok(mut g) = dir.lock() else {
+                return false;
+            };
+            g.designated = self.cfg.gateway;
+            g.position = self.cfg.position;
+            // am_catalog::Egress: licence-free always; amateur when licensed.
+            g.egress = 1 | if amateur { 2 } else { 0 };
+            let serving = self.cfg.gateway && g.driver && g.serving;
+            let exits = if serving {
+                g.exits
+                    .iter()
+                    .map(|e| ExitRoute {
+                        region: e.region,
+                        sealed: e.sealed.map(|n| n.map(NodeId)),
+                        open: e.open.map(|n| n.map(NodeId)),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (serving, exits)
+        };
+        if exits != self.exits {
+            self.engine.policy_mut().set_exits(&exits);
+            self.exits = exits;
+        }
+        if serving == self.serving {
+            return false;
+        }
+        self.serving = serving;
+        tracing::info!(serving, "backbone gateway role");
+        self.engine.policy_mut().set_backbone(self.region, serving);
+        true
     }
 
     fn ensure_link(&mut self, l: &LinkView) {
@@ -686,7 +769,8 @@ impl Router {
         self.send(link, EVERYONE, body, None, out);
     }
 
-    fn hello_to_wire(&self, h: &dtn_core::Hello<()>) -> WireHello {
+    fn hello_to_wire(&self, h: &dtn_core::Hello<BackboneGossip<()>>) -> WireHello {
+        let (p, gateway) = h.gossip.as_ref().map_or((0.0, false), |g| (g.p, g.gateway));
         WireHello {
             session: self.session,
             refresh: h.refresh,
@@ -695,6 +779,10 @@ impl Router {
             bridge: h.reg.bridge,
             emergency: h.reg.mode == MeshMode::Emergency,
             gateway: self.cfg.gateway,
+            out_of_service: self.cfg.gateway && !gateway,
+            // Quantised; the cast saturates.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            backbone_p: (p.clamp(0.0, 1.0) * 255.0).round() as u8,
             summary: h.knows.as_bytes().to_vec(),
             channels: h.channels.to_vec(),
             tombstones: h
@@ -990,7 +1078,7 @@ impl Router {
         now: u64,
         out: &mut Vec<Action>,
     ) {
-        self.note_gateway(peer, carrier, wh.gateway, now);
+        self.note_gateway(peer, carrier, wh.gateway, !wh.out_of_service, now);
         let key = (peer, carrier);
         let reopen = match self.contacts.get(&key) {
             None => true,
@@ -1043,7 +1131,11 @@ impl Router {
                 },
             },
             knows: Summary::from_bytes(&wh.summary).unwrap_or_default(),
-            gossip: None,
+            gossip: Some(BackboneGossip {
+                inner: None,
+                p: f32::from(wh.backbone_p) / 255.0,
+                gateway: wh.gateway && !wh.out_of_service,
+            }),
             refresh: wh.refresh,
             decl: None,
             leaf: wh.leaf,
@@ -1102,6 +1194,9 @@ impl Router {
                 if let Some(c) = self.contacts.get_mut(&(peer, carrier)) {
                     c.received += 1;
                 }
+                if let Some(r) = w.from_region {
+                    self.learn_region(meta.id.src, r, meta.created.0);
+                }
                 let r = self.engine.receive(peer, meta, ts(now));
                 let held_now = self.engine.store().get(&meta.id).copied();
                 let keep = |s: &mut Self, p: Payload| {
@@ -1110,6 +1205,7 @@ impl Router {
                         w.tier = m.tier as u8;
                         w.copies = m.copies;
                         w.hops = m.hops;
+                        w.backboned = m.backboned;
                         s.hold(m.id, w, p, now);
                     }
                 };
@@ -1252,6 +1348,54 @@ impl Router {
         })
     }
 
+    /// The region hint for a new bundle: the sender's, for a node destination, or the
+    /// region that node last sent from.
+    fn region_for(
+        &self,
+        dst: dtn_core::Destination,
+        given: Option<&str>,
+    ) -> Result<Option<u64>, String> {
+        let Some(node) = dst.node() else {
+            return Ok(None);
+        };
+        if let Some(s) = given {
+            let c =
+                am_geo::Cell::parse(s.trim()).map_err(|_| format!("'{s}' is not an H3 cell"))?;
+            let r = c.parent(am_geo::Cell::REGION_RES).ok_or_else(|| {
+                format!(
+                    "region '{s}' is coarser than resolution {}",
+                    am_geo::Cell::REGION_RES
+                )
+            })?;
+            return Ok(Some(r.to_u64()));
+        }
+        Ok(self.regions.get(&node).map(|(r, _)| *r))
+    }
+
+    /// Remember the region `node` sent from, if this is the newest word of it.
+    fn learn_region(&mut self, node: NodeId, region: u64, at: u64) {
+        if node == self.me
+            || am_geo::Cell::from_u64(region).map(am_geo::Cell::resolution)
+                != Ok(am_geo::Cell::REGION_RES)
+        {
+            return;
+        }
+        if self.regions.get(&node).is_some_and(|(_, t)| *t >= at) {
+            return;
+        }
+        if self.regions.len() >= REGIONS_KEPT && !self.regions.contains_key(&node) {
+            if let Some(old) = self
+                .regions
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(n, _)| *n)
+            {
+                self.regions.remove(&old);
+            }
+        }
+        self.regions.insert(node, (region, at));
+    }
+
     fn submit(&mut self, ctx: &ForwarderCtx<'_>, rec: &MessageRecord, now: u64) -> Vec<Action> {
         if rec.is_for_node(ctx.local_node) {
             return vec![Action::SetState {
@@ -1283,6 +1427,10 @@ impl Router {
             HostProtection::Encrypted => Protection::EndToEnd,
         };
         let size = u32::try_from(m.body.len()).unwrap_or(u32::MAX);
+        let region = match self.region_for(dst, m.region.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return refuse(e),
+        };
         let meta = match self.engine.originate_with(
             dst,
             class,
@@ -1293,7 +1441,7 @@ impl Router {
             Originate {
                 hop_limit,
                 copies,
-                region: None,
+                region,
             },
             ts(rec.created_ms),
         ) {
@@ -1318,10 +1466,15 @@ impl Router {
             lifetime_ms: meta.lifetime_ms,
             hop_limit: meta.hop_limit,
             payload: serde_json::to_vec(&payload).unwrap_or_default(),
+            region: meta.region,
+            // Only unicast senders say where they are: a reply needs it, a group
+            // message does not.
+            from_region: if fanout { None } else { self.region },
             sig: [0; 64],
             tier: meta.tier as u8,
             copies: meta.copies,
             hops: 0,
+            backboned: false,
         };
         w.sign(&self.key);
         self.hold(meta.id, w, payload, now);
@@ -1417,7 +1570,14 @@ impl Router {
 
     /// Remember (or forget) a neighbour by what its latest hello says about being a
     /// gateway. A neighbour that stops saying so is dropped at once.
-    fn note_gateway(&mut self, peer: NodeId, carrier: CarrierClass, says: bool, now: u64) {
+    fn note_gateway(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        says: bool,
+        serving: bool,
+        now: u64,
+    ) {
         if !says {
             self.gateways.remove(&peer);
             return;
@@ -1425,6 +1585,10 @@ impl Router {
         if let Some(g) = self.gateways.get_mut(&peer) {
             g.last_heard_ms = now;
             g.carrier = carrier;
+            if g.serving != serving {
+                tracing::info!(peer = %hex(peer), serving, "internet gateway changed service");
+                g.serving = serving;
+            }
             return;
         }
         if self.gateways.len() >= GATEWAYS_KEPT {
@@ -1442,6 +1606,7 @@ impl Router {
             peer,
             HeardGateway {
                 carrier,
+                serving,
                 first_heard_ms: now,
                 last_heard_ms: now,
             },
@@ -1459,7 +1624,15 @@ impl Router {
                 continue;
             }
             let link = c.link.clone();
-            if !self.links.get(&link).is_some_and(|l| l.may_transmit) {
+            let Some(l) = self.links.get(&link) else {
+                continue;
+            };
+            // A backbone link carries bundles only between two serving gateways, and
+            // then only what the policy sends to exits: never local traffic.
+            if !l.may_transmit
+                || (l.interface == InterfaceKind::Backbone
+                    && !(self.serving && self.gateways.get(&key.0).is_some_and(|g| g.serving)))
+            {
                 continue;
             }
             let Some(offer) = self.engine.next_for(key.0, key.1, ts(now)) else {
@@ -1476,6 +1649,7 @@ impl Router {
             w.tier = offer.meta.tier as u8;
             w.copies = offer.meta.copies;
             w.hops = offer.meta.hops;
+            w.backboned = offer.meta.backboned;
             // The host checks every frame against the link's envelope and the policy;
             // the record's id is blank so the host leaves lifecycle to the router.
             let mut admit = record(&h.payload, id.src, Flow::Outbound, now);
@@ -1706,12 +1880,32 @@ impl Forwarder for Router {
                     "peer": hex(*peer),
                     "carrier": carrier_name(g.carrier),
                     "in_contact": self.contacts.keys().any(|(p, _)| p == peer),
+                    "serving": g.serving,
                     "first_heard_s": secs(g.first_heard_ms),
                     "last_heard_s": secs(g.last_heard_ms),
                     "verified": false,
                 })
             })
             .collect();
+        let backbone = {
+            let g = ctx.gateway.lock().map(|g| g.clone()).unwrap_or_default();
+            json!({
+                "region": self.region.map(|r| format!("{r:x}")),
+                "designated": self.cfg.gateway,
+                "serving": self.serving,
+                "driver": g.driver,
+                "detail": g.detail,
+                "reach": g.reach,
+                "predictability": self.engine.policy().predictability(),
+                "catalog": g.catalog,
+                "exits": self.exits.iter().map(|e| json!({
+                    "region": format!("{:x}", e.region),
+                    "sealed": e.sealed.iter().flatten().map(|n| hex(*n)).collect::<Vec<_>>(),
+                    "open": e.open.iter().flatten().map(|n| hex(*n)).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+                "known_regions": self.regions.len(),
+            })
+        };
         let police = self.engine.police_stats();
         let (mode, _) = self.engine.mode(ts(now));
         json!({
@@ -1730,6 +1924,7 @@ impl Forwarder for Router {
             "contacts": contacts,
             "gateway": self.cfg.gateway,
             "gateways": gateways,
+            "backbone": backbone,
             "links": links,
             "channels": self.channels.iter().map(|(n, id)| json!({ "name": n, "id": format!("{id:08x}") })).collect::<Vec<_>>(),
             "tombstones": tombstones,

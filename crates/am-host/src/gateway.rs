@@ -1,0 +1,68 @@
+//! What the backbone driver and the router share about this node's gateway role (see
+//! `docs/design/backbone-super-nodes.md` and `backbone-transport.md` in aegis-docs).
+//!
+//! The router owns the node's routing facts (whether the operator designated it a
+//! gateway, where it is, which radio egress it has) and the driver owns the backbone
+//! (whether the uplink works and the record is published, the catalog, the exits it
+//! chose per region). Each writes its part; the other reads it on its next tick.
+
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+
+/// Exit gateways for one region, by node id (the first 16 bytes of the gateway key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ExitView {
+    /// Region (H3 resolution-3 cell index).
+    pub region: u64,
+    /// Exits for end-to-end encrypted bundles (licence-free egress).
+    pub sealed: [Option<[u8; 16]>; 2],
+    /// Exits for every other bundle.
+    pub open: [Option<[u8; 16]>; 2],
+}
+
+/// One gateway from the catalog, for display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GatewayView {
+    /// Gateway key, hex.
+    pub key: String,
+    /// Home cell (resolution 5), hex.
+    pub home: String,
+    /// Regions served, hex.
+    pub regions: Vec<String>,
+    /// Reach byte.
+    pub reach: u8,
+    /// Credentialed (`gateway.operate`).
+    pub credentialed: bool,
+    /// Connected over the backbone now.
+    pub connected: bool,
+    /// Minutes until the record expires.
+    pub expires_in_min: i64,
+}
+
+/// The shared state.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct GatewayState {
+    /// Router: the operator designated this node a gateway.
+    pub designated: bool,
+    /// Router: the site's position (latitude, longitude), if configured.
+    pub position: Option<[f64; 2]>,
+    /// Router: radio egress (`am_catalog::Egress` bits: 1 licence-free, 2 amateur,
+    /// 4 Mode 2 bridge).
+    pub egress: u8,
+    /// Driver: a backbone driver is running.
+    pub driver: bool,
+    /// Driver: the uplink works and this node's record is published and current.
+    pub serving: bool,
+    /// Driver: why not serving, for the operator.
+    pub detail: String,
+    /// Driver: reach byte from the last check.
+    pub reach: Option<u8>,
+    /// Driver: gateways in the catalog.
+    pub catalog: Vec<GatewayView>,
+    /// Driver: exits per region, from the catalog.
+    pub exits: Vec<ExitView>,
+}
+
+/// The handle both sides hold.
+pub type GatewayDirectory = Arc<Mutex<GatewayState>>;

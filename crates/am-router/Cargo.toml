@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+am-geo = { workspace = true }
 am-host = { workspace = true }
 am-types = { workspace = true, features = ["std", "serde"] }
 am-crypto = { workspace = true, features = ["std", "suite-default"] }

@@ -56,6 +56,7 @@ async fn udp_peers_exchange_messages() {
         protection: Protection::Signed,
         content_type: "text/plain".into(),
         body: "over udp".into(),
+        region: None,
     };
     a.submit(&Principal::user("ana"), sub, None).unwrap();
     let got = tokio::time::timeout(Duration::from_secs(3), async {
@@ -81,6 +82,7 @@ fn chat(body: &str) -> Submission {
         protection: Protection::Signed,
         content_type: "text/plain".into(),
         body: body.into(),
+        region: None,
     }
 }
 

@@ -160,8 +160,12 @@ dependencies = [
  "am-backbone",
  "am-ble",
  "am-catalog",
+ "am-geo",
  "am-host",
  "am-leaf",
+ "am-router",
+ "am-types",
+ "ed25519-dalek",
  "if-addrs",
  "serde",
  "serde_json",
@@ -262,6 +266,7 @@ name = "am-router"
 version = "0.1.0"
 dependencies = [
  "am-crypto",
+ "am-geo",
  "am-host",
  "am-types",
  "dtn-core",

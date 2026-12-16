@@ -416,6 +416,7 @@ async fn a_message_for_the_phone_reaches_it_through_the_node_it_is_on() {
                 protection: Protection::Signed,
                 content_type: "text/plain".into(),
                 body: "we are at the north gate".into(),
+                region: None,
             },
             Some("Luis".into()),
         )

@@ -144,6 +144,7 @@ struct DriverInstance {
 }
 
 struct Inner {
+    gateway: crate::gateway::GatewayDirectory,
     node_id: String,
     node_secret: crate::driver::NodeSecret,
     registry: Registry,
@@ -232,6 +233,7 @@ impl Node {
         let drivers = cfg.drivers.clone();
         let node = Self {
             inner: Arc::new(Inner {
+                gateway: crate::gateway::GatewayDirectory::default(),
                 node_id,
                 node_secret,
                 registry,
@@ -593,6 +595,7 @@ impl Node {
             links: &links,
             profile: &profile,
             now_ms: util::now_ms(),
+            gateway: &self.inner.gateway,
         };
         let mut fwd = self.inner.forwarder.lock().expect("lock");
         f(fwd.as_mut(), &ctx)
@@ -638,6 +641,12 @@ impl Node {
     #[must_use]
     pub fn forwarder_status(&self) -> serde_json::Value {
         self.with_forwarder(|f, ctx| f.status(ctx))
+    }
+
+    /// What the router and the backbone driver share about this node's gateway role.
+    #[must_use]
+    pub fn gateway(&self) -> crate::gateway::GatewayDirectory {
+        self.inner.gateway.clone()
     }
 
     fn apply(&self, actions: Vec<Action>) {
@@ -1151,6 +1160,7 @@ impl Node {
                         cancel: cancel.clone(),
                         node_id: util::unhex::<16>(&self.inner.node_id).unwrap_or_default(),
                         node_secret: self.inner.node_secret.clone(),
+                        gateway: self.inner.gateway.clone(),
                     };
                     inst.status = match driver.start(ctx) {
                         Ok(()) => {

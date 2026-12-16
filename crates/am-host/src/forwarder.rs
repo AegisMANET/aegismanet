@@ -37,6 +37,8 @@ pub struct ForwarderCtx<'a> {
     pub profile: &'a ModeProfile,
     /// Now, ms since the Unix epoch.
     pub now_ms: u64,
+    /// What this node's backbone driver and router share about its gateway role.
+    pub gateway: &'a crate::gateway::GatewayDirectory,
 }
 
 /// Inputs to a forwarder.

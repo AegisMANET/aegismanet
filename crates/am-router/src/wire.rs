@@ -9,20 +9,28 @@
 //! | Kind | Body |
 //! | --- | --- |
 //! | `Ident` | public key (32), session (4): "I am here and have no open contact with you" |
-//! | `Hello` | session, flags (refresh, leaf, amateur, bridge, emergency, gateway), Bloom summary of held and delivered bundles, channels, signed tombstones |
-//! | `Bundle` | the signed part (originator key, sequence, destination, class, tier, protection, creation, lifetime, hop limit, payload), its Ed25519 signature, then the fields relays change (tier, copies, hops) |
+//! | `Hello` | session, flags (refresh, leaf, amateur, bridge, emergency, gateway, out of service), Bloom summary of held and delivered bundles, channels, signed tombstones, backbone predictability |
+//! | `Bundle` | the signed part (originator key, sequence, destination, class, tier, protection, creation, lifetime, hop limit, payload, region hints), its Ed25519 signature, then the fields relays change (tier, copies, hops, crossed the backbone) |
 //! | `Ack` | bundle id and what the receiver did with it |
 //! | `Frag` | message number, index, count, piece |
 //!
 //! This is the router's own framing until `am-wire` defines the mesh-wide bundle
 //! format; the version byte lets the two coexist.
+//!
+//! Version 2 added the backbone fields: a hello ends with the sender's backbone
+//! predictability, and a bundle ends with a flag byte (crossed the backbone, has a
+//! destination region, has an origin region) and the regions present. The regions are
+//! signed; a bundle without them is signed exactly as in version 1, and version 1
+//! frames (and bundles saved by a version 1 router) still decode.
 
 use am_crypto::{PUBLIC_LEN, SIGNATURE_LEN};
 
 /// Frame magic.
 pub const MAGIC: [u8; 2] = *b"AR";
 /// Wire version.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
+/// Oldest wire version still read.
+pub const MIN_VERSION: u8 = 1;
 /// Header length.
 pub const HEADER: usize = 2 + 1 + 1 + 16 + 16;
 /// `Frag` body header length.
@@ -39,6 +47,11 @@ const K_ACK: u8 = 4;
 const K_FRAG: u8 = 5;
 
 const BUNDLE_CONTEXT: &[u8] = b"aegismanet bundle v1";
+const BUNDLE_CONTEXT_V2: &[u8] = b"aegismanet bundle v2";
+
+const B_BACKBONED: u8 = 1;
+const B_REGION: u8 = 2;
+const B_FROM_REGION: u8 = 4;
 const TOMB_CONTEXT: &[u8] = b"aegismanet cancel v1";
 
 /// A decoded frame.
@@ -150,6 +163,11 @@ pub struct WireHello {
     /// Sender says it is an internet gateway (a backbone "super node"). Unverified: a
     /// claim until gateway credentials are exchanged over radio.
     pub gateway: bool,
+    /// A designated gateway that is not serving now (no uplink, or no published
+    /// record): neighbours list it but do not hand it distant bundles.
+    pub out_of_service: bool,
+    /// The sender's backbone predictability, 0 to 255 for 0 to 1 (gateways send 255).
+    pub backbone_p: u8,
     /// Bloom summary bytes.
     pub summary: Vec<u8>,
     /// Channels the sender subscribes to.
@@ -231,6 +249,10 @@ pub struct WireBundle {
     pub hop_limit: u8,
     /// Payload.
     pub payload: Vec<u8>,
+    /// Region hint: the H3 resolution-3 cell where the destination is believed to be.
+    pub region: Option<u64>,
+    /// The originator's own region when it sent the bundle, so a reply can find it.
+    pub from_region: Option<u64>,
     /// Originator's signature over the fields above.
     pub sig: [u8; SIGNATURE_LEN],
     /// Current tier (relays may lower it, never raise it above `orig_tier`).
@@ -239,6 +261,8 @@ pub struct WireBundle {
     pub copies: u16,
     /// Hops travelled.
     pub hops: u8,
+    /// Crossed the backbone (set by the gateway that sent it over; never cleared).
+    pub backboned: bool,
 }
 
 impl WireBundle {
@@ -273,11 +297,18 @@ impl WireBundle {
         w.extend_from_slice(&self.payload);
     }
 
-    /// Bytes the originator signs.
+    /// Bytes the originator signs. Without region hints, the version 1 bytes.
     #[must_use]
     pub fn signed_bytes(&self) -> Vec<u8> {
-        let mut w = BUNDLE_CONTEXT.to_vec();
+        if self.region.is_none() && self.from_region.is_none() {
+            let mut w = BUNDLE_CONTEXT.to_vec();
+            self.put_signed(&mut w);
+            return w;
+        }
+        let mut w = BUNDLE_CONTEXT_V2.to_vec();
         self.put_signed(&mut w);
+        w.extend_from_slice(&self.region.unwrap_or(0).to_be_bytes());
+        w.extend_from_slice(&self.from_region.unwrap_or(0).to_be_bytes());
         w
     }
 
@@ -301,6 +332,20 @@ impl WireBundle {
         w.push(self.tier);
         w.extend_from_slice(&self.copies.to_be_bytes());
         w.push(self.hops);
+        let mut flags = 0;
+        for (on, bit) in [
+            (self.backboned, B_BACKBONED),
+            (self.region.is_some(), B_REGION),
+            (self.from_region.is_some(), B_FROM_REGION),
+        ] {
+            if on {
+                flags |= bit;
+            }
+        }
+        w.push(flags);
+        for r in [self.region, self.from_region].into_iter().flatten() {
+            w.extend_from_slice(&r.to_be_bytes());
+        }
         w
     }
 
@@ -329,6 +374,23 @@ impl WireBundle {
         let len = r.u32()? as usize;
         let payload = r.take(len)?.to_vec();
         let sig = r.arr::<SIGNATURE_LEN>()?;
+        let tier = r.u8()?;
+        let copies = r.u16()?;
+        let hops = r.u8()?;
+        // Version 1 ends here.
+        let flags = if r.0.is_empty() { 0 } else { r.u8()? };
+        if flags & !(B_BACKBONED | B_REGION | B_FROM_REGION) != 0 {
+            return None;
+        }
+        let mut hint = |bit: u8| -> Option<Option<u64>> {
+            if flags & bit == 0 {
+                return Some(None);
+            }
+            let v = r.u64()?;
+            (v != 0).then_some(Some(v))
+        };
+        let region = hint(B_REGION)?;
+        let from_region = hint(B_FROM_REGION)?;
         Some(Self {
             public,
             seq,
@@ -340,10 +402,13 @@ impl WireBundle {
             lifetime_ms,
             hop_limit,
             payload,
+            region,
+            from_region,
             sig,
-            tier: r.u8()?,
-            copies: r.u16()?,
-            hops: r.u8()?,
+            tier,
+            copies,
+            hops,
+            backboned: flags & B_BACKBONED != 0,
         })
     }
 }
@@ -404,7 +469,8 @@ impl Frame {
                     | u8::from(h.amateur) << 2
                     | u8::from(h.bridge) << 3
                     | u8::from(h.emergency) << 4
-                    | u8::from(h.gateway) << 5;
+                    | u8::from(h.gateway) << 5
+                    | u8::from(h.out_of_service) << 6;
                 w.push(flags);
                 w.extend_from_slice(&u16::try_from(h.summary.len()).unwrap_or(0).to_be_bytes());
                 w.extend_from_slice(&h.summary);
@@ -419,6 +485,7 @@ impl Frame {
                     w.extend_from_slice(&t.expires_ms.to_be_bytes());
                     w.extend_from_slice(&t.sig);
                 }
+                w.push(h.backbone_p);
             }
             Body::Bundle(b) => w.extend_from_slice(&b.encode()),
             Body::Ack { src, seq, status } => {
@@ -445,7 +512,7 @@ impl Frame {
     #[must_use]
     pub fn decode(b: &[u8]) -> Option<Self> {
         let mut r = Reader(b);
-        if r.arr::<2>()? != MAGIC || r.u8()? != VERSION {
+        if r.arr::<2>()? != MAGIC || !(MIN_VERSION..=VERSION).contains(&r.u8()?) {
             return None;
         }
         let kind = r.u8()?;
@@ -474,6 +541,7 @@ impl Frame {
                         })
                     })
                     .collect::<Option<Vec<_>>>()?;
+                let backbone_p = if r.0.is_empty() { 0 } else { r.u8()? };
                 Body::Hello(WireHello {
                     session,
                     refresh: flags & 1 != 0,
@@ -482,6 +550,8 @@ impl Frame {
                     bridge: flags & 8 != 0,
                     emergency: flags & 16 != 0,
                     gateway: flags & 32 != 0,
+                    out_of_service: flags & 64 != 0,
+                    backbone_p,
                     summary,
                     channels,
                     tombstones,
@@ -627,10 +697,13 @@ mod tests {
             lifetime_ms: 3_600_000,
             hop_limit: 0,
             payload: payload.to_vec(),
+            region: None,
+            from_region: None,
             sig: [0; 64],
             tier: 2,
             copies: 32,
             hops: 0,
+            backboned: false,
         };
         b.sign(key);
         b
@@ -664,6 +737,51 @@ mod tests {
     }
 
     #[test]
+    fn region_hints_are_signed_and_version_1_still_reads() {
+        let key = am_crypto::NodeKey::from_seed(&[5; 32]);
+        let v1 = bundle(&key, b"old");
+        // A version 1 bundle: no trailer at all.
+        let mut old = v1.encode();
+        old.pop();
+        let back = WireBundle::decode(&old).unwrap();
+        assert_eq!(back, v1);
+        assert!(back.verify());
+        let mut b = bundle(&key, b"new");
+        b.region = Some(0x0831_aa5f_ffff_ffff);
+        b.from_region = Some(0x0831_ab5f_ffff_ffff);
+        b.sign(&key);
+        b.backboned = true;
+        let f = Frame {
+            from: key.node_id(),
+            to: EVERYONE,
+            body: Body::Bundle(Box::new(b.clone())),
+        };
+        assert_eq!(Frame::decode(&f.encode()), Some(f));
+        // Crossing the backbone does not touch the signature; moving the hint does.
+        assert!(b.verify());
+        let mut t = b.clone();
+        t.region = Some(1);
+        assert!(!t.verify());
+        let mut t = b;
+        t.from_region = None;
+        assert!(!t.verify());
+        // A version 1 frame (version byte 1, hello without predictability) still reads.
+        let h = Frame {
+            from: key.node_id(),
+            to: EVERYONE,
+            body: Body::Hello(WireHello {
+                session: 1,
+                summary: vec![1; 8],
+                ..WireHello::default()
+            }),
+        };
+        let mut e = h.encode();
+        e[2] = 1;
+        e.pop();
+        assert_eq!(Frame::decode(&e), Some(h));
+    }
+
+    #[test]
     fn hello_round_trip() {
         let key = am_crypto::NodeKey::from_seed(&[2; 32]);
         let sig = key.sign(&WireTombstone::signed_bytes(&key.public(), 3, 99));
@@ -683,6 +801,8 @@ mod tests {
                 refresh: true,
                 emergency: true,
                 gateway: true,
+                out_of_service: true,
+                backbone_p: 200,
                 summary: vec![0xa5; 64],
                 channels: vec![1, 2, 3],
                 tombstones: vec![t],

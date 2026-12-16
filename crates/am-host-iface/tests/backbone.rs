@@ -71,6 +71,7 @@ async fn gateways_exchange_messages_over_the_backbone() {
         protection: Protection::Signed,
         content_type: "text/plain".into(),
         body: "over the backbone".into(),
+        region: None,
     };
     a.submit(&Principal::user("ana"), sub, None).unwrap();
     let got = tokio::time::timeout(Duration::from_secs(10), async {

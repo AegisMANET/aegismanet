@@ -393,3 +393,28 @@ fn reachable_exits_rank_first() {
     let keys: Vec<_> = ex.iter().map(|e| e.record.key).collect();
     assert_eq!(keys, vec![pk(3), pk(2), pk(1)]);
 }
+
+#[test]
+fn sync_messages_round_trip() {
+    use crate::sync::{Message, Payload, Range};
+    let m = Message {
+        ranges: vec![
+            Range {
+                upper: Some(pk(3)),
+                payload: Payload::Items(vec![(pk(1), 5), (pk(2), 9)]),
+            },
+            Range {
+                upper: Some(pk(4)),
+                payload: Payload::Fingerprint([7; 16]),
+            },
+            Range {
+                upper: None,
+                payload: Payload::Skip,
+            },
+        ],
+        want: vec![pk(8)],
+    };
+    let b = m.encode();
+    assert_eq!(Message::decode(&b), Ok(m));
+    assert!(Message::decode(&b[..b.len() - 1]).is_err());
+}

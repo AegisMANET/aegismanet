@@ -124,6 +124,14 @@ pub trait ForwardingPolicy {
     ) {
     }
 
+    /// Whether a copy sent to `peer` over `carrier` crosses the backbone (and is marked
+    /// [`BundleMeta::backboned`](crate::bundle::BundleMeta::backboned)). By default any
+    /// internet link; backbone routing narrows it to gateway-to-gateway links, so an IP
+    /// LAN between radio nodes is an ordinary link.
+    fn backbone_hop(&self, _peer: NodeId, carrier: CarrierClass) -> bool {
+        carrier == CarrierClass::Internet
+    }
+
     /// Should `peer` get a copy of `meta`? Called only for admissible bundles the peer
     /// does not already hold and is not the destination of.
     fn decide(&self, meta: &BundleMeta, ctx: &Ctx<'_>) -> Forward;
