@@ -2,15 +2,50 @@
 
 [graph]
 all-features = true
+# The platforms we build for. WebAssembly is not one of them, so its dependencies (some
+# under the Unlicense, through iroh-relay) are left out of the checks.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "armv7-unknown-linux-gnueabihf",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "aarch64-linux-android",
+    "armv7-linux-androideabi",
+    "aarch64-apple-ios",
+    "aarch64-apple-ios-sim",
+    "thumbv7em-none-eabihf",
+    "thumbv8m.main-none-eabihf",
+]
 
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # chrono is unmaintained (no known vulnerability). It reaches us only through iroh's
+    # netwatch, for interface timestamps. Approved with iroh, 2026-12-16; drop when
+    # netwatch moves off it.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained only; via iroh/netwatch" },
+]
 
 [licenses]
 version = 2
 # MPL-2.0 is file-level copyleft; approved 2026-12-10 for serialport (via tokio-serial).
-allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "MPL-2.0"]
+# Zlib, BSD-2-Clause and CDLA-Permissive-2.0 (permissive) approved by Martin 2026-12-16
+# for iroh's dependencies (slotmap, foldhash, spez; webpki-roots, the Mozilla CA list).
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "Zlib",
+]
 confidence-threshold = 0.9
 # Blue Oak Model License 1.0.0 (permissive, no copyleft) for minicbor only, which
 # am-leaf uses for CBOR. Approved by Martin, 2026-12-14. Its notice condition is met
