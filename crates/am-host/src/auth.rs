@@ -223,17 +223,6 @@ impl TokenFileAuth {
     }
 }
 
-/// A full name as stored: trimmed, at most 100 characters, no control characters.
-fn clean_full_name(s: &str) -> Result<String, HostError> {
-    let s = s.trim();
-    if s.chars().count() > 100 || s.chars().any(char::is_control) {
-        return Err(HostError::Refused(
-            "a full name is at most 100 characters, on one line".into(),
-        ));
-    }
-    Ok(s.to_string())
-}
-
 /// Write a file readable only by its owner where the platform supports it.
 pub(crate) fn write_private(path: &Path, text: &str) -> Result<(), HostError> {
     let tmp = path.with_extension("tmp");
@@ -293,7 +282,7 @@ impl Authenticator for TokenFileAuth {
             }
             users.push(UserEntry {
                 name: user.name,
-                full_name: clean_full_name(&user.full_name)?,
+                full_name: crate::directory::clean_full_name(&user.full_name)?,
                 token: token.clone(),
                 admin: user.admin,
                 responder: user.responder,
@@ -313,7 +302,7 @@ impl Authenticator for TokenFileAuth {
                 .iter_mut()
                 .find(|u| u.name == user.name)
                 .ok_or_else(|| HostError::NotFound(format!("user {}", user.name)))?;
-            entry.full_name = clean_full_name(&user.full_name)?;
+            entry.full_name = crate::directory::clean_full_name(&user.full_name)?;
             entry.admin = user.admin;
             entry.responder = user.responder;
         }

@@ -167,6 +167,36 @@ struct Inner {
     cancel: CancellationToken,
 }
 
+/// A person to create at the desk ([`Node::create_person`]).
+pub struct NewPerson<'a> {
+    /// Full name, for people to read; may be empty.
+    pub full_name: &'a str,
+    /// The handle's name part (`janesmith`).
+    pub name: &'a str,
+    /// Archive password.
+    pub password: &'a str,
+    /// Also require the recovery card to open the archive.
+    pub card_factor: bool,
+    /// The person's choice to be listed in the directory.
+    pub list_in_directory: bool,
+}
+
+/// A person created at the desk: what to hand them.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CreatedPerson {
+    /// `name-NNNNNN@user.aegis.mesh`.
+    pub address: String,
+    /// Identity fingerprint.
+    pub fingerprint: String,
+    /// Identity id, 32 hex digits.
+    pub identity_id: String,
+    /// The recovery card's code, to write down and keep apart from the archive.
+    pub recovery_code: String,
+    /// The sealed archive file.
+    #[serde(skip)]
+    pub archive: Vec<u8>,
+}
+
 /// A running node. Cheap to clone.
 #[derive(Clone)]
 pub struct Node {
@@ -343,21 +373,69 @@ impl Node {
         self.inner.directory.clone()
     }
 
-    /// List a signed-in person in the directory, or take them off it: their own choice,
-    /// made at sign-in or later from their profile.
+    /// Record a signed-in person in the directory, listed or not as they chose at
+    /// sign-in.
     pub fn set_listed(&self, person: &crate::persons::PersonRef, listed: bool) {
-        if listed {
-            self.inner
-                .directory
-                .register(crate::directory::DirectoryEntry {
-                    address: person.address.clone(),
-                    fingerprint: person.fingerprint.clone(),
-                    identity_id: person.identity_id.clone(),
-                    seen_min: 0,
-                });
-        } else {
-            self.inner.directory.remove(&person.identity_id);
+        self.inner
+            .directory
+            .record(crate::directory::DirectoryEntry::new(
+                &person.address,
+                &person.fingerprint,
+                &person.identity_id,
+                listed,
+            ));
+    }
+
+    /// Create a person identity at this node's desk, for someone without a phone.
+    /// Seals it into an archive under `req.password` and records the person in the
+    /// directory, listed if they chose. Blocks for the archive's key derivation (about a
+    /// second): call it from a blocking task. The root key is erased when this returns;
+    /// the node keeps only the directory entry.
+    ///
+    /// # Errors
+    /// [`HostError::Refused`] for a name part that cannot make a handle, a full name too
+    /// long, or a password shorter than 8 characters.
+    pub fn create_person(&self, req: &NewPerson<'_>) -> Result<CreatedPerson, HostError> {
+        use crate::am_identity::archive::{self, Contents, KdfParams};
+        let full_name = crate::directory::clean_full_name(req.full_name)?;
+        if req.password.chars().count() < 8 {
+            return Err(HostError::Refused(
+                "the password needs at least 8 characters".into(),
+            ));
         }
+        let now = u32::try_from(util::now_ms() / 60_000).unwrap_or(u32::MAX);
+        let (contents, card) = Contents::create(req.name, now).map_err(|_| {
+            HostError::Refused(
+                "the name part may hold letters a-z, digits, and single '-' or '.' between them"
+                    .into(),
+            )
+        })?;
+        let sealed = archive::seal(
+            &contents,
+            req.password.as_bytes(),
+            req.card_factor,
+            KdfParams::default(),
+        )
+        .map_err(|e| HostError::Refused(format!("archive: {e}")))?;
+        let doc = &contents.identity;
+        let id = doc.identity_id();
+        let created = CreatedPerson {
+            address: doc.handle().address(),
+            fingerprint: crate::am_identity::fingerprint(&id),
+            identity_id: util::hex(&id.0),
+            recovery_code: card.code().to_string(),
+            archive: sealed,
+        };
+        let mut entry = crate::directory::DirectoryEntry::new(
+            &created.address,
+            &created.fingerprint,
+            &created.identity_id,
+            req.list_in_directory,
+        );
+        entry.full_name = full_name;
+        self.inner.directory.record(entry);
+        tracing::info!(person = %doc.handle(), "person created at the desk");
+        Ok(created)
     }
 
     /// The authenticator in use.
