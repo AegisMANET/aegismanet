@@ -1,6 +1,7 @@
 name: Packages
 
 # Optional: builds the am-node installers (.deb, .dmg, .msix). Not part of normal CI.
+# On v* tags it also attaches them to a draft GitHub Release.
 # Pull requests that touch the packaging build the Linux .deb only. macOS and Windows
 # runners cost more and run only on demand, on version tags, and on main.
 on:
@@ -29,29 +30,64 @@ env:
 jobs:
   deb:
     strategy:
+      fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          # Raspberry Pi 3, 4 and 5 on 64-bit Raspberry Pi OS.
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          # 32-bit Raspberry Pi OS (Pi 2 and later, Zero 2 W). Cross-built; the
+          # smoke test runs the binary under qemu-user.
+          - arch: armhf
+            runner: ubuntu-latest
+            target: armv7-unknown-linux-gnueabihf
     runs-on: ${{ matrix.runner }}
+    # Debian 12 (bookworm) is the base of current Raspberry Pi OS. Building on it keeps
+    # the glibc requirement at bookworm's level, so the packages also install on newer
+    # Debian and Ubuntu.
+    container: debian:bookworm
     timeout-minutes: 45
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
     steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git gcc libc6-dev dpkg-dev systemd
+          if [ "$ARCH" = armhf ]; then
+            dpkg --add-architecture armhf
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              gcc-arm-linux-gnueabihf libc6-dev-armhf-cross libc6:armhf qemu-user
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+          targets: ${{ matrix.target }}
       - run: cargo install cargo-deb --locked
-      - run: crates/am-node/packaging/linux/build-deb.sh
+      - run: crates/am-node/packaging/linux/build-deb.sh ${TARGET:+--target "$TARGET"}
       - name: Install and smoke-test
         run: |
-          sudo apt-get install -y ./target/packages/am-node_*.deb
-          am-node --version
-          am-node init
-          am-node token > /dev/null
+          dpkg-deb --field target/packages/am-node_*.deb Architecture | grep -qx "$ARCH"
+          apt-get install -y ./target/packages/am-node_*.deb
+          run=""
+          if [ "$ARCH" = armhf ]; then run=qemu-arm; fi
+          $run /usr/bin/am-node --version
+          $run /usr/bin/am-node init
+          $run /usr/bin/am-node token > /dev/null
           systemd-analyze verify /usr/lib/systemd/user/am-node.service
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: am-node-deb-${{ runner.arch }}
+          name: am-node-deb-${{ matrix.arch }}
           path: target/packages/*.deb
 
   dmg:
@@ -121,3 +157,33 @@ jobs:
           path: |
             target/packages/*.msix
             target/packages/*.cer
+
+  # On a version tag, collect every package into a draft GitHub Release. A maintainer
+  # checks it and publishes it by hand. Running the workflow again for the same tag
+  # replaces the files.
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [deb, dmg, msix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum -- * > SHA256SUMS
+      - name: Create or update the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --draft --verify-tag --title "$TAG" --generate-notes
+          fi

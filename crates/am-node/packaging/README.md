@@ -36,9 +36,19 @@ leaves its package in `target/packages/`.
 | `.dmg` | macOS with Xcode command-line tools | `crates/am-node/packaging/macos/build-dmg.sh` (`--native` for this Mac's architecture only) | A disk image with a universal binary and `install.command`, which copies it to `/usr/local/bin` and loads the launchd agent |
 | `.msix` | Windows with the Windows SDK | `crates\am-node\packaging\windows\build-msix.ps1` (`-Target aarch64-pc-windows-msvc` for Arm) | `am-node.exe` on PATH (app execution alias), a log-on startup task that is off by default, and a firewall rule for UDP 4717 on private networks |
 
+For another architecture, pass a Rust target and a linker, for example
+`build-deb.sh --target armv7-unknown-linux-gnueabihf` with
+`CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc` for 32-bit
+Raspberry Pi OS.
+
 The `Packages` GitHub workflow builds all of them. It runs when started by hand, on
-`v*` tags, and on pull requests that change this folder. It also installs the `.deb`
-and the x64 `.msix` on the runner and runs them.
+`v*` tags, and on pull requests that change this folder. It builds the `.deb` for
+amd64, arm64 and armhf in a Debian 12 (bookworm) container, so the packages install on
+Raspberry Pi OS (Bookworm, 64-bit and 32-bit) and on newer Debian and Ubuntu. The armhf
+build targets ARMv7: Pi 2 and later and the Zero 2 W, not the Pi 1 or the original Zero.
+It installs each `.deb` and the x64 `.msix` on the runner and runs them (the armhf
+binary under qemu). On a `v*` tag it puts every package and a `SHA256SUMS` file on a
+draft GitHub Release, which a maintainer publishes by hand.
 
 Signing:
 
