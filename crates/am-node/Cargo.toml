@@ -3,7 +3,8 @@ name = "am-node"
 description = "AegisMANET host daemon for macOS, Linux and Windows."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The backbone driver (iroh) needs Rust 1.91.
+rust-version = "1.91"
 license.workspace = true
 repository.workspace = true
 
@@ -15,7 +16,7 @@ path = "src/main.rs"
 am-host = { workspace = true }
 am-app-api = { workspace = true }
 am-mail = { workspace = true }
-am-host-iface = { workspace = true }
+am-host-iface = { workspace = true, features = ["backbone"] }
 am-router = { workspace = true }
 am-transport-kiss = { workspace = true }
 tokio = { workspace = true }

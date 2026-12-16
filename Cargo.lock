@@ -157,7 +157,9 @@ dependencies = [
 name = "am-host-iface"
 version = "0.1.0"
 dependencies = [
+ "am-backbone",
  "am-ble",
+ "am-catalog",
  "am-host",
  "am-leaf",
  "if-addrs",
