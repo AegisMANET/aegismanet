@@ -709,7 +709,7 @@ const views = {
       } } }, "Sign out"));
   },
   async directory(v) {
-    const q = el("input", { placeholder: "name, e.g. janesmith or Jane Smith", size: 32, "aria-label": "Name to look up" });
+    const q = el("input", { placeholder: "name, e.g. Smith, jane.smith or Jane Smith", size: 32, "aria-label": "Name to look up" });
     const out = el("div");
     const find = async () => {
       const name = q.value.trim(); if (!name) return;

@@ -422,9 +422,11 @@ impl PersonDirectory {
         v
     }
 
-    /// Listed people matching `query`: a bare name (`janesmith`), a handle
-    /// (`janesmith-123456`), a full address, or a full name (`Jane Smith`). Names compare
-    /// without regard to case and must match whole: `jane` does not find `janesmith`.
+    /// Listed people matching `query`: a handle (`janesmith-123456`) or full address,
+    /// or words of their name: the name part (`jane.smith`), a piece of it between dots
+    /// or dashes (`smith`), or words of the full name (`Jane`, `Jane Smith`, `smith jane`).
+    /// Words compare without regard to case and must match whole: `jan` does not find
+    /// `jane`, and `jane` does not find `janesmith`.
     /// Most recently seen first.
     #[must_use]
     pub fn lookup(&self, query: &str) -> Vec<DirectoryEntry> {
@@ -439,12 +441,22 @@ impl PersonDirectory {
         let exact = Handle::parse_address(&q)
             .or_else(|_| Handle::parse(&q))
             .ok();
-        let words = q.split_whitespace().collect::<Vec<_>>().join(" ");
+        let wanted: Vec<&str> = q.split_whitespace().collect();
         let matches = |e: &DirectoryEntry| {
-            e.handle().is_some_and(|h| match &exact {
-                Some(x) => &h == x,
-                None => h.name() == q,
-            }) || (!e.full_name.is_empty() && e.full_name.to_lowercase() == words)
+            let Some(h) = e.handle() else { return false };
+            if let Some(x) = &exact {
+                return &h == x;
+            }
+            // Every word asked for is a whole word of the name part (split at '.', '-'
+            // and '_') or of the full name.
+            let full = e.full_name.to_lowercase();
+            let name = h.name().to_lowercase();
+            let words: Vec<&str> = full
+                .split_whitespace()
+                .chain(name.split(['.', '-', '_']))
+                .chain(std::iter::once(name.as_str()))
+                .collect();
+            !wanted.is_empty() && wanted.iter().all(|w| words.contains(w))
         };
         let me = *self.me.read().expect("lock");
         // The newest word on each identity, local or shared, decides.
@@ -638,12 +650,31 @@ mod tests {
             ["mcalsyn-042817@user.aegis.mesh"]
         );
         assert_eq!(names("martin  CALSYN"), ["mcalsyn-900001@user.aegis.mesh"]);
-        assert!(names("martin").is_empty());
+        assert_eq!(names("martin"), ["mcalsyn-900001@user.aegis.mesh"]);
+        assert_eq!(names("calsyn martin"), ["mcalsyn-900001@user.aegis.mesh"]);
+        assert!(names("martin smith").is_empty());
+        assert!(names("mart").is_empty());
         assert!(names("mcal").is_empty());
         assert!(names("").is_empty());
         let p = d.lookup_at("mcalsyn", 1003)[0].public();
         assert_eq!(p["full_name"], "Martin Calsyn");
         assert!(p.get("identity_id").is_none());
+    }
+
+    #[test]
+    fn words_of_the_name_part_are_found() {
+        let d = PersonDirectory::in_memory();
+        let mut e = entry("martin.calsyn-123456", "a");
+        e.full_name = "Martin Calsyn".into();
+        d.record_at(e, 1);
+        d.record_at(entry("ana-lopez-000002", "b"), 1);
+        let n = |q: &str| d.lookup_at(q, 2).len();
+        assert_eq!(n("calsyn"), 1);
+        assert_eq!(n("Martin"), 1);
+        assert_eq!(n("martin.calsyn"), 1);
+        assert_eq!(n("lopez"), 1);
+        assert_eq!(n("ana-lopez"), 1);
+        assert_eq!(n("cal"), 0);
     }
 
     #[test]
