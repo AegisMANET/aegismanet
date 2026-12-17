@@ -17,29 +17,38 @@ use crate::vault::write_private;
 const KEY_FILE: &str = "node-key";
 const ID_FILE: &str = "node-id";
 
+/// Load the node key from `dir` without creating one: `None` before the node first ran.
+///
+/// # Errors
+/// The key file exists but does not hold a 64-digit hex seed, or I/O failure.
+pub fn load(dir: &Path) -> Result<Option<NodeKey>, HostError> {
+    let path = dir.join(KEY_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(s) => util::unhex::<32>(s.trim())
+            .map(|seed| Some(NodeKey::from_seed(&seed)))
+            .ok_or_else(|| {
+                HostError::Config(format!(
+                    "{} does not hold a 64-digit hex key",
+                    path.display()
+                ))
+            }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Load the node key from `dir`, creating it on first use.
 ///
 /// # Errors
 /// The key file exists but does not hold a 64-digit hex seed, or I/O failure.
 pub fn load_or_create(dir: &Path) -> Result<NodeKey, HostError> {
-    let path = dir.join(KEY_FILE);
-    let key = match std::fs::read_to_string(&path) {
-        Ok(s) => {
-            let seed = util::unhex::<32>(s.trim()).ok_or_else(|| {
-                HostError::Config(format!(
-                    "{} does not hold a 64-digit hex key",
-                    path.display()
-                ))
-            })?;
-            NodeKey::from_seed(&seed)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(dir)?;
-            let key = NodeKey::from_seed(&util::random_bytes::<32>());
-            write_private(&path, util::hex(&key.seed()).as_bytes())?;
-            key
-        }
-        Err(e) => return Err(e.into()),
+    let key = if let Some(k) = load(dir)? {
+        k
+    } else {
+        std::fs::create_dir_all(dir)?;
+        let key = NodeKey::from_seed(&util::random_bytes::<32>());
+        write_private(&dir.join(KEY_FILE), util::hex(&key.seed()).as_bytes())?;
+        key
     };
     let id = util::hex(&key.node_id());
     let id_path = dir.join(ID_FILE);
@@ -65,7 +74,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join(ID_FILE), "00112233445566778899aabbccddeeff").unwrap();
+        assert!(load(&d).unwrap().is_none());
         let a = load_or_create(&d).unwrap();
+        assert_eq!(load(&d).unwrap().unwrap().public(), a.public());
         let b = load_or_create(&d).unwrap();
         assert_eq!(a.public(), b.public());
         let id = std::fs::read_to_string(d.join(ID_FILE)).unwrap();
