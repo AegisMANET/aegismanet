@@ -40,6 +40,16 @@ pub struct GatewayView {
     pub expires_in_min: i64,
 }
 
+/// One of this node's own backbone addresses, for the operator to give other gateways.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EndpointView {
+    /// Text form, as it goes in a peer's `endpoints` list.
+    pub endpoint: String,
+    /// The dial-back check: `Some(true)` another gateway reached it, `Some(false)` it
+    /// did not, `None` not checked (no other gateway connected yet, or a relay).
+    pub answered: Option<bool>,
+}
+
 /// The shared state.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct GatewayState {
@@ -58,6 +68,10 @@ pub struct GatewayState {
     pub detail: String,
     /// Driver: reach byte from the last check.
     pub reach: Option<u8>,
+    /// Driver: the UDP port it listens on.
+    pub port: u16,
+    /// Driver: this node's own addresses, best first.
+    pub endpoints: Vec<EndpointView>,
     /// Driver: gateways in the catalog.
     pub catalog: Vec<GatewayView>,
     /// Driver: exits per region, from the catalog.

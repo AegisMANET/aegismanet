@@ -15,7 +15,8 @@
 //! ```
 //!
 //! The driver authenticates as the node key, so a peer's key is also its identity on
-//! the link. Each connected gateway that is a seed or in the catalog is one link.
+//! the link. A gateway's own key, addresses and ready-made peer block are on its Status
+//! page and from `am-node peer-info`. Each connected gateway that is a seed or in the catalog is one link.
 //!
 //! **Catalog.** The driver holds a replica of the gateway catalog (`am_catalog`). When
 //! the router says the operator designated this node a gateway and gives its position,
@@ -54,7 +55,7 @@ use am_host::driver::{
     parse_config, DriverContext, DriverState, DriverStatus, PeerState, PeerStatus,
 };
 use am_host::error::HostError;
-use am_host::gateway::{ExitView, GatewayView};
+use am_host::gateway::{EndpointView, ExitView, GatewayView};
 use am_host::util::hex;
 use am_host::{Driver, LinkId};
 use am_types::Protection;
@@ -332,7 +333,11 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
             return;
         }
     };
-    ctx.gateway.lock().expect("lock").driver = true;
+    {
+        let mut g = ctx.gateway.lock().expect("lock");
+        g.driver = true;
+        g.port = cfg.port;
+    }
     let policy = Policy {
         require_credential: cfg.require_credential,
         ..Policy::default()
@@ -374,6 +379,7 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         g.driver = false;
         g.serving = false;
         g.exits.clear();
+        g.endpoints.clear();
     }
     for (_, id) in st.links.drain() {
         sink.down(&id).await;
@@ -812,6 +818,53 @@ fn publish(st: &mut State, ctx: &DriverContext, now: Minutes) -> Result<(), Stri
     Ok(())
 }
 
+/// This node's addresses for display, with what the last dial-back check said of each
+/// (an address the check did not reach is one `publish` leaves out).
+fn own_endpoints(cands: &[Endpoint], checked: Option<&Checked>) -> Vec<EndpointView> {
+    cands
+        .iter()
+        .map(|e| EndpointView {
+            endpoint: String::from_utf8_lossy(&e.to_bytes()).into_owned(),
+            answered: match (e, checked) {
+                (Endpoint::Direct(a), Some(c)) => Some(c.answered.contains(a)),
+                _ => None,
+            },
+        })
+        .collect()
+}
+
+/// A `[[drivers.config.peers]]` block that another gateway pastes into its backbone
+/// driver's configuration to use this node as a seed.
+#[must_use]
+pub fn peer_block(key_hex: &str, endpoints: &[String]) -> String {
+    let eps: Vec<String> = endpoints.iter().map(|e| format!("{e:?}")).collect();
+    format!(
+        "[[drivers.config.peers]]\nkey = \"{key_hex}\"\nendpoints = [{}]\n",
+        eps.join(", ")
+    )
+}
+
+/// This machine's addresses as backbone endpoints for `cfg`, best first, with its
+/// relays last: what the driver would offer, worked out without running it (the
+/// driver's own list, with the dial-back result, is on the Status page).
+#[must_use]
+pub fn local_endpoints(cfg: &BackboneConfig) -> Vec<String> {
+    let mut v: Vec<Endpoint> = crate::netif::list()
+        .into_iter()
+        .filter(|i| i.up && !i.loopback)
+        .flat_map(|i| i.addrs)
+        .filter_map(|ip| parse_endpoint(&SocketAddr::new(ip, cfg.port).to_string(), false))
+        .collect();
+    v.extend(cfg.relays.iter().filter_map(|r| {
+        Endpoint::parse(format!("relay:{}", r.trim_end_matches('/')).as_bytes()).ok()
+    }));
+    v.sort_by_key(Endpoint::preference);
+    v.dedup();
+    v.iter()
+        .map(|e| String::from_utf8_lossy(&e.to_bytes()).into_owned())
+        .collect()
+}
+
 fn choose_exits(st: &State, now: Minutes) -> Vec<ExitView> {
     let regions: BTreeSet<u64> = st
         .catalog
@@ -862,8 +915,10 @@ fn share(
             expires_in_min: i64::from(e.record.expires) - i64::from(now),
         })
         .collect();
+    let endpoints = own_endpoints(&st.bb.candidates(), st.checked.as_ref());
     let mut g = ctx.gateway.lock().expect("lock");
     g.serving = serving.is_ok();
+    g.endpoints = endpoints;
     g.detail = serving.err().unwrap_or_default();
     g.reach = st.checked.as_ref().map(|c| c.reach.0);
     g.catalog = catalog;
@@ -912,5 +967,43 @@ async fn report(st: &mut State, ctx: &DriverContext) {
     if st.last_report.as_ref() != Some(&status) {
         st.last_report = Some(status.clone());
         ctx.sink.report(status).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_block_parses_back_as_a_peer() {
+        let key = "ab".repeat(32);
+        let eps = vec![
+            "[2001:db8::7]:7400".to_owned(),
+            "192.168.178.20:7400".to_owned(),
+        ];
+        let t: toml::Table = toml::from_str(&peer_block(&key, &eps)).unwrap();
+        let peers = t["drivers"]["config"]["peers"].as_array().unwrap();
+        let p: PeerConfig = peers[0].clone().try_into().unwrap();
+        assert_eq!(p.key, key);
+        assert_eq!(p.endpoints, eps);
+        let (_, parsed) = parse_peer(&p, false).unwrap();
+        assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn own_endpoints_follow_the_dial_back_check() {
+        let a: SocketAddr = "192.168.178.20:7400".parse().unwrap();
+        let b: SocketAddr = "[2001:db8::7]:7400".parse().unwrap();
+        let cands = vec![Endpoint::Direct(b), Endpoint::Direct(a)];
+        let none = own_endpoints(&cands, None);
+        assert!(none.iter().all(|e| e.answered.is_none()));
+        assert_eq!(none[1].endpoint, "192.168.178.20:7400");
+        let c = Checked {
+            reach: Reach::default(),
+            answered: vec![a],
+        };
+        let v = own_endpoints(&cands, Some(&c));
+        assert_eq!(v[0].answered, Some(false));
+        assert_eq!(v[1].answered, Some(true));
     }
 }

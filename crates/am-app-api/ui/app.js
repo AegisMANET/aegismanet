@@ -46,6 +46,37 @@ function ownRole(r) {
   if (r.gateway) return "This node is designated a gateway but not serving: " + (b.detail || (b.driver ? "starting" : "no backbone driver configured")) + ". ";
   return "";
 }
+// What another gateway needs to list this one under its backbone `peers`: the node key,
+// this node's addresses with the dial-back result, and the block to paste. Addresses the
+// check did not reach are left out of the block (the driver leaves them out of its record
+// too); when none passed, all of them go in.
+const tomlStr = (x) => JSON.stringify(x);
+function peerBlock(key, eps) {
+  return "[[drivers.config.peers]]\nkey = " + tomlStr(key) + "\nendpoints = [" + eps.map(tomlStr).join(", ") + "]\n";
+}
+function thisGateway(s, r) {
+  const b = (r && r.backbone) || {};
+  const eps = b.endpoints || [];
+  const good = eps.filter((e) => e.answered !== false).map((e) => e.endpoint);
+  const block = peerBlock(s.node_key, good.length ? good : eps.map((e) => e.endpoint));
+  const check = (e) => e.answered === true ? el("span", { class: "ok" }, "reached by another gateway")
+    : e.answered === false ? el("span", { class: "warn" }, "not reached by the last check")
+    : el("span", { class: "muted" }, e.endpoint.startsWith("relay:") ? "relay" : "not checked yet");
+  return el("div", {},
+    el("h3", {}, "This gateway"),
+    el("p", { class: "muted" }, "To connect another gateway to this one, paste the block below under the backbone driver in the other gateway's configuration (am-node.toml). " +
+      "The other gateway needs it only if it cannot find this one in the gateway catalog, for example the first two gateways of a network."),
+    table(["", ""], [
+      ["Node key", addressLine(s.node_key)],
+      ["Backbone port", b.port ? b.port + " (UDP)" : ""],
+    ]),
+    eps.length ? table(["Address", "Dial-back check"], eps.map((e) => [el("code", {}, e.endpoint), check(e)]))
+      : el("p", { class: "muted" }, "No addresses yet: the backbone driver is starting or found no usable interface."),
+    el("pre", { style: "user-select: all; padding: .5rem; border: 1px solid var(--b); border-radius: 6px; overflow-x: auto" }, block),
+    el("button", { class: "act", on: { click: () => copyText(block, "the peer block") } }, "Copy peer block"),
+    el("p", { class: "muted" }, "Keep the addresses the other gateway can reach and drop the rest. Temporary IPv6 addresses change, so prefer a stable one. " +
+      "Addresses are checked once another gateway is connected."));
+}
 function gatewaySummary(r) {
   const n = r.gateways.length;
   const b = r.backbone || {};
@@ -278,15 +309,15 @@ function peerSection(d) {
 
 // Copy text. navigator.clipboard needs a secure context (HTTPS or localhost), and a node
 // is usually reached over plain HTTP on the local network, so fall back to a selection.
-async function copyText(t) {
+async function copyText(t, what) {
   try { await navigator.clipboard.writeText(t); }
   catch {
     const ta = el("textarea", { readonly: "", style: "position:fixed;opacity:0" }); ta.value = t;
     document.body.append(ta); ta.select();
     const done = document.execCommand("copy"); ta.remove();
-    if (!done) { showErr("Could not copy: select the address and copy it by hand."); return; }
+    if (!done) { showErr("Could not copy: select the text and copy it by hand."); return; }
   }
-  showOk("Copied " + t);
+  showOk("Copied " + (what || t));
 }
 // Draw a QR code ({size, rows of "0"/"1"}) on a canvas, with the four-module quiet zone.
 function qrCanvas(q, px = 6) {
@@ -449,6 +480,8 @@ const views = {
       ["Amateur mode", s.amateur_mode ? "on, " + s.callsign + " (declared " + new Date(s.licence_declared_ms).toLocaleString() + ")" : "off"],
       ["Operator", s.attended ? "attended" : "unattended"],
     ].concat(r && r.gateways ? [["Internet gateways", gatewaySummary(r)]] : [])));
+    if (r && r.backbone && r.backbone.driver) v.append(thisGateway(s, r));
+    else if (s.gateway) v.append(el("p", { class: "muted" }, "Designated a gateway, but no backbone driver is running: add one on the Drivers page to connect to other gateways. Node key ", el("code", {}, s.node_key), "."));
   },
   async links(v) {
     const [ls, r] = await Promise.all([api("GET", "/links"), api("GET", "/router")]);

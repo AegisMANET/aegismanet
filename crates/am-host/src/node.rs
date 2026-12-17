@@ -105,6 +105,9 @@ impl ReloadReport {
 pub struct NodeStatus {
     /// Node id (hex).
     pub node_id: String,
+    /// Node key (Ed25519 public key, hex): a gateway's identity on the backbone, the
+    /// `key` other gateways list it under in their `peers`.
+    pub node_key: String,
     /// Display name.
     pub name: String,
     /// Daemon version.
@@ -149,6 +152,7 @@ struct DriverInstance {
 struct Inner {
     gateway: crate::gateway::GatewayDirectory,
     node_id: String,
+    node_key: String,
     node_secret: crate::driver::NodeSecret,
     registry: Registry,
     state_dir: PathBuf,
@@ -327,6 +331,7 @@ impl Node {
             inner: Arc::new(Inner {
                 gateway: crate::gateway::GatewayDirectory::default(),
                 node_id,
+                node_key: util::hex(&node_key.public()),
                 node_secret,
                 registry,
                 state_dir,
@@ -1109,6 +1114,7 @@ impl Node {
         let active = self.active_profile();
         NodeStatus {
             node_id: self.inner.node_id.clone(),
+            node_key: self.inner.node_key.clone(),
             name: cfg.node.name.clone(),
             version: env!("CARGO_PKG_VERSION"),
             uptime_s: (util::now_ms() - self.inner.started_ms) / 1000,

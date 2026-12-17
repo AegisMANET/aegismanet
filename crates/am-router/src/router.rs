@@ -1904,6 +1904,8 @@ impl Forwarder for Router {
                 "driver": g.driver,
                 "detail": g.detail,
                 "reach": g.reach,
+                "port": g.port,
+                "endpoints": g.endpoints,
                 "predictability": self.engine.policy().predictability(),
                 "catalog": g.catalog,
                 "exits": self.exits.iter().map(|e| json!({

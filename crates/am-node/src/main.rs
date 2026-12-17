@@ -39,6 +39,9 @@ enum Cmd {
     Components,
     /// Show network interfaces, Wi-Fi and BLE as this build sees them.
     Interfaces,
+    /// Show this node's backbone identity: its node key, its addresses, and the
+    /// `[[drivers.config.peers]]` block another gateway pastes into its configuration.
+    PeerInfo,
 }
 
 fn registry() -> Registry {
@@ -138,8 +141,61 @@ async fn run(cli: &Cli) -> Result<(), String> {
             );
             Ok(())
         }
+        Cmd::PeerInfo => peer_info(&load(&path)?),
         Cmd::Run => daemon(path).await,
     }
+}
+
+fn peer_info(cfg: &NodeConfig) -> Result<(), String> {
+    use am_host_iface::backbone::{local_endpoints, peer_block, BackboneConfig};
+    let key = am_host::identity::load(&cfg.node.state_dir)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "no node key in {} yet: run the node once (`am-node run`) to make it",
+                cfg.node.state_dir.display()
+            )
+        })?;
+    let key_hex = am_host::util::hex(&key.public());
+    let backbone = cfg
+        .drivers
+        .iter()
+        .find(|d| d.kind == "backbone")
+        .map(|d| {
+            d.config
+                .clone()
+                .try_into::<BackboneConfig>()
+                .map(|c| (d.enabled, c))
+                .map_err(|e| format!("driver '{}': {e}", d.name))
+        })
+        .transpose()?;
+    println!("node key\t{key_hex}");
+    println!("node id\t{}", am_host::util::hex(&key.node_id()));
+    let Some((enabled, bcfg)) = backbone else {
+        println!();
+        println!(
+            "No backbone driver is configured, so other gateways cannot connect to this node."
+        );
+        println!("Add one (`kind = \"backbone\"`) to the configuration first.");
+        return Ok(());
+    };
+    if !enabled {
+        println!("warning\tthe backbone driver is disabled in the configuration");
+    }
+    let eps = local_endpoints(&bcfg);
+    println!("port\t{} (UDP)", bcfg.port);
+    for e in &eps {
+        println!("endpoint\t{e}");
+    }
+    println!();
+    println!("# On the other gateway, add this under its backbone driver:");
+    print!("{}", peer_block(&key_hex, &eps));
+    println!();
+    println!("# The endpoints come from this machine's interfaces. Keep the ones the other");
+    println!("# gateway can reach and drop the rest; temporary IPv6 addresses change, so prefer");
+    println!("# a stable address. The Status page of the running node shows which addresses");
+    println!("# another gateway actually reached.");
+    Ok(())
 }
 
 async fn daemon(path: PathBuf) -> Result<(), String> {
