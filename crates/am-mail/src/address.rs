@@ -36,6 +36,13 @@ pub fn parse_address(addr: &str, domain: &str) -> Option<Destination> {
             .ok()
             .filter(|h| *h > 0)
             .map(|hops| Destination::Neighbourhood { hops }),
+        // A node's admin: `admin@<node id>.D`.
+        id if local.eq_ignore_ascii_case(am_host::vault::ADMIN_NAME)
+            && id.len() == 32
+            && id.chars().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            Some(Destination::Node { id: id.to_string() })
+        }
         _ => None,
     }
 }
@@ -242,6 +249,11 @@ mod tests {
             Some(Destination::Node { id: id.into() })
         );
         assert!(parse_address("bob@example.com", D).is_none());
+        assert_eq!(
+            parse_address(&format!("Admin@{}.aegis.mesh", id.to_uppercase()), D),
+            Some(Destination::Node { id: id.to_string() })
+        );
+        assert!(parse_address(&format!("bob@{id}.aegis.mesh"), D).is_none());
         assert!(parse_address("xyz@aegis.mesh", D).is_none());
         assert!(parse_address("0@hops.aegis.mesh", D).is_none());
     }

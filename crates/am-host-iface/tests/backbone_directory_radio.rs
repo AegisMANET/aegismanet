@@ -120,6 +120,7 @@ fn create(node: &Node, full_name: &'static str, name: &'static str) -> am_host::
         password: "correct horse",
         card_factor: false,
         list_in_directory: true,
+        keep: false,
     })
     .unwrap()
 }
@@ -212,13 +213,16 @@ async fn a_radio_only_node_joins_the_shared_directory() {
             password: b"correct horse",
             card: None,
             list_in_directory: true,
+            keep: false,
         })
     })
     .await
     .unwrap()
     .unwrap();
     let person = signed.principal.person.clone().unwrap();
-    field.set_own_listing(&signed.token, &person, false);
+    field
+        .set_own_listing(&signed.token, &person, false)
+        .unwrap();
     until("Madrid drops Carla", 60, || {
         madrid.directory().lookup("carla").is_empty()
     })

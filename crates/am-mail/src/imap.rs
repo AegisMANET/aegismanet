@@ -326,7 +326,7 @@ impl Session {
                 "LOGIN" => {
                     let t = tokens(&rest);
                     self.user = match (t.first(), t.get(1)) {
-                        (Some(u), Some(p)) => self.node.auth().by_password(u, p),
+                        (Some(u), Some(p)) => crate::log_in(&self.node, u.clone(), p.clone()).await,
                         _ => None,
                     };
                     self.login_reply(&mut io, &tag).await?;
@@ -347,12 +347,15 @@ impl Session {
                         .decode(resp.trim())
                         .ok()
                         .and_then(|b| String::from_utf8(b).ok());
-                    self.user = creds.and_then(|s| {
+                    let up = creds.and_then(|s| {
                         let mut it = s.split('\0');
                         let _ = it.next();
-                        let (u, p) = (it.next()?, it.next()?);
-                        self.node.auth().by_password(u, p)
+                        Some((it.next()?.to_string(), it.next()?.to_string()))
                     });
+                    self.user = match up {
+                        Some((u, p)) => crate::log_in(&self.node, u, p).await,
+                        None => None,
+                    };
                     self.login_reply(&mut io, &tag).await?;
                 }
                 _ if !authed => io.say(&format!("{tag} NO log in first")).await?,

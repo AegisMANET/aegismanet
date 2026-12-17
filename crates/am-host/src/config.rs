@@ -38,7 +38,7 @@ pub struct NodeConfig {
 }
 
 /// `[trust]`: the deployment's credential roots. Without any, no role credential
-/// verifies, and signed-in persons get only the roles a local account gives them.
+/// verifies, and no one holds a responder role.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TrustSection {
@@ -308,9 +308,10 @@ pub struct Components {
     /// Message store.
     #[serde(default = "store_default")]
     pub store: ComponentRef,
-    /// Authenticator.
-    #[serde(default = "auth_default")]
-    pub auth: ComponentRef,
+    /// No longer used: everyone signs in as a person (see `am_host::vault`). Kept so
+    /// older configuration files still load; ignored.
+    #[serde(default, skip_serializing)]
+    pub auth: Option<ComponentRef>,
 }
 
 impl Default for Components {
@@ -319,7 +320,7 @@ impl Default for Components {
             policy: policy_default(),
             forwarder: forwarder_default(),
             store: store_default(),
-            auth: auth_default(),
+            auth: None,
         }
     }
 }
@@ -332,9 +333,6 @@ fn forwarder_default() -> ComponentRef {
 }
 fn store_default() -> ComponentRef {
     ComponentRef::of("file")
-}
-fn auth_default() -> ComponentRef {
-    ComponentRef::of("token-file")
 }
 
 /// `[[drivers]]`

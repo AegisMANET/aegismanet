@@ -2,13 +2,24 @@
 
 use std::sync::Arc;
 
-use am_host::auth::TokenFileAuth;
 use am_host::config::{ComponentRef, NodeConfig};
+#[allow(unused_imports)]
+use am_host::NodeConfig as _;
 use am_host::{Node, Registry};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-async fn start() -> u16 {
+/// A running node, with its admin and an ordinary person (Ana) signed in.
+struct T {
+    port: u16,
+    admin: String,
+    user: String,
+    node: Node,
+    admin_password: String,
+}
+
+async fn start() -> T {
+    use am_host::am_identity::archive::{self, Contents, KdfParams};
     let mut cfg = NodeConfig::default();
     cfg.node.state_dir = std::env::temp_dir().join(format!(
         "am-api-{}",
@@ -18,26 +29,46 @@ async fn start() -> u16 {
         kind: "memory".into(),
         config: toml::Table::new(),
     };
-    cfg.components.auth = ComponentRef {
-        kind: "test".into(),
-        config: toml::Table::new(),
-    };
-    let mut reg = Registry::with_builtins();
-    reg.add_auth(
-        "test",
-        Arc::new(|_| {
-            Ok(Arc::new(TokenFileAuth::in_memory(&[
-                ("root", "admintok", true, false),
-                ("ana", "usertok", false, false),
-            ])) as Arc<dyn am_host::Authenticator>)
-        }),
-    );
-    let node = Node::start(cfg, reg, None).await.unwrap();
+    let node = Node::start(cfg, Registry::with_builtins(), None)
+        .await
+        .unwrap();
+    let n = node.clone();
+    let (admin, admin_password, user) = tokio::task::spawn_blocking(move || {
+        let login = n.ensure_admin().unwrap();
+        let pw = login.password.unwrap();
+        let admin = n.sign_in_name("admin", &pw, None).unwrap().token;
+        let (c, _) = Contents::create("ana", 0).unwrap();
+        let a = archive::seal(&c, b"ana password", false, KdfParams::LOW_MEMORY).unwrap();
+        let user = n
+            .sign_in(&am_host::SignIn {
+                archive: &a,
+                password: b"ana password",
+                card: None,
+                list_in_directory: true,
+                keep: true,
+            })
+            .unwrap()
+            .token;
+        (admin, pw, user)
+    })
+    .await
+    .unwrap();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
-    let st = am_app_api::AppState::new(node, Arc::new(|| serde_json::json!({})), addr, false);
+    let st = am_app_api::AppState::new(
+        node.clone(),
+        Arc::new(|| serde_json::json!({})),
+        addr,
+        false,
+    );
     tokio::spawn(async move { axum::serve(l, am_app_api::router(st)).await });
-    addr.port()
+    T {
+        port: addr.port(),
+        admin,
+        user,
+        node,
+        admin_password,
+    }
 }
 
 async fn req(
@@ -66,7 +97,8 @@ async fn req(
 
 #[tokio::test]
 async fn auth_host_and_rules() {
-    let p = start().await;
+    let t = start().await;
+    let p = t.port;
     let h = format!("127.0.0.1:{p}");
     assert_eq!(req(p, "GET", "/api/v1/status", &h, None, None).await.0, 401);
     assert_eq!(
@@ -81,7 +113,7 @@ async fn auth_host_and_rules() {
             "GET",
             "/api/v1/status",
             "attacker.example",
-            Some("admintok"),
+            Some(&t.admin),
             None
         )
         .await
@@ -94,7 +126,7 @@ async fn auth_host_and_rules() {
             "GET",
             "/api/v1/status",
             &format!("localhost:{p}"),
-            Some("usertok"),
+            Some(&t.user),
             None
         )
         .await
@@ -103,42 +135,28 @@ async fn auth_host_and_rules() {
     );
     let drv = r#"{"name":"s","kind":"sim","config":{}}"#;
     assert_eq!(
-        req(p, "POST", "/api/v1/drivers", &h, Some("usertok"), Some(drv))
+        req(p, "POST", "/api/v1/drivers", &h, Some(&t.user), Some(drv))
             .await
             .0,
         403
     );
     assert_eq!(
-        req(
-            p,
-            "POST",
-            "/api/v1/drivers",
-            &h,
-            Some("admintok"),
-            Some(drv)
-        )
-        .await
-        .0,
+        req(p, "POST", "/api/v1/drivers", &h, Some(&t.admin), Some(drv))
+            .await
+            .0,
         200
     );
     let ok = r#"{"class":"chat","destination":{"kind":"channel","name":"v"},"body":"hi"}"#;
-    let (c, body) = req(p, "POST", "/api/v1/messages", &h, Some("usertok"), Some(ok)).await;
+    let (c, body) = req(p, "POST", "/api/v1/messages", &h, Some(&t.user), Some(ok)).await;
     assert_eq!(c, 200, "{body}");
     let big = format!(
         r#"{{"class":"sos","destination":{{"kind":"neighbourhood","hops":2}},"body":"{}"}}"#,
         "x".repeat(300)
     );
     assert_eq!(
-        req(
-            p,
-            "POST",
-            "/api/v1/messages",
-            &h,
-            Some("usertok"),
-            Some(&big)
-        )
-        .await
-        .0,
+        req(p, "POST", "/api/v1/messages", &h, Some(&t.user), Some(&big))
+            .await
+            .0,
         422
     );
     let bulletin = r#"{"class":"bulletin","destination":{"kind":"area","cell":"8539540bfffffff"},"body":"water"}"#;
@@ -148,7 +166,7 @@ async fn auth_host_and_rules() {
             "POST",
             "/api/v1/messages",
             &h,
-            Some("usertok"),
+            Some(&t.user),
             Some(bulletin)
         )
         .await
@@ -160,7 +178,7 @@ async fn auth_host_and_rules() {
         "GET",
         "/api/v1/messages?view=sent",
         &h,
-        Some("usertok"),
+        Some(&t.user),
         None,
     )
     .await;
@@ -172,7 +190,7 @@ async fn auth_host_and_rules() {
             "GET",
             "/api/v1/messages?view=all",
             &h,
-            Some("usertok"),
+            Some(&t.user),
             None
         )
         .await
@@ -185,50 +203,13 @@ async fn auth_host_and_rules() {
 }
 
 #[tokio::test]
-async fn promote_and_demote_users() {
-    let p = start().await;
-    let h = format!("127.0.0.1:{p}");
-    let admin = r#"{"admin":true,"responder":false}"#;
-    let responder = r#"{"admin":false,"responder":true}"#;
-    let plain = r#"{"admin":false,"responder":false}"#;
-    // Only admins may change roles.
-    let put = |tok: &'static str, who: &'static str, body: &'static str| {
-        let h = h.clone();
-        async move {
-            req(
-                p,
-                "PUT",
-                &format!("/api/v1/users/{who}"),
-                &h,
-                Some(tok),
-                Some(body),
-            )
-            .await
-            .0
-        }
-    };
-    assert_eq!(put("usertok", "ana", admin).await, 403);
-    // Responder rights travel across the mesh: only a gateway grants them.
-    assert_eq!(put("admintok", "ana", responder).await, 422);
-    assert_eq!(put("admintok", "ana", admin).await, 200);
-    let (_, list) = req(p, "GET", "/api/v1/users", &h, Some("admintok"), None).await;
-    assert!(
-        list.contains(r#"{"name":"ana","admin":true,"responder":false}"#),
-        "{list}"
-    );
-    // ana is now an admin and can demote root; the last admin cannot be demoted.
-    assert_eq!(put("usertok", "root", plain).await, 200);
-    assert_eq!(put("usertok", "ana", plain).await, 422);
-    assert_eq!(put("usertok", "nobody", plain).await, 404);
-}
-
-#[tokio::test]
 async fn detect_is_admin_only() {
-    let p = start().await;
+    let t = start().await;
+    let p = t.port;
     let h = format!("127.0.0.1:{p}");
     let get = |tok| req(p, "GET", "/api/v1/drivers/detect", &h, Some(tok), None);
-    assert_eq!(get("usertok").await.0, 403);
-    let (c, body) = get("admintok").await;
+    assert_eq!(get(&t.user).await.0, 403);
+    let (c, body) = get(&t.admin).await;
     assert_eq!(c, 200, "{body}");
     assert!(body.contains("\r\n\r\n["), "{body}");
 }
@@ -237,7 +218,8 @@ async fn detect_is_admin_only() {
 async fn person_signs_in_with_archive() {
     use am_host::am_identity::archive::{self, Contents, KdfParams};
     use base64::Engine as _;
-    let p = start().await;
+    let t = start().await;
+    let p = t.port;
     let h = format!("127.0.0.1:{p}");
     let (c, _) = Contents::create("jane", 0).unwrap();
     // The smallest parameters the node accepts.
@@ -293,7 +275,7 @@ async fn person_signs_in_with_archive() {
             .0,
         403
     );
-    let (_, list) = req(p, "GET", "/api/v1/persons", &h, Some("admintok"), None).await;
+    let (_, list) = req(p, "GET", "/api/v1/persons", &h, Some(&t.admin), None).await;
     assert!(list.contains(handle), "{list}");
 
     assert_eq!(
@@ -321,7 +303,8 @@ async fn person_signs_in_with_archive() {
 async fn address_is_shown_and_found_by_name() {
     use am_host::am_identity::archive::{self, Contents, KdfParams};
     use base64::Engine as _;
-    let p = start().await;
+    let t = start().await;
+    let p = t.port;
     let h = format!("127.0.0.1:{p}");
     let body_of = |s: &str| -> serde_json::Value {
         serde_json::from_str(s.split("\r\n\r\n").nth(1).unwrap()).unwrap()
@@ -367,13 +350,14 @@ async fn address_is_shown_and_found_by_name() {
     // Anyone signed in here finds both listed janes by name, with fingerprints.
     let find = |q: &'static str| {
         let h = h.clone();
+        let user = t.user.clone();
         async move {
             let (code, out) = req(
                 p,
                 "GET",
                 &format!("/api/v1/directory?q={q}"),
                 &h,
-                Some("usertok"),
+                Some(&user),
                 None,
             )
             .await;
@@ -414,120 +398,13 @@ async fn address_is_shown_and_found_by_name() {
     .await;
     assert_eq!(code, 200);
     assert_eq!(find("jane").await.as_array().unwrap().len(), 1);
-    // A local account has no listing to change.
-    let (code, _) = req(
-        p,
-        "PUT",
-        "/api/v1/persons/me/directory",
-        &h,
-        Some("usertok"),
-        Some(r#"{"listed":true}"#),
-    )
-    .await;
-    assert_eq!(code, 422);
-}
-
-#[tokio::test]
-async fn users_have_full_names_and_new_tokens() {
-    let p = start().await;
-    let h = format!("127.0.0.1:{p}");
-    let body = |s: String| -> serde_json::Value {
-        serde_json::from_str(s.split("\r\n\r\n").nth(1).unwrap()).unwrap()
-    };
-    let (code, out) = req(
-        p,
-        "POST",
-        "/api/v1/users",
-        &h,
-        Some("admintok"),
-        Some(r#"{"name":"bob","full_name":" Bob Jones ","admin":false,"responder":false}"#),
-    )
-    .await;
-    assert_eq!(code, 200, "{out}");
-    let bob_tok = body(out)["token"].as_str().unwrap().to_string();
-    let find = |list: serde_json::Value, n: &str| {
-        list.as_array()
-            .unwrap()
-            .iter()
-            .find(|u| u["name"] == n)
-            .cloned()
-            .unwrap()
-    };
-    let (_, list) = req(p, "GET", "/api/v1/users", &h, Some("admintok"), None).await;
-    assert_eq!(find(body(list), "bob")["full_name"], "Bob Jones");
-
-    // Changing roles without a full name keeps it; giving one changes it.
-    req(
-        p,
-        "PUT",
-        "/api/v1/users/bob",
-        &h,
-        Some("admintok"),
-        Some(r#"{"admin":true,"responder":false}"#),
-    )
-    .await;
-    let (_, list) = req(p, "GET", "/api/v1/users", &h, Some("admintok"), None).await;
-    let bob = find(body(list), "bob");
-    assert_eq!(
-        (bob["full_name"].as_str(), bob["admin"].as_bool()),
-        (Some("Bob Jones"), Some(true))
-    );
-    let (code, _) = req(
-        p,
-        "PUT",
-        "/api/v1/users/bob",
-        &h,
-        Some("admintok"),
-        Some(r#"{"admin":false,"responder":false,"full_name":"Robert Jones"}"#),
-    )
-    .await;
-    assert_eq!(code, 200);
-    let (_, list) = req(p, "GET", "/api/v1/users", &h, Some("admintok"), None).await;
-    assert_eq!(find(body(list), "bob")["full_name"], "Robert Jones");
-
-    // A new token replaces the old one; only admins issue them.
-    assert_eq!(
-        req(
-            p,
-            "POST",
-            "/api/v1/users/bob/token",
-            &h,
-            Some(&bob_tok),
-            None
-        )
-        .await
-        .0,
-        403
-    );
-    let (code, out) = req(
-        p,
-        "POST",
-        "/api/v1/users/bob/token",
-        &h,
-        Some("admintok"),
-        None,
-    )
-    .await;
-    assert_eq!(code, 200, "{out}");
-    let new_tok = body(out)["token"].as_str().unwrap().to_string();
-    assert_eq!(
-        req(p, "GET", "/api/v1/whoami", &h, Some(&bob_tok), None)
-            .await
-            .0,
-        401
-    );
-    assert_eq!(
-        req(p, "GET", "/api/v1/whoami", &h, Some(&new_tok), None)
-            .await
-            .0,
-        200
-    );
 }
 
 #[tokio::test]
 async fn desk_creates_a_person_and_admins_can_override_listing() {
     use base64::Engine as _;
-    let p = start().await;
+    let t = start().await;
+    let p = t.port;
     let h = format!("127.0.0.1:{p}");
     let body = |s: String| -> serde_json::Value {
         serde_json::from_str(s.split("\r\n\r\n").nth(1).unwrap()).unwrap()
@@ -540,7 +417,7 @@ async fn desk_creates_a_person_and_admins_can_override_listing() {
             "POST",
             "/api/v1/persons",
             &h,
-            Some("usertok"),
+            Some(&t.user),
             Some(create)
         )
         .await
@@ -552,7 +429,7 @@ async fn desk_creates_a_person_and_admins_can_override_listing() {
         "POST",
         "/api/v1/persons",
         &h,
-        Some("admintok"),
+        Some(&t.admin),
         Some(r#"{"name":"mcalsyn","password":"short"}"#),
     )
     .await;
@@ -562,7 +439,7 @@ async fn desk_creates_a_person_and_admins_can_override_listing() {
         "POST",
         "/api/v1/persons",
         &h,
-        Some("admintok"),
+        Some(&t.admin),
         Some(create),
     )
     .await;
@@ -577,6 +454,7 @@ async fn desk_creates_a_person_and_admins_can_override_listing() {
     // Found by handle name and by full name, with the full name shown.
     let find = |q: &'static str| {
         let h = h.clone();
+        let user = t.user.clone();
         async move {
             body(
                 req(
@@ -584,7 +462,7 @@ async fn desk_creates_a_person_and_admins_can_override_listing() {
                     "GET",
                     &format!("/api/v1/directory?q={q}"),
                     &h,
-                    Some("usertok"),
+                    Some(&user),
                     None,
                 )
                 .await
@@ -619,7 +497,7 @@ async fn desk_creates_a_person_and_admins_can_override_listing() {
             "PUT",
             &path,
             &h,
-            Some("usertok"),
+            Some(&t.user),
             Some(r#"{"listed":false}"#)
         )
         .await
@@ -632,7 +510,7 @@ async fn desk_creates_a_person_and_admins_can_override_listing() {
             "PUT",
             &path,
             &h,
-            Some("admintok"),
+            Some(&t.admin),
             Some(r#"{"listed":false,"full_name":"M. Calsyn"}"#)
         )
         .await
@@ -645,7 +523,7 @@ async fn desk_creates_a_person_and_admins_can_override_listing() {
         "GET",
         "/api/v1/directory/entries",
         &h,
-        Some("admintok"),
+        Some(&t.admin),
         None,
     )
     .await;
@@ -666,7 +544,7 @@ async fn desk_creates_a_person_and_admins_can_override_listing() {
             "PUT",
             &path,
             &h,
-            Some("admintok"),
+            Some(&t.admin),
             Some(r#"{"listed":true}"#)
         )
         .await
@@ -675,12 +553,188 @@ async fn desk_creates_a_person_and_admins_can_override_listing() {
     );
     assert_eq!(find("mcalsyn").await.as_array().unwrap().len(), 1);
     assert_eq!(
-        req(p, "DELETE", &path, &h, Some("admintok"), None).await.0,
+        req(p, "DELETE", &path, &h, Some(&t.admin), None).await.0,
         200
     );
     assert!(find("mcalsyn").await.as_array().unwrap().is_empty());
     assert_eq!(
-        req(p, "DELETE", &path, &h, Some("admintok"), None).await.0,
+        req(p, "DELETE", &path, &h, Some(&t.admin), None).await.0,
         404
     );
+}
+
+#[tokio::test]
+async fn everyone_is_a_person_and_admin_rights_are_local() {
+    let t = start().await;
+    let p = t.port;
+    let h = format!("127.0.0.1:{p}");
+    let json = |s: &str| -> serde_json::Value {
+        serde_json::from_str(s.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    // The node admin is a person with a node address.
+    let (_, me) = req(p, "GET", "/api/v1/whoami", &h, Some(&t.admin), None).await;
+    let me = json(&me);
+    assert_eq!(me["name"], "admin");
+    assert_eq!(me["admin"], true);
+    let addr = format!("admin@{}.aegis.mesh", t.node.node_id());
+    assert_eq!(me["person"]["address"], addr.as_str());
+
+    // People, for admins only: the node admin first, then Ana.
+    assert_eq!(
+        req(p, "GET", "/api/v1/people", &h, Some(&t.user), None)
+            .await
+            .0,
+        403
+    );
+    let (c, people) = req(p, "GET", "/api/v1/people", &h, Some(&t.admin), None).await;
+    assert_eq!(c, 200, "{people}");
+    let people = json(&people);
+    assert_eq!(people[0]["node_admin"], true);
+    assert_eq!(people[0]["address"], addr.as_str());
+    let ana = people
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["address"].as_str().unwrap().starts_with("ana-"))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (ana["admin"].as_bool(), ana["kept"].as_bool()),
+        (Some(false), Some(true))
+    );
+    let ana_id = ana["identity_id"].as_str().unwrap().to_string();
+    let admin_id = people[0]["identity_id"].as_str().unwrap().to_string();
+
+    // Admin rights given and taken at once; the node admin keeps theirs.
+    let put = |id: &str, tok: &str, admin: bool| {
+        let (path, body, h, tok) = (
+            format!("/api/v1/people/{id}"),
+            format!(r#"{{"admin":{admin}}}"#),
+            h.clone(),
+            tok.to_string(),
+        );
+        async move { req(p, "PUT", &path, &h, Some(&tok), Some(&body)).await.0 }
+    };
+    assert_eq!(put(&ana_id, &t.user, true).await, 403);
+    assert_eq!(put(&ana_id, &t.admin, true).await, 200);
+    let (_, me) = req(p, "GET", "/api/v1/whoami", &h, Some(&t.user), None).await;
+    assert_eq!(json(&me)["admin"], true);
+    assert_eq!(put(&ana_id, &t.user, false).await, 422, "not your own");
+    assert_eq!(
+        put(&admin_id, &t.user, false).await,
+        422,
+        "not the node admin"
+    );
+    assert_eq!(put(&ana_id, &t.admin, false).await, 200);
+    let (_, me) = req(p, "GET", "/api/v1/whoami", &h, Some(&t.user), None).await;
+    assert_eq!(json(&me)["admin"], false);
+    // The node admin is never listed.
+    assert_eq!(
+        req(
+            p,
+            "PUT",
+            "/api/v1/persons/me/directory",
+            &h,
+            Some(&t.admin),
+            Some(r#"{"listed":true}"#)
+        )
+        .await
+        .0,
+        422
+    );
+
+    // Ana signs in again by name and password, from the archive kept here.
+    let by_name = |name: &str, pw: &str| {
+        let body = format!(r#"{{"name":"{name}","password":"{pw}"}}"#);
+        let h = h.clone();
+        async move { req(p, "POST", "/api/v1/persons/sign-in", &h, None, Some(&body)).await }
+    };
+    let ana_handle = ana["address"]
+        .as_str()
+        .unwrap()
+        .split('@')
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(by_name(&ana_handle, "wrong").await.0, 401);
+    let (c, out) = by_name(&ana_handle, "ana password").await;
+    assert_eq!(c, 200, "{out}");
+    assert_eq!(by_name("nobody-000000", "ana password").await.0, 401);
+    // Mail clients: the archive password while the session lasts.
+    assert!(t.node.log_in(&ana_handle, "ana password").is_some());
+
+    // The admin changes their password: the generated one is no longer kept.
+    let body = format!(
+        r#"{{"old":"{}","new":"a new admin password"}}"#,
+        t.admin_password
+    );
+    let (c, out) = req(
+        p,
+        "POST",
+        "/api/v1/persons/me/password",
+        &h,
+        Some(&t.admin),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(c, 200, "{out}");
+    assert!(t.node.ensure_admin().unwrap().password.is_none());
+    assert_eq!(by_name("admin", &t.admin_password).await.0, 401);
+    let (c, out) = by_name("admin", "a new admin password").await;
+    assert_eq!(c, 200, "{out}");
+    // Signing in again replaced the admin's earlier session.
+    let admin = json(&out)["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        req(p, "GET", "/api/v1/whoami", &h, Some(&t.admin), None)
+            .await
+            .0,
+        401
+    );
+
+    // Archives handed to the node: Ana keeps hers again from the Me page (only hers),
+    // and an admin keeps Bea's for her at the desk (she types her password).
+    use am_host::am_identity::archive::{self, Contents, KdfParams};
+    use base64::Engine as _;
+    let (bea, _) = Contents::create("bea", 0).unwrap();
+    let bea_file = base64::engine::general_purpose::STANDARD
+        .encode(archive::seal(&bea, b"bea password", false, KdfParams::LOW_MEMORY).unwrap());
+    let keep = |path: &str, tok: &str, pw: &str| {
+        let (path, h, tok) = (path.to_string(), h.clone(), tok.to_string());
+        let body = format!(r#"{{"archive":"{bea_file}","password":"{pw}"}}"#);
+        async move { req(p, "POST", &path, &h, Some(&tok), Some(&body)).await }
+    };
+    assert_eq!(
+        keep("/api/v1/persons/me/archive", &admin, "bea password")
+            .await
+            .0,
+        422,
+        "not theirs"
+    );
+    let (_, out) = by_name(&ana_handle, "ana password").await;
+    let ana_tok = json(&out)["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        keep("/api/v1/people/archive", &ana_tok, "bea password")
+            .await
+            .0,
+        403
+    );
+    assert_eq!(keep("/api/v1/people/archive", &admin, "wrong").await.0, 401);
+    let (c, out) = keep("/api/v1/people/archive", &admin, "bea password").await;
+    assert_eq!(c, 200, "{out}");
+    let bea_handle = bea.identity.handle().as_str().to_string();
+    assert_eq!(json(&out)["address"], bea.identity.handle().address());
+    assert_eq!(by_name(&bea_handle, "bea password").await.0, 200);
+
+    // Forgetting Ana here ends her session and her sign-in by name.
+    let path = format!("/api/v1/people/{ana_id}");
+    assert_eq!(req(p, "DELETE", &path, &h, Some(&admin), None).await.0, 200);
+    assert_eq!(
+        req(p, "GET", "/api/v1/whoami", &h, Some(&t.user), None)
+            .await
+            .0,
+        401
+    );
+    assert_eq!(by_name(&ana_handle, "ana password").await.0, 401);
+    let path = format!("/api/v1/people/{admin_id}");
+    assert_eq!(req(p, "DELETE", &path, &h, Some(&admin), None).await.0, 422);
 }

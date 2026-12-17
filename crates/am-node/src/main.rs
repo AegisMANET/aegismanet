@@ -32,7 +32,8 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Print the admin token(s), creating the admin user if needed.
+    /// Show how the node admin signs in (name, address, password), making the node
+    /// admin first if there is none.
     Token,
     /// List driver kinds and other component kinds in this build.
     Components,
@@ -101,12 +102,16 @@ async fn run(cli: &Cli) -> Result<(), String> {
         }
         Cmd::Token => {
             let cfg = load(&path)?;
-            std::fs::create_dir_all(&cfg.node.state_dir).map_err(|e| e.to_string())?;
-            let (auth, _) =
-                am_host::auth::TokenFileAuth::open(&cfg.node.state_dir.join("users.toml"))
-                    .map_err(|e| e.to_string())?;
-            for (name, token) in auth.admin_tokens() {
-                println!("{name}\t{token}");
+            let a =
+                am_host::vault::ensure_admin_in(&cfg.node.state_dir).map_err(|e| e.to_string())?;
+            if a.created {
+                println!("made the node admin");
+            }
+            println!("name\t{}", a.name);
+            println!("address\t{}", a.address);
+            match a.password {
+                Some(p) => println!("password\t{p}"),
+                None => println!("password\t(changed by the admin; not kept)"),
             }
             Ok(())
         }
@@ -139,6 +144,13 @@ async fn run(cli: &Cli) -> Result<(), String> {
 
 async fn daemon(path: PathBuf) -> Result<(), String> {
     let cfg = load(&path)?;
+    // Every node has an admin person from the start; `am-node token` shows how they
+    // sign in.
+    let state = cfg.node.state_dir.clone();
+    tokio::task::spawn_blocking(move || am_host::vault::ensure_admin_in(&state))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     let api = cfg.api.clone();
     let mail = cfg.mail.clone();
     let node = Node::start(cfg, registry(), Some(path.clone()))

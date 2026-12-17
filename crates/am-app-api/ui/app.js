@@ -331,14 +331,15 @@ function addPersonForm(after) {
   const pw2 = el("input", { type: "password", placeholder: "password again", size: 20, autocomplete: "new-password", "aria-label": "New archive password again" });
   const list = el("input", { type: "checkbox" }); list.checked = true;
   const card = el("input", { type: "checkbox" });
+  const keep = el("input", { type: "checkbox" }); keep.checked = true;
   const out = el("div");
   const go = el("button", { class: "act", on: { click: async () => {
     if (pw.value !== pw2.value) { showErr("The two passwords differ."); return; }
     go.disabled = true; go.textContent = "Creating…";
     let r;
-    try { r = await api("POST", "/persons", { full_name: full.value, name: handle.value, password: pw.value, list_in_directory: list.checked, card_factor: card.checked }); }
+    try { r = await api("POST", "/persons", { full_name: full.value, name: handle.value, password: pw.value, list_in_directory: list.checked, card_factor: card.checked, keep: keep.checked }); }
     catch { return; } finally { go.disabled = false; go.textContent = "Create person"; }
-    pw.value = pw2.value = ""; full.value = handle.value = ""; edited = false; list.checked = true; card.checked = false;
+    pw.value = pw2.value = ""; full.value = handle.value = ""; edited = false; list.checked = true; card.checked = false; keep.checked = true;
     const save = () => download(r.file_name, r.archive);
     save();
     out.replaceChildren(el("fieldset", {}, el("legend", {}, "Created: hand this to the person"),
@@ -346,25 +347,76 @@ function addPersonForm(after) {
       table(["", ""], [["Fingerprint", r.fingerprint], ["Listed in the directory", r.listed ? "yes" : "no"],
         ["Archive file", el("span", {}, r.file_name + " (downloaded) ", el("button", { class: "act", on: { click: save } }, "Download again"))]]),
       el("p", {}, el("strong", {}, "Recovery code: "), el("code", {}, r.recovery_code)),
-      el("p", { class: "warn" }, "The recovery code alone recovers this identity" + (r.card_factor ? ", and the archive cannot be opened without it" : "") + ". Have the person write it down and keep it apart from the archive. It is shown only now, and this node does not keep it, the archive or the password."),
+      el("p", { class: "warn" }, "The recovery code alone recovers this identity" + (r.card_factor ? ", and the archive cannot be opened without it" : "") + ". Have the person write it down and keep it apart from the archive. It is shown only now, and this node does not keep it or the password." + (keep.checked || r.kept ? " This node keeps the locked archive, so they can sign in here with their name and password." : "")),
       el("button", { class: "act", on: { click: () => out.replaceChildren() } }, "Done")));
     after();
   } } }, "Create person");
   return el("fieldset", {}, el("legend", {}, "Add person"),
-    el("p", { class: "muted" }, "Create a mesh identity for someone without a phone. They get an address (name part plus six random digits), an archive file to carry, and a recovery code. They sign in anywhere with the file and password."),
+    el("p", { class: "muted" }, "Create a mesh identity for someone without a phone. They get an address (name part plus six random digits), an archive file to carry, and a recovery code. They sign in here with their name and password, and anywhere else with the file and password."),
     el("p", {}, full, " ", handle, el("span", { class: "muted" }, "-NNNNNN@user.aegis.mesh")),
     el("p", {}, pw, " ", pw2),
     el("p", {}, el("label", {}, list, " List in the directory (the person's choice)"), " ",
-      el("label", {}, card, " Also require the recovery code to open the archive")),
+      el("label", {}, card, " Also require the recovery code to open the archive"), " ",
+      el("label", {}, keep, " Keep the locked archive on this node")),
     go, out);
 }
-// Everyone this node knows, listed or not, for admins to list, unlist, rename or remove.
+// Hand the node an archive file to keep: `path` is /persons/me/archive (your own) or
+// /people/archive (an admin, for someone at the desk who types their password).
+function archiveForm(legend, help, path, label, done) {
+  const file = el("input", { type: "file", "aria-label": legend + ": archive file" });
+  const pw = el("input", { type: "password", size: 24, placeholder: "the archive's password", autocomplete: "off", "aria-label": legend + ": password" });
+  const card = el("input", { size: 22, placeholder: "recovery code, if needed", autocomplete: "off", "aria-label": legend + ": recovery code" });
+  const go = el("button", { class: "act", on: { click: async () => {
+    const f = file.files[0];
+    if (!f) { showErr("Choose the archive file."); return; }
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    const body = { archive: btoa(bin), password: pw.value };
+    if (card.value.trim()) body.card = card.value.trim();
+    go.disabled = true;
+    let r;
+    try { r = await api("POST", path, body); } catch { return; } finally { go.disabled = false; }
+    file.value = ""; pw.value = ""; card.value = "";
+    showOk("This node keeps the archive of " + r.address + ": sign in here with that name and password");
+    done(r);
+  } } }, label);
+  return el("fieldset", {}, el("legend", {}, legend), el("p", { class: "muted" }, help),
+    el("p", {}, file), el("p", {}, pw, " ", card), go);
+}
+
+// Change the password of the archive this node keeps for the signed-in person.
+function passwordForm() {
+  const old = el("input", { type: "password", size: 24, placeholder: "current password", autocomplete: "current-password", "aria-label": "Current password" });
+  const pw = el("input", { type: "password", size: 24, placeholder: "new password (8+ characters)", autocomplete: "new-password", "aria-label": "New password" });
+  const pw2 = el("input", { type: "password", size: 20, placeholder: "new password again", autocomplete: "new-password", "aria-label": "New password again" });
+  const go = el("button", { class: "act", on: { click: async () => {
+    if (pw.value !== pw2.value) { showErr("The two new passwords differ."); return; }
+    go.disabled = true;
+    try { await api("POST", "/persons/me/password", { old: old.value, new: pw.value }); }
+    catch { return; } finally { go.disabled = false; }
+    old.value = pw.value = pw2.value = ""; showOk("Password changed for the archive kept here");
+  } } }, "Change password");
+  return el("fieldset", {}, el("legend", {}, "Password"),
+    el("p", { class: "muted" }, "Changes the password of the copy of your archive kept on this node. The file you carry keeps its own password."),
+    el("p", {}, old, " ", pw, " ", pw2), go);
+}
+
+// Everyone this node knows: its admin, and people who signed in or were created here.
+// Admins list or unlist them, rename them, give or take admin rights, or forget them.
 async function peopleTable(box) {
-  const es = await api("GET", "/directory/entries");
+  const es = await api("GET", "/people");
   const put = async (e, body, msg) => { await api("PUT", "/directory/entries/" + e.identity_id, body); showOk(msg); peopleTable(box); };
   const rows = es.map((e) => {
     const lb = el("input", { type: "checkbox", "aria-label": "Listed: " + e.address }); lb.checked = e.listed;
+    if (e.node_admin) { lb.disabled = true; lb.title = "The node's own admin is never listed."; }
     lb.addEventListener("change", () => put(e, { listed: lb.checked }, (lb.checked ? "Listed " : "Unlisted ") + e.address).catch(() => peopleTable(box)));
+    const adm = el("input", { type: "checkbox", "aria-label": "Admin: " + e.address }); adm.checked = e.admin;
+    if (e.node_admin || (me.person && me.person.identity_id === e.identity_id)) { adm.disabled = true; adm.title = e.node_admin ? "The node's own admin." : "You cannot remove your own admin rights."; }
+    adm.addEventListener("change", async () => {
+      try { await api("PUT", "/people/" + e.identity_id, { admin: adm.checked }); }
+      catch { peopleTable(box); return; }
+      showOk((adm.checked ? "Admin rights given to " : "Admin rights taken from ") + e.address); peopleTable(box);
+    });
     const name = el("span");
     const view = () => name.replaceChildren(e.full_name || el("span", { class: "muted" }, "none"), " ", el("button", { class: "act", on: { click: edit } }, "Edit"));
     const edit = () => {
@@ -374,17 +426,17 @@ async function peopleTable(box) {
       name.replaceChildren(f, " ", el("button", { class: "act", on: { click: save } }, "Save"), " ", el("button", { class: "act", on: { click: view } }, "Cancel"));
       f.focus();
     };
-    view();
-    const where = e.via ? el("span", { title: e.via }, "node " + shortId(e.via) + " (by radio)") : "here";
-    return [addressLine(e.address), name, lb, where, e.seen_min ? new Date(e.seen_min * 60000).toLocaleDateString() : "",
-      el("button", { class: "act", on: { click: async () => {
-        if (!confirm("Forget " + e.address + "? Lookups here stop finding them until they sign in here again.")) return;
-        await api("DELETE", "/directory/entries/" + e.identity_id); peopleTable(box);
+    if (e.node_admin) name.replaceChildren(el("span", { class: "muted" }, "this node's admin")); else view();
+    const where = e.node_admin ? "" : e.via ? el("span", { title: e.via }, "node " + shortId(e.via) + " (by radio)") : "here";
+    return [addressLine(e.address), name, lb, adm, e.kept ? "yes" : "", where, e.seen_min ? new Date(e.seen_min * 60000).toLocaleDateString() : "",
+      e.node_admin ? "" : el("button", { class: "act", on: { click: async () => {
+        if (!confirm("Forget " + e.address + " at this node? Their directory entry, kept archive and admin rights here go, and they are signed out. They can sign in again with their archive file.")) return;
+        await api("DELETE", "/people/" + e.identity_id); peopleTable(box);
       } } }, "Forget")];
   });
-  box.replaceChildren(el("h3", {}, "People in this node's directory"),
-    el("p", { class: "muted" }, "Everyone who signed in here or was created here in the last 30 days, and on a gateway also those who signed in at nodes that reach it only by radio. Listing is the person's choice; as an administrator you can change it for them, for example when they cannot come back. On a node that is not a gateway your changes stay on this node."),
-    es.length ? table(["Address", "Full name", "Listed", "Signed in at", "Last seen", ""], rows) : el("p", { class: "muted" }, "Nobody yet."));
+  box.replaceChildren(el("h3", {}, "People"),
+    el("p", { class: "muted" }, "Everyone who signed in here or was created here in the last 30 days, and on a gateway also those who signed in at nodes that reach it only by radio. Listing is the person's choice; as an administrator you can change it for them, for example when they cannot come back. On a node that is not a gateway your listing changes stay on this node. Admin rights hold on this node only. Responder rights come from a credential the person carries, not from here."),
+    table(["Address", "Full name", "Listed", "Admin", "Archive kept", "Signed in at", "Last seen", ""], rows));
 }
 
 const views = {
@@ -616,76 +668,10 @@ const views = {
     refreshTimer = setInterval(() => { if (current === "router" && !document.hidden) draw().catch(() => {}); }, 2000);
   },
   async users(v) {
-    const list = el("div");
-    const gw = (await api("GET", "/status")).gateway;
-    const noResp = "Responder rights travel with a person across the mesh, so only a gateway grants them.";
-    const refresh = async () => {
-      const us = await api("GET", "/users");
-      // Ticking a box saves at once. On a refused change (last admin) the list is reloaded.
-      const role = (u, key) => {
-        const box = el("input", { type: "checkbox", "aria-label": key + " " + u.name });
-        box.checked = u[key];
-        if (key === "responder" && !gw && !u.responder) { box.disabled = true; box.title = noResp; }
-        box.addEventListener("change", async () => {
-          const roles = { admin: u.admin, responder: u.responder, [key]: box.checked };
-          try {
-            await api("PUT", "/users/" + encodeURIComponent(u.name), roles);
-          } catch { refresh(); return; }
-          if (u.name === me.name && !roles.admin) { location.reload(); return; }
-          showOk((box.checked ? "Granted " : "Removed ") + key + (box.checked ? " to " : " from ") + u.name);
-          refresh();
-        });
-        return box;
-      };
-      const tokenOut = el("p", { class: "muted" });
-      // The full name cell: text with an Edit button, or an input with Save and Cancel.
-      const nameCell = (u) => {
-        const cell = el("span");
-        const view = () => cell.replaceChildren(u.full_name || el("span", { class: "muted" }, "none"), " ",
-          el("button", { class: "act", on: { click: edit } }, "Edit"));
-        const edit = () => {
-          const f = el("input", { value: u.full_name || "", size: 24, "aria-label": "Full name of " + u.name });
-          const save = async () => {
-            await api("PUT", "/users/" + encodeURIComponent(u.name), { admin: u.admin, responder: u.responder, full_name: f.value });
-            showOk("Saved " + u.name); refresh();
-          };
-          f.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); if (e.key === "Escape") view(); });
-          cell.replaceChildren(f, " ", el("button", { class: "act", on: { click: save } }, "Save"), " ",
-            el("button", { class: "act", on: { click: view } }, "Cancel"));
-          f.focus();
-        };
-        view();
-        return cell;
-      };
-      const newToken = (u) => el("button", { class: "act", title: "Replace this user's token (also their mail password). The old one stops working.", on: { click: async () => {
-        if (!confirm("Give " + u.name + " a new token? The old token and mail password stop working at once.")) return;
-        const r = await api("POST", "/users/" + encodeURIComponent(u.name) + "/token");
-        tokenOut.textContent = "New token for " + u.name + " (shown once; also the mail password): " + r.token;
-        if (u.name === me.name) { token = r.token; sessionStorage.setItem("am-token", token); }
-      } } }, "New token");
-      list.replaceChildren(table(["User", "Full name", "Admin", "Responder", ""], us.map((u) => [u.name, nameCell(u), role(u, "admin"), role(u, "responder"),
-        el("span", {}, newToken(u), " ",
-          el("button", { class: "act", on: { click: async () => { await api("DELETE", "/users/" + encodeURIComponent(u.name)); refresh(); } } }, "Remove"))])), tokenOut);
-    };
     const people = el("div");
-    const name = el("input", { placeholder: "user name", "aria-label": "User name" });
-    const full = el("input", { placeholder: "full name (optional)", size: 24, "aria-label": "Full name" });
-    const adm = el("input", { type: "checkbox" }), resp = el("input", { type: "checkbox" });
-    if (!gw) { resp.disabled = true; resp.title = noResp; }
-    const out = el("p", { class: "muted" });
-    v.replaceChildren(list,
-      el("fieldset", {}, el("legend", {}, "Add user"),
-        el("p", { class: "muted" }, "A local account on this node, for operators and mail clients. It has no mesh address: use Add person below to give someone one. Admin rights hold on this node only." + (gw ? "" : " " + noResp)),
-        name, " ", full, " ", el("label", {}, adm, " admin"), " ", el("label", {}, resp, " responder"), " ",
-        el("button", { class: "act", on: { click: async () => {
-          const r = await api("POST", "/users", { name: name.value, full_name: full.value, admin: adm.checked, responder: resp.checked });
-          out.textContent = "Token for " + name.value + " (shown once; also the mail password): " + r.token;
-          name.value = ""; full.value = ""; adm.checked = false; resp.checked = false;
-          refresh();
-        } } }, "Add"), out),
-      addPersonForm(() => peopleTable(people)), people);
-    peopleTable(people).catch(() => {});
-    await refresh();
+    v.replaceChildren(people, addPersonForm(() => peopleTable(people)),
+      archiveForm("Keep a person's archive", "For someone who already has an identity (an .aegis file from a phone or another node) and wants to sign in here by name. They type their own password; this node checks it opens the file and does not keep it.", "/people/archive", "Keep it here", () => peopleTable(people)));
+    await peopleTable(people);
   },
   async me(v) {
     const id = await api("GET", "/persons/me/identity");
@@ -700,10 +686,15 @@ const views = {
       el("p", {}, addressLine(id.address)),
       el("p", { class: "muted" }, "Give people this whole address, number included: other people may have chosen the same name. They can scan the code below with the AegisMANET app or copy it from here."),
       qrCanvas(id.address_qr),
-      table(["", ""], [["Fingerprint", id.fingerprint], ["Signed in until", new Date(me.person.expires_min * 60000).toLocaleString()]]),
-      el("fieldset", {}, el("legend", {}, "Directory"),
+      table(["", ""], [["Sign-in name", id.handle], ["Fingerprint", id.fingerprint], ["Signed in until", new Date(me.person.expires_min * 60000).toLocaleString()]]),
+      id.node_admin ? el("p", { class: "muted" }, "You are this node's own admin. This address reaches you by node id; it is never listed in a directory nor sent to the gateways.") : el("fieldset", {}, el("legend", {}, "Directory"),
         el("label", {}, listed, " List me in the directory, so people who know my name can find my address"),
         el("p", { class: "muted" }, "Your choice. It goes to the gateways, which share it across the mesh: anyone can then look up your name and see the addresses, full names and fingerprints listed under it. A node off the internet sends it by radio when it reaches a gateway. Gateway administrators can also change your listing, for example if you cannot come back.")),
+      id.kept ? passwordForm() : "",
+      id.kept
+        ? el("details", {}, el("summary", {}, "Replace the copy of my archive kept here"),
+          archiveForm("Replace my archive", "For example after your phone changed your archive. It must be yours; its password becomes the one to sign in here with.", "/persons/me/archive", "Replace", () => show("me")))
+        : archiveForm("Keep my archive on this node", "This node does not keep your archive yet. Give it your .aegis file and its password, and you can sign in here with your name and password next time. The copy stays locked by your password.", "/persons/me/archive", "Keep it here", () => show("me")),
       el("button", { class: "act", on: { click: async () => {
         await api("POST", "/persons/sign-out"); sessionStorage.removeItem("am-token"); location.reload();
       } } }, "Sign out"));
@@ -764,26 +755,33 @@ async function start() {
   $("#login").classList.add("hidden");
   $("#who").textContent = (me.person ? me.person.address : me.name) + (me.admin ? " (admin)" : "");
   const tabs = (me.person ? ["me"] : []).concat(["status", "router", "links", "drivers", "mode", "messages", "directory"], me.admin ? ["users", "events"] : []);
-  $("#tabs").replaceChildren(...tabs.map((t) => el("button", { "data-v": t, on: { click: () => show(t) } }, t[0].toUpperCase() + t.slice(1))));
+  const label = { users: "People" };
+  $("#tabs").replaceChildren(...tabs.map((t) => el("button", { "data-v": t, on: { click: () => show(t) } }, label[t] || t[0].toUpperCase() + t.slice(1))));
   show(me.person ? "me" : "status");
   refreshSaved();
   events().catch(() => {});
 }
-$("#go").addEventListener("click", () => { token = $("#tok").value.trim(); start(); });
-// A person signs in with their identity archive and its password.
+// A person signs in by name and password (the node keeps their archive), or with their
+// archive file the first time.
 $("#p-go").addEventListener("click", async () => {
   const f = $("#p-archive").files[0];
-  if (!f) { showErr("Choose your identity archive file."); return; }
-  const bytes = new Uint8Array(await f.arrayBuffer());
-  let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  const body = { archive: btoa(bin), password: $("#p-pw").value, list_in_directory: $("#p-list").checked };
+  const body = { password: $("#p-pw").value };
+  if (f) {
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    Object.assign(body, { archive: btoa(bin), keep: $("#p-keep").checked, list_in_directory: $("#p-list").checked });
+  } else {
+    body.name = $("#p-name").value.trim();
+    if (!body.name) { showErr("Type your name, or open \"This node does not have my archive yet\" and choose your archive file."); return; }
+  }
   const card = $("#p-card").value.trim(); if (card) body.card = card;
   $("#p-go").disabled = true;
   try {
     const r = await fetch("/api/v1/persons/sign-in", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) { showErr(r.status === 401 ? "Wrong password or recovery code." : d.error || r.statusText); return; }
+    if (!r.ok) { showErr(r.status === 401 ? (f ? "Wrong password or recovery code." : "Unknown name or wrong password. If this node does not have your archive yet, sign in with the file.") : d.error || r.statusText); return; }
     $("#p-pw").value = ""; token = d.token; start();
   } finally { $("#p-go").disabled = false; }
 });
+$("#p-pw").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#p-go").click(); });
 if (token) start();

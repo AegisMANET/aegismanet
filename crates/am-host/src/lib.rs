@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admins;
 pub mod auth;
 pub mod caps;
 pub mod config;
@@ -42,6 +43,7 @@ pub mod registry;
 pub mod sim;
 pub mod store;
 pub mod util;
+pub mod vault;
 pub mod wire;
 
 pub use am_identity;

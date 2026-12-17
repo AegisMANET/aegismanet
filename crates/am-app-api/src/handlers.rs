@@ -395,83 +395,118 @@ pub async fn remove_driver(
     ok()
 }
 
-pub async fn users(State(st): State<AppState>, h: HeaderMap) -> R<Vec<Principal>> {
+/// Everyone known at this node (admin only): the node admin, people who signed in or
+/// were created here, and whether each has admin rights or an archive kept here.
+pub async fn people(State(st): State<AppState>, h: HeaderMap) -> R<Vec<am_host::node::PersonView>> {
     admin(&st, &h)?;
-    Ok(Json(st.node.auth().users()))
+    Ok(Json(st.node.people()))
 }
 
-/// Responder rights travel with a person across the mesh, so only a gateway grants
-/// them. Admin rights are this node's alone.
-fn responder_here(st: &AppState) -> Result<(), ApiError> {
-    if st.node.is_gateway() {
-        Ok(())
-    } else {
-        Err(am_host::HostError::Refused(
-            "responder rights are granted at a gateway; this node is not one".into(),
-        )
-        .into())
-    }
-}
-
-pub async fn add_user(State(st): State<AppState>, h: HeaderMap, Json(p): Json<Principal>) -> R {
-    admin(&st, &h)?;
-    if p.responder {
-        responder_here(&st)?;
-    }
-    let token = st.node.auth().add_user(p)?;
-    Ok(Json(json!({ "token": token })))
-}
-
-/// Body of `PUT /users/{name}`.
-#[derive(serde::Deserialize)]
-pub struct UserEdit {
+/// Body of `PUT /people/{id}`.
+#[derive(Deserialize)]
+pub struct PersonEdit {
     admin: bool,
-    responder: bool,
-    /// Omitted: keep the current full name.
-    #[serde(default)]
-    full_name: Option<String>,
 }
 
-pub async fn update_user(
+/// Give a person admin rights on this node, or take them away (admin only).
+pub async fn edit_person(
     State(st): State<AppState>,
     h: HeaderMap,
-    Path(name): Path<String>,
-    Json(r): Json<UserEdit>,
+    Path(id): Path<String>,
+    Json(b): Json<PersonEdit>,
 ) -> R {
-    admin(&st, &h)?;
-    let auth = st.node.auth();
-    let was = auth.users().into_iter().find(|u| u.name == name);
-    if r.responder && !was.as_ref().is_some_and(|u| u.responder) {
-        responder_here(&st)?;
+    let by = admin(&st, &h)?;
+    if by.person.as_ref().is_some_and(|p| p.identity_id == id) && !b.admin {
+        return Err(
+            am_host::HostError::Refused("you cannot remove your own admin rights".into()).into(),
+        );
     }
-    let full_name = match r.full_name {
-        Some(f) => f,
-        None => was.map(|u| u.full_name).unwrap_or_default(),
-    };
-    auth.update_user(Principal {
-        name,
-        full_name,
-        admin: r.admin,
-        responder: r.responder,
-        person: None,
-    })?;
+    st.node.set_admin(&id, b.admin)?;
+    tracing::info!(admin = %by.name, person = %id, granted = b.admin, "admin rights changed");
     ok()
 }
 
-/// Give a user a new token; the old one stops working at once.
-pub async fn new_user_token(
-    State(st): State<AppState>,
-    h: HeaderMap,
-    Path(name): Path<String>,
-) -> R {
-    admin(&st, &h)?;
-    let token = st.node.auth().new_token(&name)?;
-    Ok(Json(json!({ "token": token })))
+/// Forget a person at this node: directory entry, kept archive, admin rights, sessions
+/// (admin only).
+pub async fn forget_person(State(st): State<AppState>, h: HeaderMap, Path(id): Path<String>) -> R {
+    let by = admin(&st, &h)?;
+    if !st.node.forget_person(&id)? {
+        return Err(am_host::HostError::NotFound(format!("person {id}")).into());
+    }
+    tracing::info!(admin = %by.name, person = %id, "person forgotten at this node");
+    ok()
 }
 
-pub async fn remove_user(State(st): State<AppState>, h: HeaderMap, Path(name): Path<String>) -> R {
-    admin(&st, &h)?;
-    st.node.auth().remove_user(&name)?;
+/// Body of `POST /persons/me/archive` and `POST /people/archive`.
+#[derive(Deserialize)]
+pub struct KeepBody {
+    /// The archive file, base64.
+    archive: String,
+    /// Its password: checked, not kept.
+    password: String,
+    #[serde(default)]
+    card: Option<String>,
+}
+
+async fn keep(st: &AppState, b: KeepBody, only: Option<String>) -> R {
+    use base64::Engine as _;
+    let archive = base64::engine::general_purpose::STANDARD
+        .decode(b.archive.trim())
+        .map_err(|_| am_host::HostError::Refused("archive is not base64".into()))?;
+    let node = st.node.clone();
+    let address = tokio::task::spawn_blocking(move || {
+        node.keep_archive(&archive, &b.password, b.card.as_deref(), only.as_deref())
+    })
+    .await
+    .map_err(|e| am_host::HostError::Refused(format!("archive task: {e}")))??;
+    Ok(Json(json!({ "address": address })))
+}
+
+/// The caller keeps (or replaces) the copy of their own archive at this node.
+pub async fn keep_own_archive(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<KeepBody>,
+) -> R {
+    let p = principal(&st, &h)?;
+    let id = p
+        .person
+        .map(|x| x.identity_id)
+        .ok_or(am_host::HostError::Unauthorized)?;
+    keep(&st, b, Some(id)).await
+}
+
+/// An admin keeps a person's archive at this node for them (the person types their
+/// password), so they can sign in here by name.
+pub async fn keep_archive_for(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<KeepBody>,
+) -> R {
+    let by = admin(&st, &h)?;
+    let r = keep(&st, b, None).await?;
+    tracing::info!(admin = %by.name, "archive kept for a person");
+    Ok(r)
+}
+
+/// Body of `POST /persons/me/password`.
+#[derive(Deserialize)]
+pub struct PasswordChange {
+    old: String,
+    new: String,
+}
+
+/// The caller changes the password of the archive this node keeps for them.
+pub async fn change_password(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<PasswordChange>,
+) -> R {
+    let p = principal(&st, &h)?;
+    let node = st.node.clone();
+    tokio::task::spawn_blocking(move || node.change_password(&p, &b.old, &b.new))
+        .await
+        .map_err(|e| am_host::HostError::Refused(format!("password task: {e}")))??;
     ok()
 }
 
@@ -488,8 +523,12 @@ pub async fn save_config(State(st): State<AppState>, h: HeaderMap) -> R {
 
 #[derive(Deserialize)]
 pub struct SignInBody {
-    /// The archive file, base64.
-    archive: String,
+    /// The archive file, base64; or leave it out and give `name`.
+    #[serde(default)]
+    archive: Option<String>,
+    /// Who signs in, when the node keeps their archive: `admin`, a handle or an address.
+    #[serde(default)]
+    name: Option<String>,
     password: String,
     /// Recovery card code, if the archive needs it.
     #[serde(default)]
@@ -498,30 +537,46 @@ pub struct SignInBody {
     /// untick it.
     #[serde(default = "yes")]
     list_in_directory: bool,
+    /// Keep the archive at this node for signing in by name later. Ticked unless the
+    /// person unticks it.
+    #[serde(default = "yes")]
+    keep: bool,
 }
 
 fn yes() -> bool {
     true
 }
 
-/// Sign a person in from their archive. Needs no token: the archive and password are
-/// the credentials. Returns the principal and the session token.
+/// Sign a person in, by name and password from the archive this node keeps, or from
+/// their archive file. Needs no token: these are the credentials. Returns the principal
+/// and the session token.
 pub async fn person_sign_in(
     State(st): State<AppState>,
     Json(b): Json<SignInBody>,
 ) -> R<am_host::SignedIn> {
     use base64::Engine as _;
-    let archive = base64::engine::general_purpose::STANDARD
-        .decode(b.archive.trim())
-        .map_err(|_| am_host::HostError::Refused("archive is not base64".into()))?;
+    let archive = b
+        .archive
+        .as_deref()
+        .map(|a| {
+            base64::engine::general_purpose::STANDARD
+                .decode(a.trim())
+                .map_err(|_| am_host::HostError::Refused("archive is not base64".into()))
+        })
+        .transpose()?;
     let node = st.node.clone();
-    let signed = tokio::task::spawn_blocking(move || {
-        node.sign_in(&am_host::SignIn {
-            archive: &archive,
+    let signed = tokio::task::spawn_blocking(move || match (&archive, &b.name) {
+        (Some(archive), _) => node.sign_in(&am_host::SignIn {
+            archive,
             password: b.password.as_bytes(),
             card: b.card.as_deref(),
             list_in_directory: b.list_in_directory,
-        })
+            keep: b.keep,
+        }),
+        (None, Some(name)) => node.sign_in_name(name, &b.password, b.card.as_deref()),
+        (None, None) => Err(am_host::HostError::Refused(
+            "give your name, or your archive file".into(),
+        )),
     })
     .await
     .map_err(|e| am_host::HostError::Refused(format!("sign-in task: {e}")))??;
@@ -553,11 +608,18 @@ pub async fn person_identity(State(st): State<AppState>, h: HeaderMap) -> R {
         .persons()
         .identity_doc(token)
         .ok_or(am_host::HostError::Unauthorized)?;
-    let address = doc.handle().address();
+    let p = principal(&st, &h)?;
+    let address = p
+        .person
+        .as_ref()
+        .map_or_else(|| doc.handle().address(), |x| x.address.clone());
     let identity_id = am_host::util::hex(&doc.identity_id().0);
+    let node_admin = p.name == am_host::vault::ADMIN_NAME;
     Ok(Json(json!({
         "address": address,
-        "handle": doc.handle().as_str(),
+        "handle": p.name,
+        "node_admin": node_admin,
+        "kept": st.node.people().iter().any(|x| x.identity_id == identity_id && x.kept),
         "identity_id": identity_id,
         "fingerprint": am_host::am_identity::fingerprint(&doc.identity_id()),
         "listed": st.node.directory().is_listed(&identity_id),
@@ -582,7 +644,7 @@ pub async fn person_listing(
         am_host::HostError::Refused("only a signed-in person can be listed".into())
     })?;
     st.node
-        .set_own_listing(bearer(&h).unwrap_or_default(), &person, b.listed);
+        .set_own_listing(bearer(&h).unwrap_or_default(), &person, b.listed)?;
     Ok(Json(json!({ "listed": b.listed })))
 }
 
@@ -685,6 +747,9 @@ pub struct NewPersonBody {
     card_factor: bool,
     #[serde(default = "yes")]
     list_in_directory: bool,
+    /// Keep the archive here, so they can sign in here by name and password.
+    #[serde(default = "yes")]
+    keep: bool,
 }
 
 /// Create a person identity at the desk (admin only). Returns the archive file (base64)
@@ -704,6 +769,7 @@ pub async fn create_person(
             password: &b.password,
             card_factor: b.card_factor,
             list_in_directory: b.list_in_directory,
+            keep: b.keep,
         })
     })
     .await

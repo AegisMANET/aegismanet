@@ -27,7 +27,6 @@ profile = "unlicensed"      # built in: unlicensed, licensed, emergency
 [components]
 policy = { kind = "baseline" }      # or "receive-only"
 store = { kind = "file" }           # or "memory"
-auth = { kind = "token-file" }
 
 # The router. "dtn" is the live dtn-core router (am-node builds); "local-only" never
 # transmits; "flood-test" floods every link, for lab tests of drivers only.

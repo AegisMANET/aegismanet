@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::auth::{Authenticator, TokenFileAuth};
 use crate::caps::InterfaceKind;
 use crate::config::DriverConfig;
 use crate::driver::{parse_config, DriverFactory, DriverKind};
@@ -33,8 +32,6 @@ pub type PolicyFactory = Factory<Arc<dyn PolicyProvider>>;
 pub type ForwarderFactory = Factory<Box<dyn Forwarder>>;
 /// Store factory.
 pub type StoreFactory = Factory<Arc<dyn MessageStore>>;
-/// Authenticator factory.
-pub type AuthFactory = Factory<Arc<dyn Authenticator>>;
 
 /// How sure a detector is that a device is usable as-is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
@@ -76,7 +73,6 @@ pub struct Registry {
     policies: BTreeMap<&'static str, PolicyFactory>,
     forwarders: BTreeMap<&'static str, ForwarderFactory>,
     stores: BTreeMap<&'static str, StoreFactory>,
-    auths: BTreeMap<&'static str, AuthFactory>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -100,8 +96,7 @@ const fn four() -> u8 {
 
 impl Registry {
     /// The components in this crate: `sim` driver; `baseline` and `receive-only`
-    /// policies; `local-only` and `flood-test` forwarders; `memory` and `file` stores;
-    /// `token-file` authenticator.
+    /// policies; `local-only` and `flood-test` forwarders; `memory` and `file` stores.
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut r = Self::default();
@@ -139,17 +134,6 @@ impl Registry {
             Arc::new(|c| {
                 Ok(Arc::new(FileStore::open(&c.state_dir.join("messages"))?)
                     as Arc<dyn MessageStore>)
-            }),
-        );
-        r.add_auth(
-            "token-file",
-            Arc::new(|c| {
-                let path = c.state_dir.join("users.toml");
-                let (auth, created) = TokenFileAuth::open(&path)?;
-                if created.is_some() {
-                    tracing::warn!(path = %path.display(), "created user 'admin'; its token is in this file");
-                }
-                Ok(Arc::new(auth) as Arc<dyn Authenticator>)
             }),
         );
         r
@@ -206,11 +190,6 @@ impl Registry {
         self.stores.insert(kind, f);
     }
 
-    /// Register an authenticator kind.
-    pub fn add_auth(&mut self, kind: &'static str, f: AuthFactory) {
-        self.auths.insert(kind, f);
-    }
-
     /// A driver kind.
     ///
     /// # Errors
@@ -226,14 +205,13 @@ impl Registry {
         self.drivers.values()
     }
 
-    /// Names of registered policy, forwarder, store and authenticator kinds.
+    /// Names of registered policy, forwarder and store kinds.
     #[must_use]
     pub fn component_kinds(&self) -> BTreeMap<&'static str, Vec<&'static str>> {
         BTreeMap::from([
             ("policy", self.policies.keys().copied().collect()),
             ("forwarder", self.forwarders.keys().copied().collect()),
             ("store", self.stores.keys().copied().collect()),
-            ("auth", self.auths.keys().copied().collect()),
         ])
     }
 
@@ -280,20 +258,5 @@ impl Registry {
             .stores
             .get(kind)
             .ok_or_else(|| HostError::NotFound(format!("store '{kind}'")))?)(ctx)
-    }
-
-    /// Build an authenticator.
-    ///
-    /// # Errors
-    /// Unknown kind or bad configuration.
-    pub fn auth(
-        &self,
-        kind: &str,
-        ctx: &ComponentCtx<'_>,
-    ) -> Result<Arc<dyn Authenticator>, HostError> {
-        (self
-            .auths
-            .get(kind)
-            .ok_or_else(|| HostError::NotFound(format!("authenticator '{kind}'")))?)(ctx)
     }
 }

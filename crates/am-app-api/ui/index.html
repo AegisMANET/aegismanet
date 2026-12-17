@@ -48,16 +48,20 @@
 <main>
   <section id="login">
     <fieldset>
-      <legend>Sign in as a person</legend>
-      <p class="muted">With your identity archive (the file you carry) and its password.</p>
-      <p><input id="p-archive" type="file" aria-label="Identity archive"></p>
-      <p><input id="p-pw" type="password" size="30" placeholder="password" autocomplete="off" aria-label="Archive password">
-        <input id="p-card" size="24" placeholder="recovery code, if needed" autocomplete="off" aria-label="Recovery code"></p>
-      <p><label><input id="p-list" type="checkbox" checked> List me in the directory, so people who know my name can find my address</label></p>
+      <legend>Sign in</legend>
+      <p class="muted">With your name (such as <code>jane.smith-123456</code>, or <code>admin</code> for this node's admin) and password. <code>am-node token</code> shows the admin's.</p>
+      <p><input id="p-name" size="30" placeholder="name" autocomplete="username" aria-label="Name">
+        <input id="p-pw" type="password" size="30" placeholder="password" autocomplete="current-password" aria-label="Password"></p>
+      <details id="p-more">
+        <summary>This node does not have my archive yet</summary>
+        <p class="muted">Sign in once with your identity archive (the .aegis file you carry). Leave "keep" ticked to sign in here by name next time.</p>
+        <p><input id="p-archive" type="file" aria-label="Identity archive"></p>
+        <p><label><input id="p-keep" type="checkbox" checked> Keep my archive on this node (it stays locked by my password)</label></p>
+        <p><label><input id="p-list" type="checkbox" checked> List me in the directory, so people who know my name can find my address</label></p>
+      </details>
+      <p><input id="p-card" size="24" placeholder="recovery code, if needed" autocomplete="off" aria-label="Recovery code"></p>
       <button class="act" id="p-go">Sign in</button>
     </fieldset>
-    <p>Operators and local accounts: paste an access token. The first run puts the admin token in <code>users.toml</code> in the node's state folder (<code>am-node token</code> prints it).</p>
-    <input id="tok" type="password" size="52" autocomplete="off"> <button class="act" id="go">Sign in</button>
   </section>
   <section id="v-me" class="view hidden"></section>
   <section id="v-directory" class="view hidden"></section>

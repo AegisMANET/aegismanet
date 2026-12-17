@@ -10,7 +10,9 @@
 //!
 //! A signed-in person is a [`Principal`] named by their handle, with a random session
 //! secret as their token, so REST, SMTP and IMAP work unchanged. Their responder role
-//! comes from a verified credential chain naming their root key, not from a local flag.
+//! comes from a verified credential chain naming their root key, not from a local flag;
+//! their admin rights from this node's own list (see [`crate::admins`]). There are no
+//! other accounts: the node's own admin is a person too (see [`crate::vault`]).
 
 use std::sync::{Mutex, RwLock};
 
@@ -56,6 +58,18 @@ pub struct SignIn<'a> {
     /// The person's choice to be listed in this node's directory (see
     /// [`crate::directory`]). Sign-in forms show it ticked; only the person changes it.
     pub list_in_directory: bool,
+    /// Keep a copy of the (sealed) archive at this node, so the person can sign in here
+    /// later with their name and password (see [`crate::vault`]).
+    pub keep: bool,
+}
+
+/// How the node sees a person who signs in: set by the node, not the person.
+#[derive(Debug, Clone, Default)]
+pub struct Standing {
+    /// Admin rights on this node.
+    pub admin: bool,
+    /// The node's own admin: signs in as `admin` with this address.
+    pub node_admin_address: Option<String>,
 }
 
 /// A successful sign-in.
@@ -69,6 +83,9 @@ pub struct SignedIn {
 
 struct Session {
     token: String,
+    // Keyed hash of the password, so a mail client logging in again while the session
+    // lasts need not open the archive again.
+    password: Option<[u8; 32]>,
     principal: Principal,
     doc: IdentityDoc,
     signer: DeviceSigner,
@@ -79,9 +96,10 @@ struct Session {
 }
 
 /// The node's signed-in persons.
-#[derive(Default)]
 pub struct PersonSessions {
     sessions: RwLock<Vec<Session>>,
+    // Key for the password hashes, made fresh at start.
+    pw_key: [u8; 32],
     // Argon2id at 256 MiB per attempt: one sign-in at a time, so a flood of attempts
     // cannot exhaust memory.
     gate: Mutex<()>,
@@ -99,6 +117,16 @@ fn now_min() -> u32 {
     u32::try_from(util::now_ms() / 60_000).unwrap_or(u32::MAX)
 }
 
+impl Default for PersonSessions {
+    fn default() -> Self {
+        Self {
+            sessions: RwLock::default(),
+            pw_key: util::random_bytes(),
+            gate: Mutex::default(),
+        }
+    }
+}
+
 impl PersonSessions {
     /// No one signed in.
     #[must_use]
@@ -107,60 +135,83 @@ impl PersonSessions {
     }
 
     /// Sign a person in from their archive. Blocks for the archive's key derivation
-    /// (about a second); call it off the async runtime.
-    ///
-    /// `taken` says whether a local account already uses a name, so a person cannot
-    /// sign in as, say, `admin`.
+    /// (about a second); call it off the async runtime. `standing` is how this node
+    /// sees the person (`standing(identity id)`), asked once the archive is open.
     ///
     /// # Errors
     /// [`HostError::Unauthorized`] for a wrong password or card, [`HostError::Refused`]
     /// for an archive that needs the card or cannot be read, [`HostError::Conflict`] if
-    /// the handle is in use by a local account or another person.
+    /// another person with the same handle is signed in.
     pub fn sign_in(
         &self,
         req: &SignIn<'_>,
         trust: &TrustConfig,
-        taken: &dyn Fn(&str) -> bool,
-    ) -> Result<SignedIn, HostError> {
-        self.sign_in_with(req, trust, taken, &ReadPolicy::default(), now_min())
+        standing: &dyn Fn(&str) -> Standing,
+    ) -> Result<(SignedIn, IdentityDoc), HostError> {
+        self.sign_in_with(req, trust, standing, &ReadPolicy::default(), now_min())
+    }
+
+    /// Open an archive (one at a time: each opening takes 256 MiB for a second).
+    /// Blocks; call it off the async runtime.
+    ///
+    /// # Errors
+    /// [`HostError::Unauthorized`] for a wrong password or card, [`HostError::Refused`]
+    /// for an archive that needs the card or cannot be read.
+    pub fn open(
+        &self,
+        archive: &[u8],
+        password: &[u8],
+        card: Option<&str>,
+    ) -> Result<archive::Contents, HostError> {
+        self.open_with(archive, password, card, &ReadPolicy::default())
+    }
+
+    fn open_with(
+        &self,
+        archive: &[u8],
+        password: &[u8],
+        card: Option<&str>,
+        policy: &ReadPolicy,
+    ) -> Result<archive::Contents, HostError> {
+        let card = card
+            .map(RecoveryCard::parse)
+            .transpose()
+            .map_err(|_| HostError::Refused("the recovery code is mistyped".into()))?;
+        let _one = self.gate.lock().expect("lock");
+        archive::open(archive, password, card.as_ref(), policy).map_err(|e| match e {
+            am_identity::Error::ArchiveLocked => HostError::Unauthorized,
+            am_identity::Error::CardRequired => {
+                HostError::Refused("this archive also needs its recovery card".into())
+            }
+            other => HostError::Refused(format!("archive: {other}")),
+        })
+    }
+
+    fn pw_hash(&self, password: &[u8]) -> [u8; 32] {
+        *blake3::keyed_hash(&self.pw_key, password).as_bytes()
     }
 
     fn sign_in_with(
         &self,
         req: &SignIn<'_>,
         trust: &TrustConfig,
-        taken: &dyn Fn(&str) -> bool,
+        standing: &dyn Fn(&str) -> Standing,
         policy: &ReadPolicy,
         now: u32,
-    ) -> Result<SignedIn, HostError> {
-        let card = req
-            .card
-            .map(RecoveryCard::parse)
-            .transpose()
-            .map_err(|_| HostError::Refused("the recovery code is mistyped".into()))?;
-        let contents = {
-            let _one = self.gate.lock().expect("lock");
-            archive::open(req.archive, req.password, card.as_ref(), policy)
-        }
-        .map_err(|e| match e {
-            am_identity::Error::ArchiveLocked => HostError::Unauthorized,
-            am_identity::Error::CardRequired => {
-                HostError::Refused("this archive also needs its recovery card".into())
-            }
-            other => HostError::Refused(format!("archive: {other}")),
-        })?;
+    ) -> Result<(SignedIn, IdentityDoc), HostError> {
+        let contents = self.open_with(req.archive, req.password, req.card, policy)?;
         let doc = contents.identity.clone();
         if doc.successor().is_some() {
             return Err(HostError::Refused(
                 "this identity has moved to a successor".into(),
             ));
         }
-        let handle = doc.handle().as_str().to_string();
-        if taken(&handle) {
-            return Err(HostError::Conflict(format!(
-                "a local account is named {handle}"
-            )));
-        }
+        let identity_id = util::hex(&doc.identity_id().0);
+        let st = standing(&identity_id);
+        let (handle, address) = match &st.node_admin_address {
+            Some(a) => (crate::vault::ADMIN_NAME.to_string(), a.clone()),
+            None => (doc.handle().as_str().to_string(), doc.handle().address()),
+        };
 
         // A session key for a few hours; the root is dropped (and zeroed) at the end of
         // this function.
@@ -188,11 +239,11 @@ impl PersonSessions {
         let principal = Principal {
             name: handle.clone(),
             full_name: String::new(),
-            admin: false,
+            admin: st.admin || st.node_admin_address.is_some(),
             responder,
             person: Some(PersonRef {
-                identity_id: util::hex(&doc.identity_id().0),
-                address: doc.handle().address(),
+                identity_id,
+                address,
                 fingerprint: am_identity::fingerprint(&doc.identity_id()),
                 device: util::hex(&cert.reference().0),
                 expires_min: cert.not_after(),
@@ -201,8 +252,9 @@ impl PersonSessions {
         let token = new_token();
         let session = Session {
             token: token.clone(),
+            password: Some(self.pw_hash(req.password)),
             principal: principal.clone(),
-            doc,
+            doc: doc.clone(),
             signer,
             archive_key: contents.archive_key.clone(),
             expires: cert.not_after(),
@@ -222,7 +274,54 @@ impl PersonSessions {
         sessions.retain(|s| s.doc.identity_id() != id);
         sessions.push(session);
         tracing::info!(person = %handle, "person signed in");
-        Ok(SignedIn { principal, token })
+        Ok((SignedIn { principal, token }, doc))
+    }
+
+    /// The person signed in as `user` (handle, address or `admin`) whose password is
+    /// `password`, while their session lasts: what a mail client logging in again gets
+    /// without the archive being opened again.
+    #[must_use]
+    pub fn by_password(&self, user: &str, password: &str) -> Option<Principal> {
+        let now = now_min();
+        let h = self.pw_hash(password.as_bytes());
+        self.sessions
+            .read()
+            .expect("lock")
+            .iter()
+            .find(|s| {
+                s.expires >= now
+                    && s.password.is_some_and(|p| util::ct_eq(&p, &h))
+                    && names(&s.principal, user)
+            })
+            .map(|s| s.principal.clone())
+    }
+
+    /// Give or take admin rights from a signed-in person at once.
+    pub fn set_admin(&self, identity_id: &str, admin: bool) {
+        for s in self.sessions.write().expect("lock").iter_mut() {
+            let node_admin = s.principal.name == crate::vault::ADMIN_NAME;
+            if s.principal
+                .person
+                .as_ref()
+                .is_some_and(|p| p.identity_id == identity_id)
+                && !node_admin
+            {
+                s.principal.admin = admin;
+            }
+        }
+    }
+
+    /// End every session of a person. Returns how many.
+    pub fn sign_out_person(&self, identity_id: &str) -> usize {
+        let mut sessions = self.sessions.write().expect("lock");
+        let before = sessions.len();
+        sessions.retain(|s| {
+            !s.principal
+                .person
+                .as_ref()
+                .is_some_and(|p| p.identity_id == identity_id)
+        });
+        before - sessions.len()
     }
 
     /// The person whose session secret this is.
@@ -319,63 +418,41 @@ fn verified_role(
     })
 }
 
-/// An [`Authenticator`] that knows signed-in persons as well as the local accounts of
-/// the configured authenticator.
+/// Whether `user` names the principal: their handle (`admin` for the node admin) or
+/// address, case ignored.
+fn names(p: &Principal, user: &str) -> bool {
+    let user = user.trim();
+    p.name.eq_ignore_ascii_case(user)
+        || p.person
+            .as_ref()
+            .is_some_and(|x| x.address.eq_ignore_ascii_case(user))
+}
+
+/// The [`Authenticator`]: everyone is a signed-in person.
 pub struct PersonAuth {
-    inner: std::sync::Arc<dyn Authenticator>,
     persons: std::sync::Arc<PersonSessions>,
 }
 
 impl PersonAuth {
-    /// Wrap `inner`.
+    /// Over the node's sessions.
     #[must_use]
-    pub fn new(
-        inner: std::sync::Arc<dyn Authenticator>,
-        persons: std::sync::Arc<PersonSessions>,
-    ) -> Self {
-        Self { inner, persons }
+    pub fn new(persons: std::sync::Arc<PersonSessions>) -> Self {
+        Self { persons }
     }
 }
 
 impl Authenticator for PersonAuth {
     fn kind(&self) -> &'static str {
-        self.inner.kind()
+        "persons"
     }
     fn by_token(&self, token: &str) -> Option<Principal> {
-        self.persons
-            .by_token(token)
-            .or_else(|| self.inner.by_token(token))
+        self.persons.by_token(token)
     }
     fn by_password(&self, user: &str, password: &str) -> Option<Principal> {
         self.persons
             .by_token(password)
-            .filter(|p| {
-                p.name.eq_ignore_ascii_case(user)
-                    || p.person
-                        .as_ref()
-                        .is_some_and(|x| x.address.eq_ignore_ascii_case(user))
-            })
-            .or_else(|| self.inner.by_password(user, password))
-    }
-    fn users(&self) -> Vec<Principal> {
-        self.inner.users()
-    }
-    fn add_user(&self, user: Principal) -> Result<String, HostError> {
-        if am_identity::Handle::parse(&user.name).is_ok() {
-            return Err(HostError::Refused(
-                "local account names may not look like person handles (name-NNNNNN)".into(),
-            ));
-        }
-        self.inner.add_user(user)
-    }
-    fn update_user(&self, user: Principal) -> Result<(), HostError> {
-        self.inner.update_user(user)
-    }
-    fn new_token(&self, name: &str) -> Result<String, HostError> {
-        self.inner.new_token(name)
-    }
-    fn remove_user(&self, name: &str) -> Result<(), HostError> {
-        self.inner.remove_user(name)
+            .filter(|p| names(p, user))
+            .or_else(|| self.persons.by_password(user, password))
     }
 }
 
@@ -409,8 +486,10 @@ mod tests {
             password: pw,
             card: None,
             list_in_directory: true,
+            keep: false,
         };
-        p.sign_in_with(&req, trust, &|n| n == "admin", &LAX, now_min())
+        p.sign_in_with(&req, trust, &|_| Standing::default(), &LAX, now_min())
+            .map(|(s, _)| s)
     }
 
     #[test]
@@ -488,12 +567,9 @@ mod tests {
     }
 
     #[test]
-    fn auth_wrapper() {
-        let inner = std::sync::Arc::new(crate::auth::TokenFileAuth::in_memory(&[(
-            "admin", "tok", true, false,
-        )]));
+    fn auth_by_token_or_password() {
         let persons = std::sync::Arc::new(PersonSessions::new());
-        let auth = PersonAuth::new(inner, persons.clone());
+        let auth = PersonAuth::new(persons.clone());
         let (c, _) = Contents::create("jane", now_min()).unwrap();
         let a = archive::seal(&c, b"pw", false, FAST).unwrap();
         let s = sign_in(&persons, &a, b"pw", &TrustConfig::default()).unwrap();
@@ -503,8 +579,42 @@ mod tests {
             handle.as_str()
         );
         assert!(auth.by_password(&handle.address(), &s.token).is_some());
-        assert!(auth.by_password("admin", &s.token).is_none());
-        assert!(auth.by_token("tok").unwrap().admin);
-        assert!(auth.add_user(Principal::user("jane-123456")).is_err());
+        // The archive password works while the session lasts.
+        assert!(auth.by_password(handle.as_str(), "pw").is_some());
+        assert!(auth.by_password(handle.as_str(), "nope").is_none());
+        assert!(auth.by_password("someone-000000", "pw").is_none());
+        // Admin rights come and go with the node's list.
+        persons.set_admin(&s.principal.person.as_ref().unwrap().identity_id, true);
+        assert!(auth.by_token(&s.token).unwrap().admin);
+        assert_eq!(
+            persons.sign_out_person(&s.principal.person.unwrap().identity_id),
+            1
+        );
+        assert!(auth.by_token(&s.token).is_none());
+    }
+
+    #[test]
+    fn the_node_admin_signs_in_as_admin() {
+        let p = PersonSessions::new();
+        let (c, _) = Contents::create("admin", now_min()).unwrap();
+        let a = archive::seal(&c, b"pw", false, FAST).unwrap();
+        let req = SignIn {
+            archive: &a,
+            password: b"pw",
+            card: None,
+            list_in_directory: false,
+            keep: false,
+        };
+        let st = |_: &str| Standing {
+            admin: false,
+            node_admin_address: Some("admin@ab.aegis.mesh".into()),
+        };
+        let (s, _) = p
+            .sign_in_with(&req, &TrustConfig::default(), &st, &LAX, now_min())
+            .unwrap();
+        assert_eq!(s.principal.name, "admin");
+        assert!(s.principal.admin);
+        assert_eq!(s.principal.person.unwrap().address, "admin@ab.aegis.mesh");
+        assert!(p.by_password("admin@ab.aegis.mesh", "pw").is_some());
     }
 }

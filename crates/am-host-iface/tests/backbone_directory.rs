@@ -100,6 +100,7 @@ async fn gateways_share_their_directories() {
             password: "correct horse",
             card_factor: false,
             list_in_directory: true,
+            keep: false,
         })
     })
     .await
@@ -136,6 +137,7 @@ async fn gateways_share_their_directories() {
             password: b"correct horse",
             card: None,
             list_in_directory: true,
+            keep: false,
         })
     })
     .await
@@ -171,6 +173,7 @@ async fn a_full_name_follows_the_person() {
             password: "correct horse",
             card_factor: false,
             list_in_directory: true,
+            keep: false,
         })
     })
     .await
@@ -188,6 +191,7 @@ async fn a_full_name_follows_the_person() {
             password: b"correct horse",
             card: None,
             list_in_directory: true,
+            keep: false,
         })
     })
     .await

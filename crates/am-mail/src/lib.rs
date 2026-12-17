@@ -11,6 +11,7 @@
 //! | Address | Destination |
 //! | --- | --- |
 //! | `<32 hex digits>@D` or `@node.D` | one node |
+//! | `admin@<32 hex digits>.D` | a node's admin (to that node) |
 //! | `<name>@channel.D` | a channel |
 //! | `<h3 cell>@area.D` | an area (an H3 cell in hex, such as `8539540bfffffff`) |
 //! | `<role>@role.D`, `<role>+<h3 cell>@role.D` | a role, optionally in an area |
@@ -32,3 +33,21 @@ pub mod address;
 pub mod imap;
 pub mod render;
 pub mod smtp;
+
+/// Log a mail client in: user name (handle, address or `admin`) and password (the
+/// archive password, or a session token). Opening a kept archive takes about a second,
+/// so it runs off the async workers.
+pub(crate) async fn log_in(
+    node: &am_host::Node,
+    user: String,
+    password: String,
+) -> Option<am_host::Principal> {
+    if let Some(p) = node.auth().by_password(&user, &password) {
+        return Some(p);
+    }
+    let node = node.clone();
+    tokio::task::spawn_blocking(move || node.log_in(&user, &password))
+        .await
+        .ok()
+        .flatten()
+}
