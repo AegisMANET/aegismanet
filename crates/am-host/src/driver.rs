@@ -225,6 +225,9 @@ pub struct DriverContext {
     pub node_secret: NodeSecret,
     /// What this node's backbone driver and router share about its gateway role.
     pub gateway: crate::gateway::GatewayDirectory,
+    /// The person directory, which a gateway's backbone driver shares with other
+    /// gateways.
+    pub directory: std::sync::Arc<crate::directory::PersonDirectory>,
 }
 
 /// The node key's 32-byte Ed25519 seed. `Debug` does not show it.

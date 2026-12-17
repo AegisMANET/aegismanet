@@ -258,6 +258,7 @@ impl Node {
         let local_auth = registry.auth(&comps.auth.kind, &cc(&state_dir, &comps.auth))?;
         let persons = Arc::new(PersonSessions::new());
         let directory = Arc::new(crate::directory::PersonDirectory::load(&state_dir)?);
+        directory.set_self(node_key.public());
         let auth: Arc<dyn Authenticator> = Arc::new(PersonAuth::new(local_auth, persons.clone()));
 
         let (link_tx, link_rx) = mpsc::channel(1024);
@@ -363,6 +364,12 @@ impl Node {
         })?;
         if let Some(p) = &signed.principal.person {
             self.set_listed(p, req.list_in_directory);
+            if let Some(doc) = self.inner.persons.identity_doc(&signed.token) {
+                let hex = util::hex(&doc.encode());
+                self.inner
+                    .directory
+                    .update(&p.identity_id, |e| e.identity_doc = hex);
+            }
         }
         Ok(signed)
     }
@@ -433,6 +440,7 @@ impl Node {
             req.list_in_directory,
         );
         entry.full_name = full_name;
+        entry.identity_doc = util::hex(&doc.encode());
         self.inner.directory.record(entry);
         tracing::info!(person = %doc.handle(), "person created at the desk");
         Ok(created)
@@ -1269,6 +1277,7 @@ impl Node {
                         node_id: util::unhex::<16>(&self.inner.node_id).unwrap_or_default(),
                         node_secret: self.inner.node_secret.clone(),
                         gateway: self.inner.gateway.clone(),
+                        directory: self.inner.directory.clone(),
                     };
                     inst.status = match driver.start(ctx) {
                         Ok(()) => {

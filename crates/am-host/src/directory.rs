@@ -17,8 +17,11 @@
 //! with the person. An entry lapses [`DIRECTORY_DAYS`] after the person last signed in
 //! here (or was created here).
 //!
-//! The directory is local to the node today. Gateways sharing it over the backbone
-//! (see `docs/testing/care-of-addressing.md` in aegis-docs) builds on these entries.
+//! **Sharing.** On a serving gateway the backbone driver publishes each local entry as
+//! a record signed by the gateway, and reconciles the records with other gateways, so
+//! a lookup at any gateway also finds people listed at the others. Those records are
+//! held here as [`SharedEntry`]; for each identity the newest record or local entry
+//! wins, so unlisting spreads as listing did. Lookups say where each person was listed.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -58,6 +61,56 @@ pub struct DirectoryEntry {
     /// When the person last signed in here (or was created here), unix minutes.
     #[serde(skip_serializing_if = "is_zero", default)]
     pub seen_min: u32,
+    /// When the entry last changed, unix seconds: the `seq` of its shared record.
+    #[serde(skip_serializing_if = "is_zero64", default)]
+    pub changed_s: u64,
+    /// The person's identity document, hex, for sharing.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub identity_doc: String,
+    /// An admin forgot the entry: it stays, unlisted and hidden, until its unlisting has
+    /// been shared and it lapses.
+    #[serde(skip_serializing_if = "is_false", default)]
+    pub forgotten: bool,
+    /// Where the person was listed, in lookup results: empty for this node, else the
+    /// publishing gateway's key, hex.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub at: String,
+}
+
+/// A directory record from a gateway (this one included), as the backbone driver
+/// checked it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedEntry {
+    /// Identity id.
+    pub identity: [u8; 16],
+    /// Newer wins (the publisher's clock, unix seconds).
+    pub seq: u64,
+    /// When it lapses, unix minutes.
+    pub expires_min: u32,
+    /// Listed; when not, the fields below are empty.
+    pub listed: bool,
+    /// Address, from the identity document.
+    pub address: String,
+    /// Fingerprint, from the identity document.
+    pub fingerprint: String,
+    /// Full name.
+    pub full_name: String,
+    /// Publishing gateway's key.
+    pub publisher: [u8; 32],
+    /// The signed record, as it travels.
+    pub record: Vec<u8>,
+}
+
+fn is_zero64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn now_s() -> u64 {
+    util::now_ms() / 1000
 }
 
 fn yes() -> bool {
@@ -79,6 +132,10 @@ impl DirectoryEntry {
             identity_id: identity_id.into(),
             listed,
             seen_min: 0,
+            changed_s: 0,
+            identity_doc: String::new(),
+            forgotten: false,
+            at: String::new(),
         }
     }
 
@@ -88,6 +145,9 @@ impl DirectoryEntry {
         let mut v = serde_json::json!({ "address": self.address, "fingerprint": self.fingerprint });
         if !self.full_name.is_empty() {
             v["full_name"] = self.full_name.clone().into();
+        }
+        if !self.at.is_empty() {
+            v["at"] = self.at.clone().into();
         }
         v
     }
@@ -120,6 +180,8 @@ pub fn clean_full_name(s: &str) -> Result<String, HostError> {
 pub struct PersonDirectory {
     path: Option<PathBuf>,
     entries: RwLock<BTreeMap<String, DirectoryEntry>>,
+    shared: RwLock<BTreeMap<[u8; 16], SharedEntry>>,
+    me: RwLock<[u8; 32]>,
 }
 
 fn now_min() -> u32 {
@@ -153,6 +215,7 @@ impl PersonDirectory {
         Ok(Self {
             path: Some(path),
             entries: RwLock::new(entries),
+            ..Self::default()
         })
     }
 
@@ -164,12 +227,26 @@ impl PersonDirectory {
 
     fn record_at(&self, mut entry: DirectoryEntry, now: u32) {
         entry.seen_min = now;
+        entry.forgotten = false;
         let mut e = self.entries.write().expect("lock");
-        if entry.full_name.is_empty() {
-            if let Some(old) = e.get(&entry.identity_id) {
+        if let Some(old) = e.get(&entry.identity_id) {
+            if entry.full_name.is_empty() {
                 entry.full_name.clone_from(&old.full_name);
             }
+            if entry.identity_doc.is_empty() {
+                entry.identity_doc.clone_from(&old.identity_doc);
+            }
+            entry.changed_s = old.changed_s;
         }
+        if entry.full_name.is_empty() {
+            // A full name given at another gateway's desk follows the person here.
+            if let Some(id) = util::unhex::<16>(&entry.identity_id) {
+                if let Some(sh) = self.shared.read().expect("lock").get(&id) {
+                    entry.full_name.clone_from(&sh.full_name);
+                }
+            }
+        }
+        entry.changed_s = bump(entry.changed_s);
         e.insert(entry.identity_id.clone(), entry);
         Self::prune(&mut e, now);
         self.save(&e);
@@ -178,10 +255,11 @@ impl PersonDirectory {
     /// Change an entry. Returns whether there was one.
     pub fn update(&self, identity_id: &str, f: impl FnOnce(&mut DirectoryEntry)) -> bool {
         let mut e = self.entries.write().expect("lock");
-        let Some(entry) = e.get_mut(identity_id) else {
+        let Some(entry) = e.get_mut(identity_id).filter(|x| !x.forgotten) else {
             return false;
         };
         f(entry);
+        entry.changed_s = bump(entry.changed_s);
         self.save(&e);
         true
     }
@@ -191,14 +269,19 @@ impl PersonDirectory {
         self.update(identity_id, |e| e.listed = listed)
     }
 
-    /// Forget a person. Returns whether they had an entry.
+    /// Forget a person. Returns whether they had an entry. The entry stays, unlisted
+    /// and hidden, so that gateways that shared it learn it is gone; it lapses as usual.
     pub fn remove(&self, identity_id: &str) -> bool {
         let mut e = self.entries.write().expect("lock");
-        let was = e.remove(identity_id).is_some();
-        if was {
-            self.save(&e);
-        }
-        was
+        let Some(entry) = e.get_mut(identity_id).filter(|x| !x.forgotten) else {
+            return false;
+        };
+        entry.forgotten = true;
+        entry.listed = false;
+        entry.full_name.clear();
+        entry.changed_s = bump(entry.changed_s);
+        self.save(&e);
+        true
     }
 
     /// Whether a person is listed.
@@ -209,10 +292,10 @@ impl PersonDirectory {
             .read()
             .expect("lock")
             .get(identity_id)
-            .is_some_and(|e| e.listed && live(e, now))
+            .is_some_and(|e| e.listed && !e.forgotten && live(e, now))
     }
 
-    /// Every entry, listed or not, most recently seen first (for admins).
+    /// Every entry of this node, listed or not, most recently seen first (for admins).
     #[must_use]
     pub fn entries(&self) -> Vec<DirectoryEntry> {
         let now = now_min();
@@ -221,8 +304,11 @@ impl PersonDirectory {
             .read()
             .expect("lock")
             .values()
-            .filter(|e| live(e, now))
-            .cloned()
+            .filter(|e| !e.forgotten && live(e, now))
+            .map(|e| DirectoryEntry {
+                identity_doc: String::new(),
+                ..e.clone()
+            })
             .collect();
         v.sort_by_key(|e| std::cmp::Reverse(e.seen_min));
         v
@@ -246,23 +332,128 @@ impl PersonDirectory {
             .or_else(|_| Handle::parse(&q))
             .ok();
         let words = q.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut found: Vec<DirectoryEntry> = self
-            .entries
-            .read()
-            .expect("lock")
-            .values()
-            .filter(|e| e.listed && live(e, now))
-            .filter(|e| {
-                e.handle().is_some_and(|h| match &exact {
-                    Some(x) => &h == x,
-                    None => h.name() == q,
-                }) || (!e.full_name.is_empty() && e.full_name.to_lowercase() == words)
+        let matches = |e: &DirectoryEntry| {
+            e.handle().is_some_and(|h| match &exact {
+                Some(x) => &h == x,
+                None => h.name() == q,
+            }) || (!e.full_name.is_empty() && e.full_name.to_lowercase() == words)
+        };
+        let me = *self.me.read().expect("lock");
+        // The newest word on each identity, local or shared, decides.
+        let mut best: BTreeMap<String, (u64, DirectoryEntry)> = BTreeMap::new();
+        for e in self.entries.read().expect("lock").values() {
+            if live(e, now) {
+                best.insert(e.identity_id.clone(), (e.changed_s, e.clone()));
+            }
+        }
+        for s in self.shared.read().expect("lock").values() {
+            if s.expires_min < now {
+                continue;
+            }
+            let id = util::hex(&s.identity);
+            if best.get(&id).is_some_and(|(seq, _)| *seq >= s.seq) {
+                continue;
+            }
+            let mut e = DirectoryEntry::new(&s.address, &s.fingerprint, &id, s.listed);
+            e.full_name.clone_from(&s.full_name);
+            e.seen_min = u32::try_from(s.seq / 60).unwrap_or(u32::MAX);
+            if s.publisher != me {
+                e.at = util::hex(&s.publisher);
+            }
+            best.insert(id, (s.seq, e));
+        }
+        let mut found: Vec<DirectoryEntry> = best
+            .into_values()
+            .map(|(_, e)| e)
+            .filter(|e| e.listed && !e.forgotten && matches(e))
+            .map(|e| DirectoryEntry {
+                identity_doc: String::new(),
+                ..e
             })
-            .cloned()
             .collect();
         found.sort_by_key(|e| std::cmp::Reverse(e.seen_min));
         found.truncate(MAX_RESULTS);
         found
+    }
+
+    /// Set this node's key, so lookups can tell its own shared records apart.
+    pub fn set_self(&self, key: [u8; 32]) {
+        *self.me.write().expect("lock") = key;
+    }
+
+    /// Every entry of this node, forgotten ones included: what a gateway publishes.
+    #[must_use]
+    pub fn local(&self) -> Vec<DirectoryEntry> {
+        let now = now_min();
+        self.entries
+            .read()
+            .expect("lock")
+            .values()
+            .filter(|e| live(e, now))
+            .cloned()
+            .collect()
+    }
+
+    /// `(key, seq)` of the shared records, sorted by key, for reconciliation. The key is
+    /// the identity id followed by 16 zero bytes.
+    #[must_use]
+    pub fn shared_items(&self) -> Vec<([u8; 32], u64)> {
+        self.shared
+            .read()
+            .expect("lock")
+            .values()
+            .map(|s| {
+                let mut k = [0u8; 32];
+                k[..16].copy_from_slice(&s.identity);
+                (k, s.seq)
+            })
+            .collect()
+    }
+
+    /// The shared record for a reconciliation key.
+    #[must_use]
+    pub fn shared_record(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&key[..16]);
+        self.shared
+            .read()
+            .expect("lock")
+            .get(&id)
+            .map(|s| s.record.clone())
+    }
+
+    /// The `seq` of the shared record for an identity.
+    #[must_use]
+    pub fn shared_seq(&self, identity: &[u8; 16]) -> Option<u64> {
+        self.shared
+            .read()
+            .expect("lock")
+            .get(identity)
+            .map(|s| s.seq)
+    }
+
+    /// Take in a checked record. Returns whether it was newer than what was held.
+    pub fn offer(&self, entry: SharedEntry) -> bool {
+        let mut sh = self.shared.write().expect("lock");
+        if sh.get(&entry.identity).is_some_and(|s| s.seq >= entry.seq) {
+            return false;
+        }
+        sh.insert(entry.identity, entry);
+        true
+    }
+
+    /// Drop lapsed shared records. Returns how many.
+    pub fn expire_shared(&self, now_min: u32) -> usize {
+        let mut sh = self.shared.write().expect("lock");
+        let before = sh.len();
+        sh.retain(|_, s| s.expires_min >= now_min);
+        before - sh.len()
+    }
+
+    /// Shared records held (all gateways', this one's included).
+    #[must_use]
+    pub fn shared_len(&self) -> usize {
+        self.shared.read().expect("lock").len()
     }
 
     fn prune(e: &mut BTreeMap<String, DirectoryEntry>, now: u32) {
@@ -281,6 +472,12 @@ impl PersonDirectory {
             tracing::warn!(path = %path.display(), %err, "could not save the person directory");
         }
     }
+}
+
+/// A change time later than `prev` (so a change in the same second still wins), and
+/// never before the clock.
+fn bump(prev: u64) -> u64 {
+    now_s().max(prev.saturating_add(1))
 }
 
 fn live(e: &DirectoryEntry, now: u32) -> bool {

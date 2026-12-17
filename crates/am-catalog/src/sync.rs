@@ -86,101 +86,112 @@ pub fn fingerprint(items: &[(PublicKey, u64)]) -> [u8; 16] {
 }
 
 impl Catalog {
-    fn range_items(
-        &self,
-        lower: Option<&PublicKey>,
-        upper: Option<&PublicKey>,
-    ) -> Vec<(PublicKey, u64)> {
-        self.items()
-            .filter(|(k, _)| lower.is_none_or(|l| k >= l) && upper.is_none_or(|u| k < u))
-            .collect()
-    }
-
     /// The first message of a session.
     #[must_use]
     pub fn sync_start(&self) -> Message {
-        let all: Vec<_> = self.items().collect();
-        Message {
-            ranges: alloc::vec![Range {
-                upper: None,
-                payload: if all.len() <= LIST_THRESHOLD {
-                    Payload::Items(all)
-                } else {
-                    Payload::Fingerprint(fingerprint(&all))
-                },
-            }],
-            want: Vec::new(),
-        }
+        start(&self.items().collect::<Vec<_>>())
     }
 
     /// Handle a peer's message.
     #[must_use]
     pub fn sync_step(&self, msg: &Message) -> Step {
-        let mut out = Message::default();
-        let mut send: Vec<PublicKey> = msg
-            .want
-            .iter()
-            .filter(|k| self.get(k).is_some())
-            .copied()
-            .collect();
-        let mut lower: Option<PublicKey> = None;
-        let mut said = false;
-        for r in &msg.ranges {
-            let mine = self.range_items(lower.as_ref(), r.upper.as_ref());
-            match &r.payload {
-                Payload::Skip => out.ranges.push(Range {
-                    upper: r.upper,
-                    payload: Payload::Skip,
-                }),
-                Payload::Fingerprint(fp) if *fp == fingerprint(&mine) => out.ranges.push(Range {
-                    upper: r.upper,
-                    payload: Payload::Skip,
-                }),
-                Payload::Fingerprint(_) => {
-                    said = true;
-                    if mine.len() <= LIST_THRESHOLD {
-                        out.ranges.push(Range {
-                            upper: r.upper,
-                            payload: Payload::Items(mine),
-                        });
-                    } else {
-                        let per = mine.len().div_ceil(FANOUT);
-                        let chunks: Vec<&[(PublicKey, u64)]> = mine.chunks(per).collect();
-                        for (i, c) in chunks.iter().enumerate() {
-                            let upper = chunks.get(i + 1).map_or(r.upper, |n| Some(n[0].0));
-                            out.ranges.push(Range {
-                                upper,
-                                payload: Payload::Fingerprint(fingerprint(c)),
-                            });
-                        }
-                    }
-                }
-                Payload::Items(theirs) => {
-                    for (k, s) in theirs {
-                        match mine.iter().find(|(m, _)| m == k) {
-                            Some((_, ms)) if ms >= s => {}
-                            _ => out.want.push(*k),
-                        }
-                    }
-                    for (k, s) in &mine {
-                        match theirs.iter().find(|(t, _)| t == k) {
-                            Some((_, ts)) if ts >= s => {}
-                            _ => send.push(*k),
-                        }
-                    }
+        step(&self.items().collect::<Vec<_>>(), msg)
+    }
+}
+
+fn range_items(
+    items: &[(PublicKey, u64)],
+    lower: Option<&PublicKey>,
+    upper: Option<&PublicKey>,
+) -> Vec<(PublicKey, u64)> {
+    items
+        .iter()
+        .filter(|(k, _)| lower.is_none_or(|l| k >= l) && upper.is_none_or(|u| k < u))
+        .copied()
+        .collect()
+}
+
+/// The first message of a session over any set of `(key, seq)` items (the catalog, or
+/// another replicated set such as the person directory). `items` must be sorted by key.
+#[must_use]
+pub fn start(items: &[(PublicKey, u64)]) -> Message {
+    Message {
+        ranges: alloc::vec![Range {
+            upper: None,
+            payload: if items.len() <= LIST_THRESHOLD {
+                Payload::Items(items.to_vec())
+            } else {
+                Payload::Fingerprint(fingerprint(items))
+            },
+        }],
+        want: Vec::new(),
+    }
+}
+
+/// Handle a peer's message over `items` (sorted by key): the reply, and which keys'
+/// records to send.
+#[must_use]
+pub fn step(items: &[(PublicKey, u64)], msg: &Message) -> Step {
+    let has = |k: &PublicKey| items.iter().any(|(m, _)| m == k);
+    let mut out = Message::default();
+    let mut send: Vec<PublicKey> = msg.want.iter().filter(|k| has(k)).copied().collect();
+    let mut lower: Option<PublicKey> = None;
+    let mut said = false;
+    for r in &msg.ranges {
+        let mine = range_items(items, lower.as_ref(), r.upper.as_ref());
+        match &r.payload {
+            Payload::Skip => out.ranges.push(Range {
+                upper: r.upper,
+                payload: Payload::Skip,
+            }),
+            Payload::Fingerprint(fp) if *fp == fingerprint(&mine) => out.ranges.push(Range {
+                upper: r.upper,
+                payload: Payload::Skip,
+            }),
+            Payload::Fingerprint(_) => {
+                said = true;
+                if mine.len() <= LIST_THRESHOLD {
                     out.ranges.push(Range {
                         upper: r.upper,
-                        payload: Payload::Skip,
+                        payload: Payload::Items(mine),
                     });
+                } else {
+                    let per = mine.len().div_ceil(FANOUT);
+                    let chunks: Vec<&[(PublicKey, u64)]> = mine.chunks(per).collect();
+                    for (i, c) in chunks.iter().enumerate() {
+                        let upper = chunks.get(i + 1).map_or(r.upper, |n| Some(n[0].0));
+                        out.ranges.push(Range {
+                            upper,
+                            payload: Payload::Fingerprint(fingerprint(c)),
+                        });
+                    }
                 }
             }
-            lower = r.upper;
+            Payload::Items(theirs) => {
+                for (k, s) in theirs {
+                    match mine.iter().find(|(m, _)| m == k) {
+                        Some((_, ms)) if ms >= s => {}
+                        _ => out.want.push(*k),
+                    }
+                }
+                for (k, s) in &mine {
+                    match theirs.iter().find(|(t, _)| t == k) {
+                        Some((_, ts)) if ts >= s => {}
+                        _ => send.push(*k),
+                    }
+                }
+                out.ranges.push(Range {
+                    upper: r.upper,
+                    payload: Payload::Skip,
+                });
+            }
         }
-        send.sort_unstable();
-        send.dedup();
-        let reply = (said || !out.want.is_empty()).then_some(out);
-        Step { reply, send }
+        lower = r.upper;
     }
+    send.sort_unstable();
+    send.dedup();
+    let reply = (said || !out.want.is_empty()).then_some(out);
+    Step { reply, send }
 }
 
 impl Message {
