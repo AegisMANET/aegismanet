@@ -79,6 +79,7 @@ function toast(m, kind) {
 function showErr(m) { toast(m, "error"); }
 function showOk(m) { toast(m, "success"); }
 
+let lastHeaders = null; // of the last api() response
 async function api(method, path, body, raw) {
   const opt = { method, headers: { Authorization: "Bearer " + token } };
   if (body !== undefined) {
@@ -86,6 +87,7 @@ async function api(method, path, body, raw) {
     opt.headers["Content-Type"] = raw ? "text/plain" : "application/json";
   }
   const r = await fetch("/api/v1" + path, opt);
+  lastHeaders = r.headers;
   const text = await r.text();
   let data; try { data = JSON.parse(text); } catch { data = text; }
   if (!r.ok) { const m = (data && data.error) || r.statusText; showErr(m); throw new Error(m); }
@@ -352,7 +354,7 @@ function addPersonForm(after) {
     el("p", { class: "muted" }, "Create a mesh identity for someone without a phone. They get an address (name part plus six random digits), an archive file to carry, and a recovery code. They sign in anywhere with the file and password."),
     el("p", {}, full, " ", handle, el("span", { class: "muted" }, "-NNNNNN@user.aegis.mesh")),
     el("p", {}, pw, " ", pw2),
-    el("p", {}, el("label", {}, list, " List in this node's directory (the person's choice)"), " ",
+    el("p", {}, el("label", {}, list, " List in the directory (the person's choice)"), " ",
       el("label", {}, card, " Also require the recovery code to open the archive")),
     go, out);
 }
@@ -373,15 +375,16 @@ async function peopleTable(box) {
       f.focus();
     };
     view();
-    return [addressLine(e.address), name, lb, e.seen_min ? new Date(e.seen_min * 60000).toLocaleDateString() : "",
+    const where = e.via ? el("span", { title: e.via }, "node " + shortId(e.via) + " (by radio)") : "here";
+    return [addressLine(e.address), name, lb, where, e.seen_min ? new Date(e.seen_min * 60000).toLocaleDateString() : "",
       el("button", { class: "act", on: { click: async () => {
         if (!confirm("Forget " + e.address + "? Lookups here stop finding them until they sign in here again.")) return;
         await api("DELETE", "/directory/entries/" + e.identity_id); peopleTable(box);
       } } }, "Forget")];
   });
   box.replaceChildren(el("h3", {}, "People in this node's directory"),
-    el("p", { class: "muted" }, "Everyone who signed in here or was created here in the last 30 days. Listing is the person's choice; as an administrator you can change it for them, for example when they cannot come back."),
-    es.length ? table(["Address", "Full name", "Listed", "Last here", ""], rows) : el("p", { class: "muted" }, "Nobody yet."));
+    el("p", { class: "muted" }, "Everyone who signed in here or was created here in the last 30 days, and on a gateway also those who signed in at nodes that reach it only by radio. Listing is the person's choice; as an administrator you can change it for them, for example when they cannot come back. On a node that is not a gateway your changes stay on this node."),
+    es.length ? table(["Address", "Full name", "Listed", "Signed in at", "Last seen", ""], rows) : el("p", { class: "muted" }, "Nobody yet."));
 }
 
 const views = {
@@ -614,12 +617,15 @@ const views = {
   },
   async users(v) {
     const list = el("div");
+    const gw = (await api("GET", "/status")).gateway;
+    const noResp = "Responder rights travel with a person across the mesh, so only a gateway grants them.";
     const refresh = async () => {
       const us = await api("GET", "/users");
       // Ticking a box saves at once. On a refused change (last admin) the list is reloaded.
       const role = (u, key) => {
         const box = el("input", { type: "checkbox", "aria-label": key + " " + u.name });
         box.checked = u[key];
+        if (key === "responder" && !gw && !u.responder) { box.disabled = true; box.title = noResp; }
         box.addEventListener("change", async () => {
           const roles = { admin: u.admin, responder: u.responder, [key]: box.checked };
           try {
@@ -665,10 +671,11 @@ const views = {
     const name = el("input", { placeholder: "user name", "aria-label": "User name" });
     const full = el("input", { placeholder: "full name (optional)", size: 24, "aria-label": "Full name" });
     const adm = el("input", { type: "checkbox" }), resp = el("input", { type: "checkbox" });
+    if (!gw) { resp.disabled = true; resp.title = noResp; }
     const out = el("p", { class: "muted" });
     v.replaceChildren(list,
       el("fieldset", {}, el("legend", {}, "Add user"),
-        el("p", { class: "muted" }, "A local account on this node, for operators and mail clients. It has no mesh address: use Add person below to give someone one."),
+        el("p", { class: "muted" }, "A local account on this node, for operators and mail clients. It has no mesh address: use Add person below to give someone one. Admin rights hold on this node only." + (gw ? "" : " " + noResp)),
         name, " ", full, " ", el("label", {}, adm, " admin"), " ", el("label", {}, resp, " responder"), " ",
         el("button", { class: "act", on: { click: async () => {
           const r = await api("POST", "/users", { name: name.value, full_name: full.value, admin: adm.checked, responder: resp.checked });
@@ -695,8 +702,8 @@ const views = {
       qrCanvas(id.address_qr),
       table(["", ""], [["Fingerprint", id.fingerprint], ["Signed in until", new Date(me.person.expires_min * 60000).toLocaleString()]]),
       el("fieldset", {}, el("legend", {}, "Directory"),
-        el("label", {}, listed, " List me in this node's directory, so people who know my name can find my address"),
-        el("p", { class: "muted" }, "Your choice. Anyone signed in at this node can look up a name and see the addresses, full names and fingerprints listed under it. This node's administrators can also change your listing, for example if you cannot come back here.")),
+        el("label", {}, listed, " List me in the directory, so people who know my name can find my address"),
+        el("p", { class: "muted" }, "Your choice. It goes to the gateways, which share it across the mesh: anyone can then look up your name and see the addresses, full names and fingerprints listed under it. A node off the internet sends it by radio when it reaches a gateway. Gateway administrators can also change your listing, for example if you cannot come back.")),
       el("button", { class: "act", on: { click: async () => {
         await api("POST", "/persons/sign-out"); sessionStorage.removeItem("am-token"); location.reload();
       } } }, "Sign out"));
@@ -707,15 +714,17 @@ const views = {
     const find = async () => {
       const name = q.value.trim(); if (!name) return;
       const rs = await api("GET", "/directory?q=" + encodeURIComponent(name));
+      const asked = lastHeaders && lastHeaders.get("x-aegis-asked-gateways") === "1";
       out.replaceChildren(rs.length
         ? table(["Address", "Full name", "Fingerprint", "Listed at"], rs.map((r) => [addressLine(r.address), r.full_name || "", r.fingerprint,
           r.at ? el("span", { title: r.at }, "gateway " + shortId(r.at)) : "this node"]))
         : el("p", {}, "Nobody listed under " + name + ". The person may not have signed in where this node can see, or chose not to be listed: ask them for their full address."));
       if (rs.length > 1) out.prepend(el("p", { class: "warn" }, rs.length + " people chose this name. Check the fingerprint with the person before you rely on one."));
+      if (asked) out.append(el("p", { class: "muted" }, "Also asked the gateways over the mesh. Their answers can take minutes to come back by radio: look up the same name again later."));
     };
     q.addEventListener("keydown", (e) => { if (e.key === "Enter") find(); });
     v.replaceChildren(
-      el("p", {}, "Find someone's full address from their name. People appear if they are listed at this node, or, on a gateway, at any gateway it shares its directory with."),
+      el("p", {}, "Find someone's full address from their name. People listed at any node appear once a gateway has heard of them. A node that is not a gateway asks the gateways over the mesh."),
       q, " ", el("button", { class: "act", on: { click: find } }, "Look up"), out);
   },
   async events() {},

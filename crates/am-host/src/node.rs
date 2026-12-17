@@ -125,6 +125,9 @@ pub struct NodeStatus {
     pub attended: bool,
     /// Amateur mode: callsign plus licence declaration on record.
     pub amateur_mode: bool,
+    /// The operator designated this node a gateway: it keeps the shared person
+    /// directory and may grant responder rights.
+    pub gateway: bool,
     /// When the licence was declared.
     pub licence_declared_ms: Option<u64>,
     /// The running configuration differs from the config file (changes applied but not
@@ -160,12 +163,23 @@ struct Inner {
     auth: Arc<dyn Authenticator>,
     persons: Arc<PersonSessions>,
     directory: Arc<crate::directory::PersonDirectory>,
+    /// Lookups sent to the gateways: query id to (query, when, unix ms).
+    asked: Mutex<HashMap<[u8; 8], (String, u64)>>,
     links: RwLock<BTreeMap<LinkId, LinkEntry>>,
     drivers: Mutex<BTreeMap<String, DriverInstance>>,
     link_tx: mpsc::Sender<LinkEvent>,
     bus: broadcast::Sender<NodeEvent>,
     cancel: CancellationToken,
 }
+
+/// Who directory messages are sent as (not a valid user name, so no mailbox).
+const DIRECTORY_SENDER: &str = "@directory";
+/// How often the same lookup is sent to the gateways, at most.
+pub const ASK_AGAIN_MS: u64 = 10 * 60 * 1000;
+/// How long answers to a lookup are taken.
+const ANSWER_WAIT_MS: u64 = 2 * 3600 * 1000;
+/// Lifetime of lookups and answers.
+const QUERY_LIFETIME_S: u32 = 3600;
 
 /// A person to create at the desk ([`Node::create_person`]).
 pub struct NewPerson<'a> {
@@ -282,6 +296,7 @@ impl Node {
                 auth,
                 persons,
                 directory,
+                asked: Mutex::new(HashMap::new()),
                 links: RwLock::new(BTreeMap::new()),
                 drivers: Mutex::new(BTreeMap::new()),
                 link_tx,
@@ -370,8 +385,203 @@ impl Node {
                     .directory
                     .update(&p.identity_id, |e| e.identity_doc = hex);
             }
+            self.register_session(&signed.token, p);
         }
         Ok(signed)
+    }
+
+    /// The signed-in person (`token`) lists or unlists themself.
+    pub fn set_own_listing(&self, token: &str, person: &crate::persons::PersonRef, listed: bool) {
+        self.set_listed(person, listed);
+        self.register_session(token, person);
+    }
+
+    /// Whether the operator designated this node a gateway.
+    #[must_use]
+    pub fn is_gateway(&self) -> bool {
+        self.inner.gateway.lock().is_ok_and(|g| g.designated)
+    }
+
+    /// Look up listed people by name (see [`PersonDirectory::lookup`]). A node that is
+    /// not a gateway also asks the gateways over the mesh, at most every
+    /// [`ASK_AGAIN_MS`] for the same query; their answers show in later lookups. Returns
+    /// the people found and whether the gateways were asked now.
+    ///
+    /// [`PersonDirectory::lookup`]: crate::directory::PersonDirectory::lookup
+    pub fn lookup(&self, query: &str) -> (Vec<crate::directory::DirectoryEntry>, bool) {
+        let found = self.inner.directory.lookup(query);
+        let q = query.trim().trim_start_matches('@').to_lowercase();
+        if self.is_gateway() || q.is_empty() || q.len() > 200 {
+            return (found, false);
+        }
+        let now = util::now_ms();
+        let qid = {
+            let mut asked = self.inner.asked.lock().expect("lock");
+            asked.retain(|_, (_, t)| now.saturating_sub(*t) < ANSWER_WAIT_MS);
+            if asked
+                .values()
+                .any(|(x, t)| *x == q && now.saturating_sub(*t) < ASK_AGAIN_MS)
+            {
+                return (found, false);
+            }
+            let qid: [u8; 8] = util::random_bytes();
+            asked.insert(qid, (q.clone(), now));
+            qid
+        };
+        let msg = crate::dirmsg::DirMessage::Query { qid, q };
+        let sent = self.send_directory(
+            &msg,
+            crate::message::Destination::Role {
+                role: crate::dirmsg::GATEWAY_ROLE.into(),
+                area: None,
+            },
+            Some(QUERY_LIFETIME_S),
+        );
+        (found, sent)
+    }
+
+    /// Send a signed-in person's directory choice to the gateways, signed with their
+    /// session key, when this node is not a gateway itself.
+    fn register_session(&self, token: &str, person: &crate::persons::PersonRef) {
+        if self.is_gateway() {
+            return;
+        }
+        let (Some(signer), Some(doc)) = (
+            self.inner.persons.signer(token),
+            self.inner.persons.identity_doc(token),
+        ) else {
+            return;
+        };
+        let cert = signer.cert().clone();
+        self.register(&signer, Some(cert), doc, &person.identity_id);
+    }
+
+    /// Send the directory entry for `identity_id` to the gateways, signed by `key`.
+    fn register(
+        &self,
+        key: &impl crate::am_identity::PersonKey,
+        cert: Option<crate::am_identity::DeviceCert>,
+        doc: crate::am_identity::IdentityDoc,
+        identity_id: &str,
+    ) {
+        let Some(e) = self
+            .inner
+            .directory
+            .local()
+            .into_iter()
+            .find(|e| e.identity_id == identity_id)
+        else {
+            return;
+        };
+        let listed = e.listed && !e.forgotten;
+        let reg = crate::dirmsg::Registration::sign(
+            key,
+            cert,
+            doc,
+            e.changed_s,
+            listed,
+            if listed { &e.full_name } else { "" },
+        );
+        self.send_directory(
+            &crate::dirmsg::DirMessage::Register(Box::new(reg)),
+            crate::message::Destination::Role {
+                role: crate::dirmsg::GATEWAY_ROLE.into(),
+                area: None,
+            },
+            None,
+        );
+    }
+
+    fn send_directory(
+        &self,
+        msg: &crate::dirmsg::DirMessage,
+        destination: crate::message::Destination,
+        lifetime_s: Option<u32>,
+    ) -> bool {
+        let sub = Submission {
+            class: crate::message::MessageClass::Reunification,
+            priority: None,
+            destination,
+            lifetime_s,
+            protection: crate::message::Protection::Signed,
+            content_type: crate::dirmsg::CONTENT_TYPE.into(),
+            body: msg.to_body(),
+            region: None,
+        };
+        match self.submit(&Principal::user(DIRECTORY_SENDER), sub, None) {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "directory message not sent");
+                false
+            }
+        }
+    }
+
+    /// Act on a directory message from the mesh.
+    fn on_directory(&self, rec: &MessageRecord) {
+        use crate::dirmsg::{DirMessage, Found};
+        let Some(msg) = DirMessage::from_body(&rec.message.body) else {
+            tracing::debug!(from = %rec.source_node, "unreadable directory message");
+            return;
+        };
+        match msg {
+            DirMessage::Register(r) if self.is_gateway() => {
+                if let Err(why) = r.verify(util::now_ms() / 1000) {
+                    tracing::info!(from = %rec.source_node, %why, "directory registration refused");
+                    return;
+                }
+                let id = r.doc.identity_id();
+                let mut e = crate::directory::DirectoryEntry::new(
+                    &r.doc.handle().address(),
+                    &crate::am_identity::fingerprint(&id),
+                    &util::hex(&id.0),
+                    r.listed,
+                );
+                e.full_name = crate::directory::clean_full_name(&r.full_name).unwrap_or_default();
+                e.identity_doc = util::hex(&r.doc.encode());
+                e.changed_s = r.seq;
+                if self
+                    .inner
+                    .directory
+                    .record_registration(e, &rec.source_node)
+                {
+                    tracing::info!(person = %r.doc.handle(), via = %rec.source_node, "person registered over the mesh");
+                }
+            }
+            DirMessage::Query { qid, q } if self.is_gateway() => {
+                let found: Vec<Found> = self
+                    .inner
+                    .directory
+                    .lookup(&q)
+                    .into_iter()
+                    .filter_map(|e| {
+                        Some(Found {
+                            identity: util::unhex(&e.identity_id)?,
+                            address: e.address,
+                            full_name: e.full_name,
+                            seq: u64::from(e.seen_min) * 60,
+                        })
+                    })
+                    .take(crate::dirmsg::MAX_ANSWER)
+                    .collect();
+                if found.is_empty() {
+                    return;
+                }
+                self.send_directory(
+                    &DirMessage::Answer { qid, found },
+                    crate::message::Destination::Node {
+                        id: rec.source_node.clone(),
+                    },
+                    Some(QUERY_LIFETIME_S),
+                );
+            }
+            DirMessage::Answer { qid, found }
+                if self.inner.asked.lock().expect("lock").contains_key(&qid) =>
+            {
+                self.inner.directory.heard(&found, &rec.source_node);
+            }
+            _ => {}
+        }
     }
 
     /// The people who chose to be listed here, for looking up an address by name.
@@ -442,6 +652,9 @@ impl Node {
         entry.full_name = full_name;
         entry.identity_doc = util::hex(&doc.encode());
         self.inner.directory.record(entry);
+        if !self.is_gateway() {
+            self.register(&contents.root, None, doc.clone(), &created.identity_id);
+        }
         tracing::info!(person = %doc.handle(), "person created at the desk");
         Ok(created)
     }
@@ -497,6 +710,7 @@ impl Node {
             callsign: cfg.operator.callsign.clone(),
             attended: cfg.operator.attended,
             amateur_mode: cfg.operator.licensed(),
+            gateway: self.is_gateway(),
             licence_declared_ms: cfg.operator.licence_declared_ms,
             config_unsaved,
         }
@@ -788,6 +1002,9 @@ impl Node {
                             self.emit(NodeEvent::TransmitRefused { link, id, reason });
                         }
                     }
+                }
+                Action::Deliver(rec) if rec.message.content_type == crate::dirmsg::CONTENT_TYPE => {
+                    self.on_directory(&rec);
                 }
                 Action::Deliver(rec) => {
                     let id = rec.id;

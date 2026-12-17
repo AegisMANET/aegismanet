@@ -272,6 +272,9 @@ pub fn channel_id(name: &str) -> u32 {
     }
 }
 
+/// The role every designated gateway holds.
+pub use am_host::dirmsg::GATEWAY_ROLE;
+
 fn role_channel(role: &str) -> u32 {
     channel_id(&format!("role:{role}"))
 }
@@ -471,6 +474,11 @@ impl Router {
                 .iter()
                 .map(|r| (format!("role:{r}"), role_channel(r))),
         );
+        // A designated gateway takes the `gateway` role: nodes reach "any gateway" by
+        // sending to it (person directory registrations and lookups).
+        if cfg.gateway && !cfg.roles.iter().any(|r| r == GATEWAY_ROLE) {
+            channels.push((format!("role:{GATEWAY_ROLE}"), role_channel(GATEWAY_ROLE)));
+        }
         for (_, c) in &channels {
             engine
                 .join_channel(*c)

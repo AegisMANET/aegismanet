@@ -26,6 +26,7 @@ pub mod auth;
 pub mod caps;
 pub mod config;
 pub mod directory;
+pub mod dirmsg;
 pub mod driver;
 pub mod error;
 pub mod forwarder;

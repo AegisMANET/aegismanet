@@ -400,8 +400,24 @@ pub async fn users(State(st): State<AppState>, h: HeaderMap) -> R<Vec<Principal>
     Ok(Json(st.node.auth().users()))
 }
 
+/// Responder rights travel with a person across the mesh, so only a gateway grants
+/// them. Admin rights are this node's alone.
+fn responder_here(st: &AppState) -> Result<(), ApiError> {
+    if st.node.is_gateway() {
+        Ok(())
+    } else {
+        Err(am_host::HostError::Refused(
+            "responder rights are granted at a gateway; this node is not one".into(),
+        )
+        .into())
+    }
+}
+
 pub async fn add_user(State(st): State<AppState>, h: HeaderMap, Json(p): Json<Principal>) -> R {
     admin(&st, &h)?;
+    if p.responder {
+        responder_here(&st)?;
+    }
     let token = st.node.auth().add_user(p)?;
     Ok(Json(json!({ "token": token })))
 }
@@ -424,14 +440,13 @@ pub async fn update_user(
 ) -> R {
     admin(&st, &h)?;
     let auth = st.node.auth();
+    let was = auth.users().into_iter().find(|u| u.name == name);
+    if r.responder && !was.as_ref().is_some_and(|u| u.responder) {
+        responder_here(&st)?;
+    }
     let full_name = match r.full_name {
         Some(f) => f,
-        None => auth
-            .users()
-            .into_iter()
-            .find(|u| u.name == name)
-            .map(|u| u.full_name)
-            .unwrap_or_default(),
+        None => was.map(|u| u.full_name).unwrap_or_default(),
     };
     auth.update_user(Principal {
         name,
@@ -566,7 +581,8 @@ pub async fn person_listing(
     let person = p.person.ok_or_else(|| {
         am_host::HostError::Refused("only a signed-in person can be listed".into())
     })?;
-    st.node.set_listed(&person, b.listed);
+    st.node
+        .set_own_listing(bearer(&h).unwrap_or_default(), &person, b.listed);
     Ok(Json(json!({ "listed": b.listed })))
 }
 
@@ -581,15 +597,20 @@ pub async fn directory(
     State(st): State<AppState>,
     h: HeaderMap,
     Q(p): Q<DirectoryParams>,
-) -> R<Vec<Value>> {
+) -> Result<(HeaderMap, Json<Vec<Value>>), ApiError> {
     principal(&st, &h)?;
-    Ok(Json(
-        st.node
-            .directory()
-            .lookup(&p.q)
-            .iter()
-            .map(am_host::DirectoryEntry::public)
-            .collect(),
+    let (found, asked) = st.node.lookup(&p.q);
+    let mut headers = HeaderMap::new();
+    if asked {
+        // Not a gateway: the lookup also went to the gateways over the mesh.
+        headers.insert(
+            "x-aegis-asked-gateways",
+            axum::http::HeaderValue::from_static("1"),
+        );
+    }
+    Ok((
+        headers,
+        Json(found.iter().map(am_host::DirectoryEntry::public).collect()),
     ))
 }
 

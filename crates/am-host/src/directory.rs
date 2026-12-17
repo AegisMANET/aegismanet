@@ -22,6 +22,13 @@
 //! a lookup at any gateway also finds people listed at the others. Those records are
 //! held here as [`SharedEntry`]; for each identity the newest record or local entry
 //! wins, so unlisting spreads as listing did. Lookups say where each person was listed.
+//!
+//! **Nodes off the backbone.** A person is one person everywhere, wherever they signed
+//! in. A node that is not a gateway sends each person's choice, signed by the person, to
+//! the gateways over the mesh (see [`crate::dirmsg`]); a gateway keeps it as one of its
+//! own entries, noting the node it came from in [`DirectoryEntry::via`], and shares it.
+//! Such a node asks the gateways when someone looks up a name and holds their answers
+//! for [`HEARD_MINUTES`]. Its admins' changes stay on the node: admin rights are local.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -75,6 +82,10 @@ pub struct DirectoryEntry {
     /// publishing gateway's key, hex.
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub at: String,
+    /// The node (hex id) whose registration this gateway entry came from, when the
+    /// person signed in at a node off the backbone; empty when they signed in here.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub via: String,
 }
 
 /// A directory record from a gateway (this one included), as the backbone driver
@@ -136,6 +147,7 @@ impl DirectoryEntry {
             identity_doc: String::new(),
             forgotten: false,
             at: String::new(),
+            via: String::new(),
         }
     }
 
@@ -148,6 +160,9 @@ impl DirectoryEntry {
         }
         if !self.at.is_empty() {
             v["at"] = self.at.clone().into();
+        }
+        if !self.via.is_empty() {
+            v["via"] = self.via.clone().into();
         }
         v
     }
@@ -181,8 +196,20 @@ pub struct PersonDirectory {
     path: Option<PathBuf>,
     entries: RwLock<BTreeMap<String, DirectoryEntry>>,
     shared: RwLock<BTreeMap<[u8; 16], SharedEntry>>,
+    heard: RwLock<BTreeMap<String, Heard>>,
     me: RwLock<[u8; 32]>,
 }
+
+/// A person a gateway named in an answer over the mesh, held for a while.
+#[derive(Debug, Clone)]
+struct Heard {
+    entry: DirectoryEntry,
+    seq: u64,
+    until_min: u32,
+}
+
+/// How long answers from gateways are kept, in minutes.
+pub const HEARD_MINUTES: u32 = 24 * 60;
 
 fn now_min() -> u32 {
     u32::try_from(util::now_ms() / 60_000).unwrap_or(u32::MAX)
@@ -262,6 +289,77 @@ impl PersonDirectory {
         entry.changed_s = bump(entry.changed_s);
         self.save(&e);
         true
+    }
+
+    /// On a gateway: take in a person's checked registration, sent from node `via` off
+    /// the backbone. `entry.changed_s` is the registration's time; an older one than
+    /// the entry held (or a record shared by another gateway) is ignored. Returns
+    /// whether it was taken.
+    pub fn record_registration(&self, mut entry: DirectoryEntry, via: &str) -> bool {
+        entry.via = via.to_string();
+        entry.at.clear();
+        self.record_registration_at(entry, now_min())
+    }
+
+    fn record_registration_at(&self, mut entry: DirectoryEntry, now: u32) -> bool {
+        let seq = entry.changed_s;
+        if util::unhex::<16>(&entry.identity_id)
+            .and_then(|id| self.shared_seq(&id))
+            .is_some_and(|s| s >= seq)
+        {
+            return false;
+        }
+        let mut e = self.entries.write().expect("lock");
+        if e.get(&entry.identity_id)
+            .is_some_and(|o| o.changed_s >= seq)
+        {
+            return false;
+        }
+        entry.seen_min = u32::try_from(seq / 60).unwrap_or(u32::MAX).min(now);
+        entry.forgotten = false;
+        if !live(&entry, now) {
+            return false;
+        }
+        e.insert(entry.identity_id.clone(), entry);
+        Self::prune(&mut e, now);
+        self.save(&e);
+        true
+    }
+
+    /// Hold people a gateway named in an answer, from node `from` (hex id).
+    pub fn heard(&self, found: &[crate::dirmsg::Found], from: &str) {
+        let now = now_min();
+        let mut h = self.heard.write().expect("lock");
+        h.retain(|_, x| x.until_min >= now);
+        for f in found {
+            let Ok(handle) = Handle::parse_address(&f.address) else {
+                continue;
+            };
+            let Ok(full_name) = clean_full_name(&f.full_name) else {
+                continue;
+            };
+            let id = util::hex(&f.identity);
+            if h.get(&id).is_some_and(|x| x.seq > f.seq) {
+                continue;
+            }
+            let mut entry = DirectoryEntry::new(
+                &handle.address(),
+                &am_identity::fingerprint(&am_identity::IdentityId(f.identity)),
+                &id,
+                true,
+            );
+            entry.full_name = full_name;
+            entry.seen_min = u32::try_from(f.seq / 60).unwrap_or(u32::MAX);
+            from.clone_into(&mut entry.at);
+            h.insert(
+                id,
+                Heard {
+                    entry,
+                    seq: f.seq,
+                    until_min: now.saturating_add(HEARD_MINUTES),
+                },
+            );
+        }
     }
 
     /// List or unlist a person. Returns whether they have an entry.
@@ -361,6 +459,12 @@ impl PersonDirectory {
                 e.at = util::hex(&s.publisher);
             }
             best.insert(id, (s.seq, e));
+        }
+        for (id, h) in self.heard.read().expect("lock").iter() {
+            if h.until_min < now || best.get(id).is_some_and(|(seq, _)| *seq >= h.seq) {
+                continue;
+            }
+            best.insert(id.clone(), (h.seq, h.entry.clone()));
         }
         let mut found: Vec<DirectoryEntry> = best
             .into_values()
