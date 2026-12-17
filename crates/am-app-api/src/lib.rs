@@ -160,6 +160,7 @@ pub fn router(st: AppState) -> Router {
         .route("/profiles/{id}", put(h::put_profile))
         .route("/profile", put(h::set_profile))
         .route("/operator", put(h::set_operator))
+        .route("/node/name", put(h::set_name))
         .route(
             "/amateur",
             get(h::amateur_info)

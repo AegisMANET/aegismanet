@@ -1,7 +1,11 @@
 # AegisMANET host daemon configuration. Every section is optional.
 
 [node]
-name = "shelter-laptop"
+# A short name people will recognise, such as "Clinic north" or "Fire station 3" (at most
+# 24 characters). Shown on this node's pages and, from discovery, at neighbours on LAN,
+# Wi-Fi, BLE and backbone links; never sent on long-range radio links, to save airtime.
+# Default: this computer's host name. An admin can also rename the node on the Status page.
+# name = "Clinic north"
 # state_dir = "/var/lib/aegismanet"   # default: per-user application data folder
 
 [operator]

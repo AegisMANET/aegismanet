@@ -13,6 +13,7 @@
 //! | `Bundle` | the signed part (originator key, sequence, destination, class, tier, protection, creation, lifetime, hop limit, payload, region hints), its Ed25519 signature, then the fields relays change (tier, copies, hops, crossed the backbone) |
 //! | `Ack` | bundle id and what the receiver did with it |
 //! | `Frag` | message number, index, count, piece |
+//! | `Name` | public key (32), name length (1), name (UTF-8), Ed25519 signature (64): the sender's display name |
 //!
 //! This is the router's own framing until `am-wire` defines the mesh-wide bundle
 //! format; the version byte lets the two coexist.
@@ -22,6 +23,11 @@
 //! destination region, has an origin region) and the regions present. The regions are
 //! signed; a bundle without them is signed exactly as in version 1, and version 1
 //! frames (and bundles saved by a version 1 router) still decode.
+//!
+//! `Name` is a later version 2 kind. A router that predates it drops the frame as an
+//! unknown kind and carries on, so it needs no new version. The name is signed with the
+//! node key, so a neighbour cannot give another node a name; it says nothing about
+//! who runs the node, and names need not be unique.
 
 use am_crypto::{PUBLIC_LEN, SIGNATURE_LEN};
 
@@ -45,6 +51,7 @@ const K_HELLO: u8 = 2;
 const K_BUNDLE: u8 = 3;
 const K_ACK: u8 = 4;
 const K_FRAG: u8 = 5;
+const K_NAME: u8 = 6;
 
 const BUNDLE_CONTEXT: &[u8] = b"aegismanet bundle v1";
 const BUNDLE_CONTEXT_V2: &[u8] = b"aegismanet bundle v2";
@@ -53,6 +60,9 @@ const B_BACKBONED: u8 = 1;
 const B_REGION: u8 = 2;
 const B_FROM_REGION: u8 = 4;
 const TOMB_CONTEXT: &[u8] = b"aegismanet cancel v1";
+const NAME_CONTEXT: &[u8] = b"aegismanet name v1";
+/// Longest name, in bytes.
+pub const NAME_MAX_BYTES: usize = 255;
 
 /// A decoded frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +109,8 @@ pub enum Body {
         /// The piece.
         piece: Vec<u8>,
     },
+    /// The sender's display name, signed with its node key.
+    Name(WireName),
 }
 
 /// What a receiver did with a bundle.
@@ -174,6 +186,49 @@ pub struct WireHello {
     pub channels: Vec<u32>,
     /// Cancels the sender knows of.
     pub tombstones: Vec<WireTombstone>,
+}
+
+/// A node's signed display name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireName {
+    /// The node's public key (its first 16 bytes are the node id).
+    pub public: [u8; PUBLIC_LEN],
+    /// The name, at most [`NAME_MAX_BYTES`] bytes of UTF-8.
+    pub name: String,
+    /// The node's signature.
+    pub sig: [u8; SIGNATURE_LEN],
+}
+
+impl WireName {
+    /// Bytes the node signs.
+    #[must_use]
+    pub fn signed_bytes(public: &[u8; PUBLIC_LEN], name: &str) -> Vec<u8> {
+        let mut w = NAME_CONTEXT.to_vec();
+        w.extend_from_slice(public);
+        w.extend_from_slice(name.as_bytes());
+        w
+    }
+
+    /// Sign `name` with `key`.
+    #[must_use]
+    pub fn sign(key: &am_crypto::NodeKey, name: &str) -> Self {
+        let public = key.public();
+        Self {
+            sig: key.sign(&Self::signed_bytes(&public, name)),
+            public,
+            name: name.to_string(),
+        }
+    }
+
+    /// The signature is good.
+    #[must_use]
+    pub fn verify(&self) -> bool {
+        am_crypto::verify(
+            &self.public,
+            &Self::signed_bytes(&self.public, &self.name),
+            &self.sig,
+        )
+    }
 }
 
 /// A signed cancel.
@@ -454,6 +509,7 @@ impl Frame {
             Body::Bundle(_) => K_BUNDLE,
             Body::Ack { .. } => K_ACK,
             Body::Frag { .. } => K_FRAG,
+            Body::Name(_) => K_NAME,
         });
         w.extend_from_slice(&self.from);
         w.extend_from_slice(&self.to);
@@ -503,6 +559,13 @@ impl Frame {
                 w.extend_from_slice(&index.to_be_bytes());
                 w.extend_from_slice(&count.to_be_bytes());
                 w.extend_from_slice(piece);
+            }
+            Body::Name(n) => {
+                let bytes = &n.name.as_bytes()[..n.name.len().min(NAME_MAX_BYTES)];
+                w.extend_from_slice(&n.public);
+                w.push(u8::try_from(bytes.len()).unwrap_or(0));
+                w.extend_from_slice(bytes);
+                w.extend_from_slice(&n.sig);
             }
         }
         w
@@ -578,6 +641,16 @@ impl Frame {
                     count,
                     piece,
                 }
+            }
+            K_NAME => {
+                let public = r.arr()?;
+                let n = r.u8()? as usize;
+                let name = String::from_utf8(r.take(n)?.to_vec()).ok()?;
+                Body::Name(WireName {
+                    public,
+                    name,
+                    sig: r.arr()?,
+                })
             }
             _ => return None,
         };
@@ -810,6 +883,30 @@ mod tests {
             }),
         };
         assert_eq!(Frame::decode(&f.encode()), Some(f));
+    }
+
+    #[test]
+    fn name_round_trip() {
+        let key = am_crypto::NodeKey::from_seed(&[4; 32]);
+        let n = WireName::sign(&key, "Clinic north");
+        assert!(n.verify());
+        assert!(!WireName {
+            name: "Clinic south".into(),
+            ..n.clone()
+        }
+        .verify());
+        let f = Frame {
+            from: key.node_id(),
+            to: [7; 16],
+            body: Body::Name(n),
+        };
+        let e = f.encode();
+        assert_eq!(e.len(), HEADER + 32 + 1 + 12 + 64);
+        assert_eq!(Frame::decode(&e), Some(f));
+        // Not UTF-8: dropped.
+        let mut bad = e;
+        bad[HEADER + 33] = 0xff;
+        assert_eq!(Frame::decode(&bad), None);
     }
 
     #[test]

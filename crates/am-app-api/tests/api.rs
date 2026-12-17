@@ -215,6 +215,22 @@ async fn detect_is_admin_only() {
 }
 
 #[tokio::test]
+async fn admin_renames_the_node() {
+    let t = start().await;
+    let p = t.port;
+    let h = format!("127.0.0.1:{p}");
+    let put = |tok, body| req(p, "PUT", "/api/v1/node/name", &h, Some(tok), Some(body));
+    assert_eq!(put(&t.user, r#"{"name":"Mine now"}"#).await.0, 403);
+    let (c, body) = put(&t.admin, r#"{"name":" Clinic  north "}"#).await;
+    assert_eq!(c, 200, "{body}");
+    assert!(body.contains(r#""name":"Clinic north""#), "{body}");
+    assert_eq!(t.node.status().name, "Clinic north");
+    let (c, body) = put(&t.admin, r#"{"name":"far too long for a node name"}"#).await;
+    assert!(c >= 400, "{body}");
+    assert_eq!(t.node.status().name, "Clinic north");
+}
+
+#[tokio::test]
 async fn person_signs_in_with_archive() {
     use am_host::am_identity::archive::{self, Contents, KdfParams};
     use base64::Engine as _;

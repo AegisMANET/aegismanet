@@ -12,6 +12,22 @@
 //!   lost frame means a retry, never a lost copy;
 //! - a contact closes when its link goes down or the peer is silent for three refresh
 //!   intervals, and moves to another link to the same peer if there is one.
+//!
+//! ## Node names
+//!
+//! A node's display name (`[node] name`) is part of discovery: when a contact opens,
+//! the router sends its signed `Name` right after its hello, and sends it again to every
+//! open contact when an admin renames the node. Names learned are kept in the state
+//! folder, so a node keeps its name in the lists after the contact closes.
+//!
+//! Names go only on links where they cost nothing that matters: wired and internet
+//! links (Ethernet, Wi-Fi LANs, the backbone), short-range proximity links (BLE, Wi-Fi
+//! Direct, Aware and ad-hoc), and any other link of [`NAME_MIN_BPS`] or more. They never
+//! go on long-range licence-free, amateur or telephony links. There a 100-byte name
+//! frame is several hundred milliseconds of a channel that every node within range
+//! shares, sent at every contact, for a label that the routing does not need. A
+//! neighbour heard only by radio is shown by its name if this node ever met it on
+//! another link, and by its node id otherwise.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -57,6 +73,10 @@ const HELLO_GUARD_MS: u64 = 2_000;
 const ACK_TIMEOUT_MS: u64 = 4_000;
 const PAUSE_MS: u64 = 3_000;
 const GC_MS: u64 = 10_000;
+/// Links this fast or faster carry node names whatever their carrier class.
+pub const NAME_MIN_BPS: u64 = 250_000;
+/// Most node names kept; the longest unheard are forgotten first.
+pub const NAMES: usize = 4096;
 /// Gateways heard are forgotten after this long without a hello.
 const GATEWAY_FORGET_MS: u64 = 24 * 3_600_000;
 /// Most gateways remembered.
@@ -136,6 +156,24 @@ struct LinkInfo {
     /// leaf service): no idents or hellos go out here, and a peer heard here gets a
     /// contact the router keeps for it.
     leaf: bool,
+    /// Node names are sent here (see "Node names" above).
+    names: bool,
+}
+
+/// Whether a link carries node names: wired, internet and proximity links, and any
+/// other link of [`NAME_MIN_BPS`] or more; never a slower radio channel.
+fn carries_names(caps: &am_host::caps::LinkCapabilities) -> bool {
+    matches!(
+        caps.carrier,
+        HostCarrier::Internet | HostCarrier::Wired | HostCarrier::Proximity
+    ) || caps.bitrate_bps.is_some_and(|b| b >= NAME_MIN_BPS)
+}
+
+/// A neighbour's name, and when it was last heard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KnownName {
+    name: String,
+    heard_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -227,6 +265,10 @@ pub struct Router {
     /// The region each node last sent from, and when (from signed origin hints).
     regions: HashMap<NodeId, (u64, u64)>,
     channels: Vec<(String, u32)>,
+    /// This node's name as last sent, and its signed frame.
+    name: Option<crate::wire::WireName>,
+    /// Names other nodes sent, by node.
+    names: BTreeMap<NodeId, KnownName>,
     stats: Counters,
     frag_msg: u32,
     started_ms: u64,
@@ -505,6 +547,8 @@ impl Router {
             exits: Vec::new(),
             regions: HashMap::new(),
             channels,
+            name: None,
+            names: BTreeMap::new(),
             stats: Counters::default(),
             frag_msg: 0,
             started_ms: now,
@@ -533,6 +577,21 @@ impl Router {
             return Ok(());
         };
         std::fs::create_dir_all(&dir)?;
+        self.names = std::fs::read(dir.join("names.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<BTreeMap<String, KnownName>>(&b).ok())
+            .map(|m| {
+                m.into_iter()
+                    .filter_map(|(k, v)| Some((NodeId(util::unhex::<16>(&k)?), v)))
+                    .filter(|(_, v)| {
+                        am_host::config::normalise_node_name(&v.name)
+                            .ok()
+                            .as_deref()
+                            == Some(v.name.as_str())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut seq = std::fs::read_to_string(dir.join("seq"))
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -585,6 +644,66 @@ impl Router {
         self.engine.set_next_seq(seq);
         self.saved_seq = seq;
         Ok(())
+    }
+
+    fn save_names(&self) {
+        let Some(dir) = &self.dir else {
+            return;
+        };
+        let m: BTreeMap<String, &KnownName> =
+            self.names.iter().map(|(k, v)| (hex(*k), v)).collect();
+        if let Err(e) = serde_json::to_vec(&m)
+            .map_err(std::io::Error::other)
+            .and_then(|b| write_atomic(&dir.join("names.json"), &b))
+        {
+            tracing::warn!(error = %e, "could not save node names");
+        }
+    }
+
+    /// Send this node's name to `peer` on `link`, if the link carries names.
+    fn send_name(&mut self, link: &LinkId, peer: NodeId, out: &mut Vec<Action>) {
+        if !self.links.get(link).is_some_and(|l| l.names && !l.leaf) {
+            return;
+        }
+        if let Some(n) = self.name.clone() {
+            self.send(link, peer.0, Body::Name(n), None, out);
+        }
+    }
+
+    fn on_name(&mut self, peer: NodeId, n: &crate::wire::WireName, now: u64) {
+        if am_crypto::node_id_of(&n.public) != peer.0 || !n.verify() {
+            return;
+        }
+        // The same rule as for this node's own name, so nothing odd reaches the lists.
+        if am_host::config::normalise_node_name(&n.name)
+            .ok()
+            .as_deref()
+            != Some(n.name.as_str())
+        {
+            return;
+        }
+        let changed = self.names.get(&peer).is_none_or(|k| k.name != n.name);
+        self.names.insert(
+            peer,
+            KnownName {
+                name: n.name.clone(),
+                heard_ms: now,
+            },
+        );
+        if self.names.len() > NAMES {
+            if let Some(old) = self
+                .names
+                .iter()
+                .min_by_key(|(_, k)| k.heard_ms)
+                .map(|(id, _)| *id)
+            {
+                self.names.remove(&old);
+            }
+        }
+        if changed {
+            tracing::info!(peer = %hex(peer), name = %n.name, "node name learned");
+            self.save_names();
+        }
     }
 
     fn save_seq(&mut self) {
@@ -654,6 +773,22 @@ impl Router {
         for l in ctx.links {
             self.ensure_link(l);
         }
+        if self.name.as_ref().is_none_or(|n| n.name != ctx.node_name) {
+            let first = self.name.is_none();
+            self.name = Some(crate::wire::WireName::sign(&self.key, ctx.node_name));
+            if !first {
+                // Renamed: tell every open contact on a link that carries names.
+                let open: Vec<_> = self
+                    .contacts
+                    .iter()
+                    .filter(|(_, c)| c.hello_rcvd_ms.is_some() && !c.kept)
+                    .map(|((p, _), c)| (*p, c.link.clone()))
+                    .collect();
+                for (peer, link) in open {
+                    self.send_name(&link, peer, out);
+                }
+            }
+        }
         let gone: Vec<LinkId> = self
             .links
             .keys()
@@ -716,9 +851,11 @@ impl Router {
             last_ident_ms: 0,
             reasm: crate::wire::Reassembly::default(),
             leaf: l.caps.leaf,
+            names: carries_names(&l.caps),
         });
         info.carrier = core_carrier(l.caps.carrier);
         info.leaf = l.caps.leaf;
+        info.names = carries_names(&l.caps);
         info.interface = l.caps.interface;
         info.mtu = l.caps.mtu;
         info.may_transmit = may_transmit;
@@ -852,6 +989,7 @@ impl Router {
         let wh = self.hello_to_wire(&hello);
         tracing::debug!(peer = %hex(peer), %link, "contact hello sent");
         self.send(link, peer.0, Body::Hello(wh), None, out);
+        self.send_name(link, peer, out);
     }
 
     fn close_contact(&mut self, key: (NodeId, CarrierClass), now: u64) {
@@ -1030,6 +1168,7 @@ impl Router {
                 self.on_ident(peer, carrier, link, session, now, out);
             }
             Body::Hello(h) => self.on_hello(peer, carrier, link, h, now, out),
+            Body::Name(n) => self.on_name(peer, &n, now),
             Body::Bundle(b) => self.on_bundle(peer, carrier, link, *b, now, out),
             Body::Ack { src, seq, status } => {
                 self.on_ack(
@@ -1824,6 +1963,7 @@ impl Forwarder for Router {
             .map(|((peer, carrier), c)| {
                 json!({
                     "peer": hex(*peer),
+                    "name": self.names.get(peer).map(|k| k.name.as_str()),
                     "carrier": carrier_name(*carrier),
                     "link": c.link,
                     "state": if c.hello_rcvd_ms.is_some() { "open" } else { "opening" },
@@ -1848,6 +1988,7 @@ impl Forwarder for Router {
                     "interface": l.interface,
                     "mtu": l.mtu,
                     "transmit": l.may_transmit,
+                    "carries_names": l.names && !l.leaf,
                     "peers": l.peers.keys().map(|p| hex(*p)).collect::<Vec<_>>(),
                 })
             })
@@ -1886,6 +2027,7 @@ impl Forwarder for Router {
             .map(|(peer, g)| {
                 json!({
                     "peer": hex(*peer),
+                    "name": self.names.get(peer).map(|k| k.name.as_str()),
                     "carrier": carrier_name(g.carrier),
                     "in_contact": self.contacts.keys().any(|(p, _)| p == peer),
                     "serving": g.serving,
@@ -1920,6 +2062,8 @@ impl Forwarder for Router {
         let (mode, _) = self.engine.mode(ts(now));
         json!({
             "node_id": hex(self.me),
+            "name": self.name.as_ref().map(|n| n.name.as_str()),
+            "names": self.names.iter().map(|(id, k)| (hex(*id), Value::from(k.name.as_str()))).collect::<serde_json::Map<_, _>>(),
             "public_key": util::hex(&self.public),
             "policy": self.engine.policy().name(),
             "mode": if mode == MeshMode::Emergency { "emergency" } else { "normal" },

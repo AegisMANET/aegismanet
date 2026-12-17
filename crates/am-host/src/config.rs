@@ -93,7 +93,10 @@ impl TrustSection {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSection {
-    /// Display name.
+    /// Display name: short and descriptive ("Clinic north", "Fire station 3"), at most
+    /// [`NODE_NAME_MAX`] characters. Shown wherever nodes are listed, here and at the
+    /// neighbours that learn it at discovery (see [`normalise_node_name`]). Defaults to
+    /// the computer's host name.
     #[serde(default = "default_name")]
     pub name: String,
     /// Where identity, users and messages live.
@@ -111,9 +114,69 @@ impl Default for NodeSection {
 }
 
 fn default_name() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        host_name()
+            .and_then(|h| {
+                // "shelter-laptop.local" -> "shelter-laptop"; cut to the limit.
+                let h: String = h.split('.').next()?.chars().take(NODE_NAME_MAX).collect();
+                normalise_node_name(&h).ok()
+            })
+            .unwrap_or_else(|| "aegismanet-node".into())
+    })
+    .clone()
+}
+
+/// The computer's host name: the environment, then `/etc/hostname`, then `hostname`.
+fn host_name() -> Option<String> {
+    let non_empty = |s: String| {
+        let s = s.trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
     std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "aegismanet-node".into())
+        .ok()
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .and_then(non_empty)
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .and_then(non_empty)
+        })
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(non_empty)
+        })
+}
+
+/// Longest node name, in characters.
+pub const NODE_NAME_MAX: usize = 24;
+
+/// Check a node name: trimmed, 1 to [`NODE_NAME_MAX`] characters, no control
+/// characters, inner runs of white space folded to one space. Neighbours apply the same
+/// rule to names they hear, so a name that passes here is shown as typed everywhere.
+///
+/// # Errors
+/// Empty, too long, or with control characters.
+pub fn normalise_node_name(name: &str) -> Result<String, HostError> {
+    let n = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if n.is_empty() {
+        return Err(HostError::Refused("a node name cannot be empty".into()));
+    }
+    if n.chars().count() > NODE_NAME_MAX {
+        return Err(HostError::Refused(format!(
+            "'{n}' is too long for a node name: at most {NODE_NAME_MAX} characters"
+        )));
+    }
+    if n.chars().any(char::is_control) {
+        return Err(HostError::Refused(
+            "a node name cannot hold control characters".into(),
+        ));
+    }
+    Ok(n)
 }
 
 /// The per-user state directory for this platform.
@@ -370,6 +433,12 @@ impl NodeConfig {
     /// # Errors
     /// [`HostError::Config`].
     pub fn validate(&self) -> Result<(), HostError> {
+        if normalise_node_name(&self.node.name).ok().as_deref() != Some(self.node.name.as_str()) {
+            return Err(HostError::Config(format!(
+                "node.name = {:?}: a node name is 1 to {NODE_NAME_MAX} characters, without control characters or leading, trailing or repeated spaces",
+                self.node.name
+            )));
+        }
         let lan = [
             ("api.listen", self.api.listen, self.api.allow_remote),
             (
@@ -441,6 +510,28 @@ mod tests {
         let cfg: NodeConfig = toml::from_str(NodeConfig::template()).unwrap();
         cfg.validate().unwrap();
         assert!(!cfg.drivers.is_empty());
+    }
+
+    #[test]
+    fn node_names() {
+        assert_eq!(
+            normalise_node_name("  Clinic \t north ").unwrap(),
+            "Clinic north"
+        );
+        assert_eq!(
+            normalise_node_name("Øst-sykehus 2").unwrap(),
+            "Øst-sykehus 2"
+        );
+        assert!(normalise_node_name(" ").is_err());
+        assert!(normalise_node_name(&"é".repeat(NODE_NAME_MAX)).is_ok());
+        assert!(normalise_node_name(&"é".repeat(NODE_NAME_MAX + 1)).is_err());
+        assert!(normalise_node_name("a\u{7}b").is_err());
+        // The default always passes.
+        let d = NodeConfig::default();
+        assert_eq!(normalise_node_name(&d.node.name).unwrap(), d.node.name);
+        // A config file must hold the name as it will be shown.
+        let c: NodeConfig = toml::from_str("[node]\nname = ' padded '\n").unwrap();
+        assert!(c.validate().is_err());
     }
 
     #[test]

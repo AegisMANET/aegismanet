@@ -1340,8 +1340,10 @@ impl Node {
     fn with_forwarder<T>(&self, f: impl FnOnce(&mut dyn Forwarder, &ForwarderCtx<'_>) -> T) -> T {
         let links = self.links();
         let profile = self.active_profile();
+        let node_name = self.inner.cfg.read().expect("lock").node.name.clone();
         let ctx = ForwarderCtx {
             local_node: &self.inner.node_id,
+            node_name: &node_name,
             links: &links,
             profile: &profile,
             now_ms: util::now_ms(),
@@ -1593,6 +1595,19 @@ impl Node {
         }
         self.emit(NodeEvent::Config);
         Ok(())
+    }
+
+    /// Rename this node. Neighbours on links that carry names learn the new name at once
+    /// (see `am-router`); the config file changes only when it is saved.
+    ///
+    /// # Errors
+    /// The name is empty, too long or has control characters.
+    pub fn set_name(&self, name: &str) -> Result<String, HostError> {
+        let name = crate::config::normalise_node_name(name)?;
+        self.inner.cfg.write().expect("lock").node.name = name.clone();
+        self.emit(NodeEvent::Config);
+        self.run_forwarder(ForwarderInput::Tick);
+        Ok(name)
     }
 
     /// Set whether an operator is present; envelopes are recomputed.

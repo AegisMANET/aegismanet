@@ -324,3 +324,70 @@ async fn neighbours_list_a_node_that_says_it_is_a_gateway() {
     gw.shutdown();
     plain.shutdown();
 }
+
+fn known_name(n: &Node, id: &str) -> Option<String> {
+    status(n)["names"][id].as_str().map(str::to_string)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn names_are_learned_at_discovery_and_on_rename() {
+    let m = unique("names");
+    let dir = temp_dir();
+    let a = node(&[&m], "").await;
+    a.set_name("  Clinic   north ").unwrap();
+    assert_eq!(a.status().name, "Clinic north");
+    assert!(a.set_name("").is_err());
+    assert!(a.set_name(&"x".repeat(25)).is_err());
+    let b = node_in(dir.clone(), &[&m], "").await;
+    b.set_name("Fire station 3").unwrap();
+    until("names learned", || {
+        (known_name(&b, a.node_id()).as_deref() == Some("Clinic north")
+            && known_name(&a, b.node_id()).as_deref() == Some("Fire station 3"))
+        .then_some(())
+    })
+    .await;
+    assert_eq!(status(&b)["contacts"][0]["name"], "Clinic north");
+    assert_eq!(status(&a)["name"], "Clinic north");
+    // A rename reaches open contacts at once, without a new contact.
+    a.set_name("Clinic north annex").unwrap();
+    until("rename heard", || {
+        (known_name(&b, a.node_id()).as_deref() == Some("Clinic north annex")).then_some(())
+    })
+    .await;
+    // Names learned survive a restart, so a node keeps its name after it leaves.
+    let a_id = a.node_id().to_string();
+    a.shutdown();
+    b.shutdown();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let b = node_in(dir, &[], "").await;
+    assert_eq!(known_name(&b, &a_id).as_deref(), Some("Clinic north annex"));
+    b.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn names_stay_off_slow_radio_links() {
+    let m = unique("radio");
+    let radio = |n: &str| DriverConfig {
+        name: n.into(),
+        kind: "sim".into(),
+        enabled: true,
+        config: toml::from_str(&format!("medium = '{m}'\ncarrier = 'licence-free'")).unwrap(),
+    };
+    let a = node(&[], "").await;
+    let b = node(&[], "").await;
+    a.set_name("Hilltop relay").unwrap();
+    a.add_driver(radio("lora")).unwrap();
+    b.add_driver(radio("lora")).unwrap();
+    until("contacts", || {
+        (open_contacts(&a) == 1 && open_contacts(&b) == 1).then_some(())
+    })
+    .await;
+    // A rename, too, stays off the radio.
+    a.set_name("Hilltop relay 2").unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(known_name(&b, a.node_id()), None);
+    assert_eq!(status(&b)["contacts"][0]["name"], Value::Null);
+    assert_eq!(status(&b)["links"][0]["carries_names"], false);
+    a.shutdown();
+    b.shutdown();
+}
