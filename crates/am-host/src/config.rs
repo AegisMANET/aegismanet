@@ -482,6 +482,16 @@ impl NodeConfig {
     pub fn template() -> &'static str {
         include_str!("../am-node.example.toml")
     }
+
+    /// The starting configuration file for a node called `name` (`am-node init`).
+    ///
+    /// # Errors
+    /// The name breaks the rules of [`normalise_node_name`].
+    pub fn template_named(name: &str) -> Result<String, HostError> {
+        let name = normalise_node_name(name)?;
+        let line = format!("name = {}", toml::Value::String(name));
+        Ok(Self::template().replacen("# name = \"Clinic north\"", &line, 1))
+    }
 }
 
 #[cfg(test)]
@@ -532,6 +542,15 @@ mod tests {
         // A config file must hold the name as it will be shown.
         let c: NodeConfig = toml::from_str("[node]\nname = ' padded '\n").unwrap();
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn named_template() {
+        let t = NodeConfig::template_named(" Clinic \"north\" ").unwrap();
+        let cfg: NodeConfig = toml::from_str(&t).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.node.name, "Clinic \"north\"");
+        assert!(NodeConfig::template_named("").is_err());
     }
 
     #[test]

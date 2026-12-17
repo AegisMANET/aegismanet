@@ -4,7 +4,7 @@
 who sign in by name, messages) in the user's application data folder and listens on localhost only.
 
 ```sh
-am-node init              # writes am-node.toml into the state folder
+am-node init "Clinic north"  # writes am-node.toml into the state folder
 am-node token             # how the node admin signs in: name, address, password
 am-node                   # runs; open http://127.0.0.1:8470/
 ```

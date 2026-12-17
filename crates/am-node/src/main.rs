@@ -26,8 +26,11 @@ struct Cli {
 enum Cmd {
     /// Run the daemon (the default).
     Run,
-    /// Write a starting configuration file.
+    /// Write a starting configuration file for a node with this name.
     Init {
+        /// A short name people will recognise, such as "Clinic north" (at most 24
+        /// characters). Neighbours see it; an admin can change it later.
+        name: String,
         /// Overwrite an existing file.
         #[arg(long)]
         force: bool,
@@ -89,7 +92,8 @@ async fn main() -> std::process::ExitCode {
 async fn run(cli: &Cli) -> Result<(), String> {
     let path = config_path(cli);
     match cli.cmd.as_ref().unwrap_or(&Cmd::Run) {
-        Cmd::Init { force } => {
+        Cmd::Init { name, force } => {
+            let text = NodeConfig::template_named(name).map_err(|e| e.to_string())?;
             if path.exists() && !force {
                 return Err(format!(
                     "{} exists (use --force to overwrite)",
@@ -99,7 +103,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             }
-            std::fs::write(&path, NodeConfig::template()).map_err(|e| e.to_string())?;
+            std::fs::write(&path, text).map_err(|e| e.to_string())?;
             println!("wrote {}", path.display());
             Ok(())
         }
