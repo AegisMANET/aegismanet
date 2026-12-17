@@ -362,6 +362,16 @@ impl PersonDirectory {
         }
     }
 
+    /// Move an entry's change time forward to `seq` (when a registration had to be
+    /// dated later than the change), so the next change still comes after it.
+    pub fn advance(&self, identity_id: &str, seq: u64) {
+        let mut e = self.entries.write().expect("lock");
+        if let Some(entry) = e.get_mut(identity_id).filter(|x| x.changed_s < seq) {
+            entry.changed_s = seq;
+            self.save(&e);
+        }
+    }
+
     /// List or unlist a person. Returns whether they have an entry.
     pub fn set_listed(&self, identity_id: &str, listed: bool) -> bool {
         self.update(identity_id, |e| e.listed = listed)

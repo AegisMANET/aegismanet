@@ -165,6 +165,8 @@ struct Inner {
     directory: Arc<crate::directory::PersonDirectory>,
     /// Lookups sent to the gateways: query id to (query, when, unix ms).
     asked: Mutex<HashMap<[u8; 8], (String, u64)>>,
+    /// On a gateway: registrations and identity documents that came apart.
+    joiner: Mutex<crate::dirmsg::Joiner>,
     links: RwLock<BTreeMap<LinkId, LinkEntry>>,
     drivers: Mutex<BTreeMap<String, DriverInstance>>,
     link_tx: mpsc::Sender<LinkEvent>,
@@ -297,6 +299,7 @@ impl Node {
                 persons,
                 directory,
                 asked: Mutex::new(HashMap::new()),
+                joiner: Mutex::new(crate::dirmsg::Joiner::default()),
                 links: RwLock::new(BTreeMap::new()),
                 drivers: Mutex::new(BTreeMap::new()),
                 link_tx,
@@ -385,7 +388,7 @@ impl Node {
                     .directory
                     .update(&p.identity_id, |e| e.identity_doc = hex);
             }
-            self.register_session(&signed.token, p);
+            self.register_session(&signed.token, p, true);
         }
         Ok(signed)
     }
@@ -393,7 +396,7 @@ impl Node {
     /// The signed-in person (`token`) lists or unlists themself.
     pub fn set_own_listing(&self, token: &str, person: &crate::persons::PersonRef, listed: bool) {
         self.set_listed(person, listed);
-        self.register_session(token, person);
+        self.register_session(token, person, false);
     }
 
     /// Whether the operator designated this node a gateway.
@@ -441,8 +444,9 @@ impl Node {
     }
 
     /// Send a signed-in person's directory choice to the gateways, signed with their
-    /// session key, when this node is not a gateway itself.
-    fn register_session(&self, token: &str, person: &crate::persons::PersonRef) {
+    /// session key, when this node is not a gateway itself; with their identity
+    /// document first when `with_doc`.
+    fn register_session(&self, token: &str, person: &crate::persons::PersonRef, with_doc: bool) {
         if self.is_gateway() {
             return;
         }
@@ -453,16 +457,18 @@ impl Node {
             return;
         };
         let cert = signer.cert().clone();
-        self.register(&signer, Some(cert), doc, &person.identity_id);
+        self.register(&signer, Some(cert), &doc, &person.identity_id, with_doc);
     }
 
-    /// Send the directory entry for `identity_id` to the gateways, signed by `key`.
+    /// Send the directory entry for `identity_id` to the gateways, signed by `key`; with
+    /// the identity document first when `with_doc` (see [`crate::dirmsg`]: two parts).
     fn register(
         &self,
         key: &impl crate::am_identity::PersonKey,
         cert: Option<crate::am_identity::DeviceCert>,
-        doc: crate::am_identity::IdentityDoc,
+        doc: &crate::am_identity::IdentityDoc,
         identity_id: &str,
+        with_doc: bool,
     ) {
         let Some(e) = self
             .inner
@@ -473,21 +479,34 @@ impl Node {
         else {
             return;
         };
+        let gateways = || crate::message::Destination::Role {
+            role: crate::dirmsg::GATEWAY_ROLE.into(),
+            area: None,
+        };
+        if with_doc {
+            self.send_directory(
+                &crate::dirmsg::DirMessage::Document(Box::new(doc.clone())),
+                gateways(),
+                None,
+            );
+        }
         let listed = e.listed && !e.forgotten;
+        // Not before the signing key's certificate starts (at most a minute ahead).
+        let seq = cert.as_ref().map_or(e.changed_s, |c| {
+            e.changed_s.max(u64::from(c.not_before()) * 60)
+        });
+        self.inner.directory.advance(identity_id, seq);
         let reg = crate::dirmsg::Registration::sign(
             key,
             cert,
             doc,
-            e.changed_s,
+            seq,
             listed,
             if listed { &e.full_name } else { "" },
         );
         self.send_directory(
             &crate::dirmsg::DirMessage::Register(Box::new(reg)),
-            crate::message::Destination::Role {
-                role: crate::dirmsg::GATEWAY_ROLE.into(),
-                area: None,
-            },
+            gateways(),
             None,
         );
     }
@@ -517,6 +536,32 @@ impl Node {
         }
     }
 
+    /// On a gateway: check a registration against the person's document and keep it.
+    fn take_registration(
+        &self,
+        r: &crate::dirmsg::Registration,
+        doc: &crate::am_identity::IdentityDoc,
+        via: &str,
+    ) {
+        if let Err(why) = r.verify(doc, util::now_ms() / 1000) {
+            tracing::info!(%via, %why, "directory registration refused");
+            return;
+        }
+        let id = doc.identity_id();
+        let mut e = crate::directory::DirectoryEntry::new(
+            &doc.handle().address(),
+            &crate::am_identity::fingerprint(&id),
+            &util::hex(&id.0),
+            r.listed,
+        );
+        e.full_name = crate::directory::clean_full_name(&r.full_name).unwrap_or_default();
+        e.identity_doc = util::hex(&doc.encode());
+        e.changed_s = r.seq;
+        if self.inner.directory.record_registration(e, via) {
+            tracing::info!(person = %doc.handle(), %via, "person registered over the mesh");
+        }
+    }
+
     /// Act on a directory message from the mesh.
     fn on_directory(&self, rec: &MessageRecord) {
         use crate::dirmsg::{DirMessage, Found};
@@ -526,26 +571,36 @@ impl Node {
         };
         match msg {
             DirMessage::Register(r) if self.is_gateway() => {
-                if let Err(why) = r.verify(util::now_ms() / 1000) {
-                    tracing::info!(from = %rec.source_node, %why, "directory registration refused");
-                    return;
-                }
-                let id = r.doc.identity_id();
-                let mut e = crate::directory::DirectoryEntry::new(
-                    &r.doc.handle().address(),
-                    &crate::am_identity::fingerprint(&id),
-                    &util::hex(&id.0),
-                    r.listed,
-                );
-                e.full_name = crate::directory::clean_full_name(&r.full_name).unwrap_or_default();
-                e.identity_doc = util::hex(&r.doc.encode());
-                e.changed_s = r.seq;
-                if self
+                let id = util::hex(&r.identity);
+                let known = self
                     .inner
                     .directory
-                    .record_registration(e, &rec.source_node)
-                {
-                    tracing::info!(person = %r.doc.handle(), via = %rec.source_node, "person registered over the mesh");
+                    .local()
+                    .into_iter()
+                    .find(|e| e.identity_id == id)
+                    .and_then(|e| util::unhex_vec(&e.identity_doc))
+                    .and_then(|b| crate::am_identity::IdentityDoc::decode(&b).ok());
+                let joined = self.inner.joiner.lock().expect("lock").registration(
+                    *r,
+                    known,
+                    util::now_ms() / 1000,
+                );
+                match joined {
+                    Some((r, doc)) => self.take_registration(&r, &doc, &rec.source_node),
+                    None => {
+                        tracing::debug!(from = %rec.source_node, "registration waits for its identity document")
+                    }
+                }
+            }
+            DirMessage::Document(doc) if self.is_gateway() => {
+                let joined = self
+                    .inner
+                    .joiner
+                    .lock()
+                    .expect("lock")
+                    .document(*doc, util::now_ms() / 1000);
+                if let Some((r, doc)) = joined {
+                    self.take_registration(&r, &doc, &rec.source_node);
                 }
             }
             DirMessage::Query { qid, q } if self.is_gateway() => {
@@ -653,7 +708,7 @@ impl Node {
         entry.identity_doc = util::hex(&doc.encode());
         self.inner.directory.record(entry);
         if !self.is_gateway() {
-            self.register(&contents.root, None, doc.clone(), &created.identity_id);
+            self.register(&contents.root, None, doc, &created.identity_id, true);
         }
         tracing::info!(person = %doc.handle(), "person created at the desk");
         Ok(created)

@@ -3,7 +3,9 @@
 //! A person created at the desk of a field node that is cut off is registered with the
 //! gateways once the node's radio reaches one: the Lisbon gateway hears it over the
 //! air and shares it with Madrid over the backbone. A lookup at the field node goes to
-//! the gateways over the air, and the answer shows in the next lookup there.
+//! the gateways over the air, and the answer shows in the next lookup there. When the
+//! person later unlists herself there, the registration alone (no document) reaches
+//! the gateways and they stop finding her.
 #![cfg(feature = "backbone")]
 
 use std::time::Duration;
@@ -198,4 +200,27 @@ async fn a_radio_only_node_joins_the_shared_directory() {
     assert!(field.directory().set_listed(&carla.identity_id, false));
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(madrid.directory().lookup("carla").len(), 1);
+
+    // Carla signs in at the field node (document and registration go out), then
+    // unlists herself from her Me page (the registration alone, signed with her session
+    // key): Madrid stops finding her.
+    let f = field.clone();
+    let archive = carla.archive.clone();
+    let signed = tokio::task::spawn_blocking(move || {
+        f.sign_in(&am_host::SignIn {
+            archive: &archive,
+            password: b"correct horse",
+            card: None,
+            list_in_directory: true,
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let person = signed.principal.person.clone().unwrap();
+    field.set_own_listing(&signed.token, &person, false);
+    until("Madrid drops Carla", 60, || {
+        madrid.directory().lookup("carla").is_empty()
+    })
+    .await;
 }
