@@ -187,6 +187,16 @@ pub fn router(st: AppState) -> Router {
             "/persons/me/password",
             axum::routing::post(h::change_password),
         )
+        .route(
+            "/persons/me/archive",
+            axum::routing::post(h::keep_own_archive)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/people/archive",
+            axum::routing::post(h::keep_archive_for)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/people", get(h::people))
         .route("/people/{id}", put(h::edit_person).delete(h::forget_person))
         .route("/directory", get(h::directory))

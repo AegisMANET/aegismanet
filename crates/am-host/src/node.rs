@@ -620,6 +620,59 @@ impl Node {
         out
     }
 
+    /// Keep a person's archive at this node, so they can sign in here by name and
+    /// password. The password must open it (it is checked, not kept). With `only`, the
+    /// archive must be that person's (a person keeping their own from the Me page);
+    /// without, an admin keeps it for someone at the desk. Blocks for the key
+    /// derivation: call it from a blocking task. Returns the person's address.
+    ///
+    /// # Errors
+    /// As [`PersonSessions::open`]; [`HostError::Refused`] for someone else's archive,
+    /// an identity that moved to a successor, or this node's own admin's.
+    pub fn keep_archive(
+        &self,
+        archive: &[u8],
+        password: &str,
+        card: Option<&str>,
+        only: Option<&str>,
+    ) -> Result<String, HostError> {
+        let contents = self
+            .inner
+            .persons
+            .open(archive, password.as_bytes(), card)?;
+        let doc = &contents.identity;
+        if doc.successor().is_some() {
+            return Err(HostError::Refused(
+                "this identity has moved to a successor".into(),
+            ));
+        }
+        let id = util::hex(&doc.identity_id().0);
+        if only.is_some_and(|o| o != id) {
+            return Err(HostError::Refused(
+                "this archive is someone else's, not yours".into(),
+            ));
+        }
+        let kept = self.inner.vault.get(&id);
+        if only.is_none() && kept.as_ref().is_some_and(|k| k.node_admin) {
+            return Err(HostError::Refused(
+                "that is this node's own admin; they replace it from their Me page".into(),
+            ));
+        }
+        self.inner.vault.keep(
+            crate::vault::Kept {
+                identity_id: id,
+                handle: doc.handle().as_str().to_string(),
+                node_admin: false,
+            },
+            archive,
+        )?;
+        Ok(if kept.is_some_and(|k| k.node_admin) {
+            crate::vault::admin_address(&self.inner.node_id)
+        } else {
+            doc.handle().address()
+        })
+    }
+
     /// The signed-in person changes the password of the archive kept here. Blocks for
     /// two key derivations: call it from a blocking task.
     ///

@@ -437,6 +437,58 @@ pub async fn forget_person(State(st): State<AppState>, h: HeaderMap, Path(id): P
     ok()
 }
 
+/// Body of `POST /persons/me/archive` and `POST /people/archive`.
+#[derive(Deserialize)]
+pub struct KeepBody {
+    /// The archive file, base64.
+    archive: String,
+    /// Its password: checked, not kept.
+    password: String,
+    #[serde(default)]
+    card: Option<String>,
+}
+
+async fn keep(st: &AppState, b: KeepBody, only: Option<String>) -> R {
+    use base64::Engine as _;
+    let archive = base64::engine::general_purpose::STANDARD
+        .decode(b.archive.trim())
+        .map_err(|_| am_host::HostError::Refused("archive is not base64".into()))?;
+    let node = st.node.clone();
+    let address = tokio::task::spawn_blocking(move || {
+        node.keep_archive(&archive, &b.password, b.card.as_deref(), only.as_deref())
+    })
+    .await
+    .map_err(|e| am_host::HostError::Refused(format!("archive task: {e}")))??;
+    Ok(Json(json!({ "address": address })))
+}
+
+/// The caller keeps (or replaces) the copy of their own archive at this node.
+pub async fn keep_own_archive(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<KeepBody>,
+) -> R {
+    let p = principal(&st, &h)?;
+    let id = p
+        .person
+        .map(|x| x.identity_id)
+        .ok_or(am_host::HostError::Unauthorized)?;
+    keep(&st, b, Some(id)).await
+}
+
+/// An admin keeps a person's archive at this node for them (the person types their
+/// password), so they can sign in here by name.
+pub async fn keep_archive_for(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<KeepBody>,
+) -> R {
+    let by = admin(&st, &h)?;
+    let r = keep(&st, b, None).await?;
+    tracing::info!(admin = %by.name, "archive kept for a person");
+    Ok(r)
+}
+
 /// Body of `POST /persons/me/password`.
 #[derive(Deserialize)]
 pub struct PasswordChange {

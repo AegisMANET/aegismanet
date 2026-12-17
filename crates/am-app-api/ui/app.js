@@ -360,6 +360,30 @@ function addPersonForm(after) {
       el("label", {}, keep, " Keep the locked archive on this node")),
     go, out);
 }
+// Hand the node an archive file to keep: `path` is /persons/me/archive (your own) or
+// /people/archive (an admin, for someone at the desk who types their password).
+function archiveForm(legend, help, path, label, done) {
+  const file = el("input", { type: "file", "aria-label": legend + ": archive file" });
+  const pw = el("input", { type: "password", size: 24, placeholder: "the archive's password", autocomplete: "off", "aria-label": legend + ": password" });
+  const card = el("input", { size: 22, placeholder: "recovery code, if needed", autocomplete: "off", "aria-label": legend + ": recovery code" });
+  const go = el("button", { class: "act", on: { click: async () => {
+    const f = file.files[0];
+    if (!f) { showErr("Choose the archive file."); return; }
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    const body = { archive: btoa(bin), password: pw.value };
+    if (card.value.trim()) body.card = card.value.trim();
+    go.disabled = true;
+    let r;
+    try { r = await api("POST", path, body); } catch { return; } finally { go.disabled = false; }
+    file.value = ""; pw.value = ""; card.value = "";
+    showOk("This node keeps the archive of " + r.address + ": sign in here with that name and password");
+    done(r);
+  } } }, label);
+  return el("fieldset", {}, el("legend", {}, legend), el("p", { class: "muted" }, help),
+    el("p", {}, file), el("p", {}, pw, " ", card), go);
+}
+
 // Change the password of the archive this node keeps for the signed-in person.
 function passwordForm() {
   const old = el("input", { type: "password", size: 24, placeholder: "current password", autocomplete: "current-password", "aria-label": "Current password" });
@@ -645,7 +669,8 @@ const views = {
   },
   async users(v) {
     const people = el("div");
-    v.replaceChildren(people, addPersonForm(() => peopleTable(people)));
+    v.replaceChildren(people, addPersonForm(() => peopleTable(people)),
+      archiveForm("Keep a person's archive", "For someone who already has an identity (an .aegis file from a phone or another node) and wants to sign in here by name. They type their own password; this node checks it opens the file and does not keep it.", "/people/archive", "Keep it here", () => peopleTable(people)));
     await peopleTable(people);
   },
   async me(v) {
@@ -665,7 +690,11 @@ const views = {
       id.node_admin ? el("p", { class: "muted" }, "You are this node's own admin. This address reaches you by node id; it is never listed in a directory nor sent to the gateways.") : el("fieldset", {}, el("legend", {}, "Directory"),
         el("label", {}, listed, " List me in the directory, so people who know my name can find my address"),
         el("p", { class: "muted" }, "Your choice. It goes to the gateways, which share it across the mesh: anyone can then look up your name and see the addresses, full names and fingerprints listed under it. A node off the internet sends it by radio when it reaches a gateway. Gateway administrators can also change your listing, for example if you cannot come back.")),
-      id.kept ? passwordForm() : el("p", { class: "muted" }, "This node does not keep your archive: next time, sign in here with your file again, or tick \"keep\" when you do."),
+      id.kept ? passwordForm() : "",
+      id.kept
+        ? el("details", {}, el("summary", {}, "Replace the copy of my archive kept here"),
+          archiveForm("Replace my archive", "For example after your phone changed your archive. It must be yours; its password becomes the one to sign in here with.", "/persons/me/archive", "Replace", () => show("me")))
+        : archiveForm("Keep my archive on this node", "This node does not keep your archive yet. Give it your .aegis file and its password, and you can sign in here with your name and password next time. The copy stays locked by your password.", "/persons/me/archive", "Keep it here", () => show("me")),
       el("button", { class: "act", on: { click: async () => {
         await api("POST", "/persons/sign-out"); sessionStorage.removeItem("am-token"); location.reload();
       } } }, "Sign out"));

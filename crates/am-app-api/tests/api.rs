@@ -691,6 +691,40 @@ async fn everyone_is_a_person_and_admin_rights_are_local() {
         401
     );
 
+    // Archives handed to the node: Ana keeps hers again from the Me page (only hers),
+    // and an admin keeps Bea's for her at the desk (she types her password).
+    use am_host::am_identity::archive::{self, Contents, KdfParams};
+    use base64::Engine as _;
+    let (bea, _) = Contents::create("bea", 0).unwrap();
+    let bea_file = base64::engine::general_purpose::STANDARD
+        .encode(archive::seal(&bea, b"bea password", false, KdfParams::LOW_MEMORY).unwrap());
+    let keep = |path: &str, tok: &str, pw: &str| {
+        let (path, h, tok) = (path.to_string(), h.clone(), tok.to_string());
+        let body = format!(r#"{{"archive":"{bea_file}","password":"{pw}"}}"#);
+        async move { req(p, "POST", &path, &h, Some(&tok), Some(&body)).await }
+    };
+    assert_eq!(
+        keep("/api/v1/persons/me/archive", &admin, "bea password")
+            .await
+            .0,
+        422,
+        "not theirs"
+    );
+    let (_, out) = by_name(&ana_handle, "ana password").await;
+    let ana_tok = json(&out)["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        keep("/api/v1/people/archive", &ana_tok, "bea password")
+            .await
+            .0,
+        403
+    );
+    assert_eq!(keep("/api/v1/people/archive", &admin, "wrong").await.0, 401);
+    let (c, out) = keep("/api/v1/people/archive", &admin, "bea password").await;
+    assert_eq!(c, 200, "{out}");
+    let bea_handle = bea.identity.handle().as_str().to_string();
+    assert_eq!(json(&out)["address"], bea.identity.handle().address());
+    assert_eq!(by_name(&bea_handle, "bea password").await.0, 200);
+
     // Forgetting Ana here ends her session and her sign-in by name.
     let path = format!("/api/v1/people/{ana_id}");
     assert_eq!(req(p, "DELETE", &path, &h, Some(&admin), None).await.0, 200);

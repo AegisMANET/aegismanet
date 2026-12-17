@@ -151,6 +151,42 @@ impl PersonSessions {
         self.sign_in_with(req, trust, standing, &ReadPolicy::default(), now_min())
     }
 
+    /// Open an archive (one at a time: each opening takes 256 MiB for a second).
+    /// Blocks; call it off the async runtime.
+    ///
+    /// # Errors
+    /// [`HostError::Unauthorized`] for a wrong password or card, [`HostError::Refused`]
+    /// for an archive that needs the card or cannot be read.
+    pub fn open(
+        &self,
+        archive: &[u8],
+        password: &[u8],
+        card: Option<&str>,
+    ) -> Result<archive::Contents, HostError> {
+        self.open_with(archive, password, card, &ReadPolicy::default())
+    }
+
+    fn open_with(
+        &self,
+        archive: &[u8],
+        password: &[u8],
+        card: Option<&str>,
+        policy: &ReadPolicy,
+    ) -> Result<archive::Contents, HostError> {
+        let card = card
+            .map(RecoveryCard::parse)
+            .transpose()
+            .map_err(|_| HostError::Refused("the recovery code is mistyped".into()))?;
+        let _one = self.gate.lock().expect("lock");
+        archive::open(archive, password, card.as_ref(), policy).map_err(|e| match e {
+            am_identity::Error::ArchiveLocked => HostError::Unauthorized,
+            am_identity::Error::CardRequired => {
+                HostError::Refused("this archive also needs its recovery card".into())
+            }
+            other => HostError::Refused(format!("archive: {other}")),
+        })
+    }
+
     fn pw_hash(&self, password: &[u8]) -> [u8; 32] {
         *blake3::keyed_hash(&self.pw_key, password).as_bytes()
     }
@@ -163,22 +199,7 @@ impl PersonSessions {
         policy: &ReadPolicy,
         now: u32,
     ) -> Result<(SignedIn, IdentityDoc), HostError> {
-        let card = req
-            .card
-            .map(RecoveryCard::parse)
-            .transpose()
-            .map_err(|_| HostError::Refused("the recovery code is mistyped".into()))?;
-        let contents = {
-            let _one = self.gate.lock().expect("lock");
-            archive::open(req.archive, req.password, card.as_ref(), policy)
-        }
-        .map_err(|e| match e {
-            am_identity::Error::ArchiveLocked => HostError::Unauthorized,
-            am_identity::Error::CardRequired => {
-                HostError::Refused("this archive also needs its recovery card".into())
-            }
-            other => HostError::Refused(format!("archive: {other}")),
-        })?;
+        let contents = self.open_with(req.archive, req.password, req.card, policy)?;
         let doc = contents.identity.clone();
         if doc.successor().is_some() {
             return Err(HostError::Refused(
