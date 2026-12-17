@@ -144,7 +144,8 @@ impl RouterConfig {
                 )));
             }
         }
-        let n = self.channels.len() + self.roles.len();
+        // A gateway also joins the `gateway` role.
+        let n = self.channels.len() + self.roles.len() + usize::from(self.gateway);
         if n > dtn_core::CHANNELS - 1 {
             return Err(HostError::Config(format!(
                 "dtn: at most {} channels and roles together (one slot is the neighbourhood)",

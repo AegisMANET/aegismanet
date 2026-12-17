@@ -188,7 +188,8 @@ async fn auth_host_and_rules() {
 async fn promote_and_demote_users() {
     let p = start().await;
     let h = format!("127.0.0.1:{p}");
-    let admin = r#"{"admin":true,"responder":true}"#;
+    let admin = r#"{"admin":true,"responder":false}"#;
+    let responder = r#"{"admin":false,"responder":true}"#;
     let plain = r#"{"admin":false,"responder":false}"#;
     // Only admins may change roles.
     let put = |tok: &'static str, who: &'static str, body: &'static str| {
@@ -207,10 +208,12 @@ async fn promote_and_demote_users() {
         }
     };
     assert_eq!(put("usertok", "ana", admin).await, 403);
+    // Responder rights travel across the mesh: only a gateway grants them.
+    assert_eq!(put("admintok", "ana", responder).await, 422);
     assert_eq!(put("admintok", "ana", admin).await, 200);
     let (_, list) = req(p, "GET", "/api/v1/users", &h, Some("admintok"), None).await;
     assert!(
-        list.contains(r#"{"name":"ana","admin":true,"responder":true}"#),
+        list.contains(r#"{"name":"ana","admin":true,"responder":false}"#),
         "{list}"
     );
     // ana is now an admin and can demote root; the last admin cannot be demoted.
@@ -460,13 +463,13 @@ async fn users_have_full_names_and_new_tokens() {
         "/api/v1/users/bob",
         &h,
         Some("admintok"),
-        Some(r#"{"admin":false,"responder":true}"#),
+        Some(r#"{"admin":true,"responder":false}"#),
     )
     .await;
     let (_, list) = req(p, "GET", "/api/v1/users", &h, Some("admintok"), None).await;
     let bob = find(body(list), "bob");
     assert_eq!(
-        (bob["full_name"].as_str(), bob["responder"].as_bool()),
+        (bob["full_name"].as_str(), bob["admin"].as_bool()),
         (Some("Bob Jones"), Some(true))
     );
     let (code, _) = req(
@@ -475,7 +478,7 @@ async fn users_have_full_names_and_new_tokens() {
         "/api/v1/users/bob",
         &h,
         Some("admintok"),
-        Some(r#"{"admin":false,"responder":true,"full_name":"Robert Jones"}"#),
+        Some(r#"{"admin":false,"responder":false,"full_name":"Robert Jones"}"#),
     )
     .await;
     assert_eq!(code, 200);

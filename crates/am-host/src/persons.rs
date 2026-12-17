@@ -165,9 +165,13 @@ impl PersonSessions {
         // A session key for a few hours; the root is dropped (and zeroed) at the end of
         // this function.
         let key = DeviceKey::from_seed(&util::random_bytes::<32>());
+        // A certificate counts only if issued after the document (or listed in it), so
+        // for a document issued this very minute (a person just created) it starts at
+        // the next one.
+        let not_before = if doc.issued() == now { now + 1 } else { now };
         let cert = contents.root.certify_device(
             &key,
-            now,
+            not_before,
             now.saturating_add(TERMINAL_CERT_LIFETIME),
             DeviceFlags::SHARED_TERMINAL,
         );

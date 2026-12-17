@@ -144,6 +144,7 @@ dependencies = [
  "am-identity",
  "am-trust",
  "am-types",
+ "base64 0.23.1",
  "getrandom 0.4.4",
  "qrcodegen",
  "serde",

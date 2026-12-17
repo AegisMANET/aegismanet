@@ -366,6 +366,35 @@ impl IdentityDoc {
         Ok(c)
     }
 
+    /// Check a statement this person signed: `sig` over `msg` by `signer`, which is the
+    /// root or a device that may act for the person at `now`. A device certificate not
+    /// listed here (a terminal session) is passed as `device`.
+    ///
+    /// # Errors
+    /// [`Error::UnknownDevice`], [`Error::BadSignature`], or a device certificate error
+    /// from [`IdentityDoc::check_device`].
+    pub fn check_statement(
+        &self,
+        signer: &PublicKey,
+        device: Option<&DeviceCert>,
+        now: Minutes,
+        msg: &[u8],
+        sig: &Signature,
+    ) -> Result<(), Error> {
+        if signer != &self.root {
+            let cert = match device {
+                Some(c) if c.device() == signer => c,
+                _ => self
+                    .devices
+                    .iter()
+                    .find(|c| c.device() == signer)
+                    .ok_or(Error::UnknownDevice)?,
+            };
+            self.check_device(cert, now)?;
+        }
+        check_sig(signer, msg, sig)
+    }
+
     /// If `other` is a different document from the same root with the same version, the
     /// pair is proof that the root signed two conflicting statements.
     #[must_use]

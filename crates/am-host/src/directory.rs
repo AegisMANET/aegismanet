@@ -22,6 +22,13 @@
 //! a lookup at any gateway also finds people listed at the others. Those records are
 //! held here as [`SharedEntry`]; for each identity the newest record or local entry
 //! wins, so unlisting spreads as listing did. Lookups say where each person was listed.
+//!
+//! **Nodes off the backbone.** A person is one person everywhere, wherever they signed
+//! in. A node that is not a gateway sends each person's choice, signed by the person, to
+//! the gateways over the mesh (see [`crate::dirmsg`]); a gateway keeps it as one of its
+//! own entries, noting the node it came from in [`DirectoryEntry::via`], and shares it.
+//! Such a node asks the gateways when someone looks up a name and holds their answers
+//! for [`HEARD_MINUTES`]. Its admins' changes stay on the node: admin rights are local.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -75,6 +82,10 @@ pub struct DirectoryEntry {
     /// publishing gateway's key, hex.
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub at: String,
+    /// The node (hex id) whose registration this gateway entry came from, when the
+    /// person signed in at a node off the backbone; empty when they signed in here.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub via: String,
 }
 
 /// A directory record from a gateway (this one included), as the backbone driver
@@ -136,6 +147,7 @@ impl DirectoryEntry {
             identity_doc: String::new(),
             forgotten: false,
             at: String::new(),
+            via: String::new(),
         }
     }
 
@@ -148,6 +160,9 @@ impl DirectoryEntry {
         }
         if !self.at.is_empty() {
             v["at"] = self.at.clone().into();
+        }
+        if !self.via.is_empty() {
+            v["via"] = self.via.clone().into();
         }
         v
     }
@@ -181,8 +196,20 @@ pub struct PersonDirectory {
     path: Option<PathBuf>,
     entries: RwLock<BTreeMap<String, DirectoryEntry>>,
     shared: RwLock<BTreeMap<[u8; 16], SharedEntry>>,
+    heard: RwLock<BTreeMap<String, Heard>>,
     me: RwLock<[u8; 32]>,
 }
+
+/// A person a gateway named in an answer over the mesh, held for a while.
+#[derive(Debug, Clone)]
+struct Heard {
+    entry: DirectoryEntry,
+    seq: u64,
+    until_min: u32,
+}
+
+/// How long answers from gateways are kept, in minutes.
+pub const HEARD_MINUTES: u32 = 24 * 60;
 
 fn now_min() -> u32 {
     u32::try_from(util::now_ms() / 60_000).unwrap_or(u32::MAX)
@@ -264,6 +291,87 @@ impl PersonDirectory {
         true
     }
 
+    /// On a gateway: take in a person's checked registration, sent from node `via` off
+    /// the backbone. `entry.changed_s` is the registration's time; an older one than
+    /// the entry held (or a record shared by another gateway) is ignored. Returns
+    /// whether it was taken.
+    pub fn record_registration(&self, mut entry: DirectoryEntry, via: &str) -> bool {
+        entry.via = via.to_string();
+        entry.at.clear();
+        self.record_registration_at(entry, now_min())
+    }
+
+    fn record_registration_at(&self, mut entry: DirectoryEntry, now: u32) -> bool {
+        let seq = entry.changed_s;
+        if util::unhex::<16>(&entry.identity_id)
+            .and_then(|id| self.shared_seq(&id))
+            .is_some_and(|s| s >= seq)
+        {
+            return false;
+        }
+        let mut e = self.entries.write().expect("lock");
+        if e.get(&entry.identity_id)
+            .is_some_and(|o| o.changed_s >= seq)
+        {
+            return false;
+        }
+        entry.seen_min = u32::try_from(seq / 60).unwrap_or(u32::MAX).min(now);
+        entry.forgotten = false;
+        if !live(&entry, now) {
+            return false;
+        }
+        e.insert(entry.identity_id.clone(), entry);
+        Self::prune(&mut e, now);
+        self.save(&e);
+        true
+    }
+
+    /// Hold people a gateway named in an answer, from node `from` (hex id).
+    pub fn heard(&self, found: &[crate::dirmsg::Found], from: &str) {
+        let now = now_min();
+        let mut h = self.heard.write().expect("lock");
+        h.retain(|_, x| x.until_min >= now);
+        for f in found {
+            let Ok(handle) = Handle::parse_address(&f.address) else {
+                continue;
+            };
+            let Ok(full_name) = clean_full_name(&f.full_name) else {
+                continue;
+            };
+            let id = util::hex(&f.identity);
+            if h.get(&id).is_some_and(|x| x.seq > f.seq) {
+                continue;
+            }
+            let mut entry = DirectoryEntry::new(
+                &handle.address(),
+                &am_identity::fingerprint(&am_identity::IdentityId(f.identity)),
+                &id,
+                true,
+            );
+            entry.full_name = full_name;
+            entry.seen_min = u32::try_from(f.seq / 60).unwrap_or(u32::MAX);
+            from.clone_into(&mut entry.at);
+            h.insert(
+                id,
+                Heard {
+                    entry,
+                    seq: f.seq,
+                    until_min: now.saturating_add(HEARD_MINUTES),
+                },
+            );
+        }
+    }
+
+    /// Move an entry's change time forward to `seq` (when a registration had to be
+    /// dated later than the change), so the next change still comes after it.
+    pub fn advance(&self, identity_id: &str, seq: u64) {
+        let mut e = self.entries.write().expect("lock");
+        if let Some(entry) = e.get_mut(identity_id).filter(|x| x.changed_s < seq) {
+            entry.changed_s = seq;
+            self.save(&e);
+        }
+    }
+
     /// List or unlist a person. Returns whether they have an entry.
     pub fn set_listed(&self, identity_id: &str, listed: bool) -> bool {
         self.update(identity_id, |e| e.listed = listed)
@@ -314,9 +422,11 @@ impl PersonDirectory {
         v
     }
 
-    /// Listed people matching `query`: a bare name (`janesmith`), a handle
-    /// (`janesmith-123456`), a full address, or a full name (`Jane Smith`). Names compare
-    /// without regard to case and must match whole: `jane` does not find `janesmith`.
+    /// Listed people matching `query`: a handle (`janesmith-123456`) or full address,
+    /// or words of their name: the name part (`jane.smith`), a piece of it between dots
+    /// or dashes (`smith`), or words of the full name (`Jane`, `Jane Smith`, `smith jane`).
+    /// Words compare without regard to case and must match whole: `jan` does not find
+    /// `jane`, and `jane` does not find `janesmith`.
     /// Most recently seen first.
     #[must_use]
     pub fn lookup(&self, query: &str) -> Vec<DirectoryEntry> {
@@ -331,12 +441,22 @@ impl PersonDirectory {
         let exact = Handle::parse_address(&q)
             .or_else(|_| Handle::parse(&q))
             .ok();
-        let words = q.split_whitespace().collect::<Vec<_>>().join(" ");
+        let wanted: Vec<&str> = q.split_whitespace().collect();
         let matches = |e: &DirectoryEntry| {
-            e.handle().is_some_and(|h| match &exact {
-                Some(x) => &h == x,
-                None => h.name() == q,
-            }) || (!e.full_name.is_empty() && e.full_name.to_lowercase() == words)
+            let Some(h) = e.handle() else { return false };
+            if let Some(x) = &exact {
+                return &h == x;
+            }
+            // Every word asked for is a whole word of the name part (split at '.', '-'
+            // and '_') or of the full name.
+            let full = e.full_name.to_lowercase();
+            let name = h.name().to_lowercase();
+            let words: Vec<&str> = full
+                .split_whitespace()
+                .chain(name.split(['.', '-', '_']))
+                .chain(std::iter::once(name.as_str()))
+                .collect();
+            !wanted.is_empty() && wanted.iter().all(|w| words.contains(w))
         };
         let me = *self.me.read().expect("lock");
         // The newest word on each identity, local or shared, decides.
@@ -361,6 +481,12 @@ impl PersonDirectory {
                 e.at = util::hex(&s.publisher);
             }
             best.insert(id, (s.seq, e));
+        }
+        for (id, h) in self.heard.read().expect("lock").iter() {
+            if h.until_min < now || best.get(id).is_some_and(|(seq, _)| *seq >= h.seq) {
+                continue;
+            }
+            best.insert(id.clone(), (h.seq, h.entry.clone()));
         }
         let mut found: Vec<DirectoryEntry> = best
             .into_values()
@@ -524,12 +650,31 @@ mod tests {
             ["mcalsyn-042817@user.aegis.mesh"]
         );
         assert_eq!(names("martin  CALSYN"), ["mcalsyn-900001@user.aegis.mesh"]);
-        assert!(names("martin").is_empty());
+        assert_eq!(names("martin"), ["mcalsyn-900001@user.aegis.mesh"]);
+        assert_eq!(names("calsyn martin"), ["mcalsyn-900001@user.aegis.mesh"]);
+        assert!(names("martin smith").is_empty());
+        assert!(names("mart").is_empty());
         assert!(names("mcal").is_empty());
         assert!(names("").is_empty());
         let p = d.lookup_at("mcalsyn", 1003)[0].public();
         assert_eq!(p["full_name"], "Martin Calsyn");
         assert!(p.get("identity_id").is_none());
+    }
+
+    #[test]
+    fn words_of_the_name_part_are_found() {
+        let d = PersonDirectory::in_memory();
+        let mut e = entry("martin.calsyn-123456", "a");
+        e.full_name = "Martin Calsyn".into();
+        d.record_at(e, 1);
+        d.record_at(entry("ana-lopez-000002", "b"), 1);
+        let n = |q: &str| d.lookup_at(q, 2).len();
+        assert_eq!(n("calsyn"), 1);
+        assert_eq!(n("Martin"), 1);
+        assert_eq!(n("martin.calsyn"), 1);
+        assert_eq!(n("lopez"), 1);
+        assert_eq!(n("ana-lopez"), 1);
+        assert_eq!(n("cal"), 0);
     }
 
     #[test]
