@@ -11,7 +11,8 @@ sudo cp "$here/am-node" /usr/local/bin/am-node
 sudo chmod 755 /usr/local/bin/am-node
 
 if [[ ! -f "$HOME/Library/Application Support/AegisMANET/am-node.toml" ]]; then
-  /usr/local/bin/am-node init
+  echo "Name this node: a short name people will recognise, such as Clinic north (at most 24 characters)."
+  until read -rp "Node name: " name && /usr/local/bin/am-node init "$name"; do :; done
 fi
 
 mkdir -p "$HOME/Library/LaunchAgents"

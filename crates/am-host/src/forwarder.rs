@@ -31,6 +31,8 @@ pub struct LinkView {
 pub struct ForwarderCtx<'a> {
     /// This node's id.
     pub local_node: &'a str,
+    /// This node's display name (`[node] name`).
+    pub node_name: &'a str,
     /// Links that are up.
     pub links: &'a [LinkView],
     /// Active mode profile (its `routing` table is for the forwarder).

@@ -35,6 +35,24 @@ function redraw(v, ...kids) {
   }
 }
 const shortId = (h) => (h ? h.slice(0, 8) : "");
+// Node names: what each node calls itself, set by its admin and learned from neighbours
+// at discovery (GET /router `names`). Names need not be unique and a neighbour heard only
+// by radio may have none, so the short node id always goes along.
+let nodeNames = {};
+function learnNames(r) {
+  if (!r) return;
+  if (r.names) Object.assign(nodeNames, r.names);
+  if (r.node_id && r.name) nodeNames[r.node_id] = r.name;
+}
+async function loadNames() { learnNames(await api("GET", "/router").catch(() => null)); }
+function nodeRef(id, prefix = "") {
+  const n = nodeNames[id];
+  return el("span", { title: id }, prefix, n ? [n, " ", el("span", { class: "muted" }, shortId(id))] : shortId(id));
+}
+function showNodeName(name) {
+  $("#node-name").textContent = name ? "\u00b7 " + name : "";
+  document.title = name ? name + " \u00b7 AegisMANET" : "AegisMANET node";
+}
 // Internet gateways ("super nodes"): nodes with a working backbone uplink that carry
 // messages between distant areas. Neighbours only claim it in their hellos until
 // gateway credentials are checked over radio, so every entry says "not verified".
@@ -91,7 +109,7 @@ function gatewayTable(r) {
     "Not verified: a neighbour can claim this without a gateway credential.");
   if (!r.gateways.length) return el("div", {}, note, el("p", { class: "muted" }, "None heard in the last 24 hours."));
   return el("div", {}, note, table(["Gateway", "Carrier", "Status", "Heard for", "Last heard", "Credential"],
-    r.gateways.map((g) => [el("span", { title: g.peer }, shortId(g.peer)), g.carrier,
+    r.gateways.map((g) => [nodeRef(g.peer), g.carrier,
       g.serving === false ? el("span", { class: "warn", title: "Designated a gateway, but no uplink or no published record now." }, "out of service")
         : el("span", { class: g.in_contact ? "ok" : "muted" }, g.in_contact ? "in contact" : "out of range"),
       dur(g.first_heard_s - g.last_heard_s), dur(g.last_heard_s) + " ago",
@@ -246,7 +264,7 @@ function peerSection(d) {
             const [cls, txt] = PEER_STATE[l.p.state] || ["muted", l.p.state];
             const extra = l.p.state === "unresolved" ? ": " + (l.p.detail || "") : l.p.resolved && l.p.resolved !== a ? " (" + l.p.resolved + ")" : "";
             state = el("span", { class: cls }, txt + extra);
-            if (l.p.node) node = el("span", { title: l.p.node }, shortId(l.p.node));
+            if (l.p.node) node = nodeRef(l.p.node);
           }
         }
         const btn = el("button", { class: "act", on: { click: () => {
@@ -435,7 +453,7 @@ function passwordForm() {
 // Everyone this node knows: its admin, and people who signed in or were created here.
 // Admins list or unlist them, rename them, give or take admin rights, or forget them.
 async function peopleTable(box) {
-  const es = await api("GET", "/people");
+  const [es] = await Promise.all([api("GET", "/people"), loadNames()]);
   const put = async (e, body, msg) => { await api("PUT", "/directory/entries/" + e.identity_id, body); showOk(msg); peopleTable(box); };
   const rows = es.map((e) => {
     const lb = el("input", { type: "checkbox", "aria-label": "Listed: " + e.address }); lb.checked = e.listed;
@@ -458,7 +476,7 @@ async function peopleTable(box) {
       f.focus();
     };
     if (e.node_admin) name.replaceChildren(el("span", { class: "muted" }, "this node's admin")); else view();
-    const where = e.node_admin ? "" : e.via ? el("span", { title: e.via }, "node " + shortId(e.via) + " (by radio)") : "here";
+    const where = e.node_admin ? "" : e.via ? el("span", {}, nodeRef(e.via, "node "), " (by radio)") : "here";
     return [addressLine(e.address), name, lb, adm, e.kept ? "yes" : "", where, e.seen_min ? new Date(e.seen_min * 60000).toLocaleDateString() : "",
       e.node_admin ? "" : el("button", { class: "act", on: { click: async () => {
         if (!confirm("Forget " + e.address + " at this node? Their directory entry, kept archive and admin rights here go, and they are signed out. They can sign in again with their archive file.")) return;
@@ -470,24 +488,62 @@ async function peopleTable(box) {
     table(["Address", "Full name", "Listed", "Admin", "Archive kept", "Signed in at", "Last seen", ""], rows));
 }
 
+// This node's name on the Status page; an admin can rename it in place. The new name
+// reaches neighbours on LAN, Wi-Fi, BLE and backbone links at once; it is never sent on
+// long-range radio links, to save airtime.
+function nodeName(s) {
+  const box = el("span");
+  const view = () => box.replaceChildren(s.name, ...(me.admin ? [" ", el("button", { class: "act", on: { click: edit } }, "Rename")] : []));
+  const edit = () => {
+    const f = el("input", { value: s.name, size: 24, maxlength: 24, "aria-label": "Node name" });
+    const save = async () => {
+      try { s.name = (await api("PUT", "/node/name", { name: f.value })).name; }
+      catch { return; }
+      showOk("Renamed. Save the configuration to keep the name after a restart."); showNodeName(s.name); refreshSaved(); view();
+    };
+    f.addEventListener("keydown", (k) => { if (k.key === "Enter") save(); if (k.key === "Escape") view(); });
+    box.replaceChildren(f, " ", el("button", { class: "act", on: { click: save } }, "Save"), " ", el("button", { class: "act", on: { click: view } }, "Cancel"),
+      el("div", { class: "muted" }, "Short and descriptive, such as Clinic north or Fire station 3: at most 24 characters. Neighbours on LAN, Wi-Fi, BLE and the backbone see it; it is not sent over long-range radio."));
+    f.focus(); f.select();
+  };
+  view();
+  return box;
+}
+// The router's open and opening contacts, one row per node.
+function neighbours(r) {
+  const by = new Map();
+  for (const c of r.contacts) {
+    const x = by.get(c.peer) || { carriers: [], open: false, last: Infinity, leaf: false };
+    x.carriers.push(c.carrier); x.open ||= c.state === "open"; x.last = Math.min(x.last, c.last_heard_s); x.leaf ||= c.peer_is_leaf;
+    by.set(c.peer, x);
+  }
+  if (!by.size) return el("p", { class: "muted" }, "None. Nodes appear here when a link reaches them.");
+  return el("div", {}, table(["Node", "Carriers", "State", "Last heard"], [...by].map(([id, x]) => [nodeRef(id), x.carriers.join(", "),
+      el("span", { class: x.open ? "ok" : "warn" }, (x.open ? "open" : "opening") + (x.leaf ? " (leaf)" : "")), dur(x.last) + " ago"])),
+    el("p", { class: "muted" }, "Names come from each node's admin, at discovery on LAN, Wi-Fi, BLE and backbone links. A node met only over long-range radio shows its id."));
+}
+
 const views = {
   async status(v) {
     const [s, r] = await Promise.all([api("GET", "/status"), api("GET", "/router").catch(() => null)]);
+    learnNames(r); showNodeName(s.name);
     v.replaceChildren(table(["", ""], [
-      ["Node", s.name + " (" + s.node_id + ")"], ["Version", s.version], ["Up", s.uptime_s + " s"],
+      ["Node", nodeName(s)], ["Node id", s.node_id], ["Version", s.version], ["Up", s.uptime_s + " s"],
       ["Profile", s.profile + " / " + s.mesh_mode], ["Links up", s.links],
       ["Policy", s.components.policy], ["Forwarder", s.components.forwarder], ["Store", s.components.store],
       ["Amateur mode", s.amateur_mode ? "on, " + s.callsign + " (declared " + new Date(s.licence_declared_ms).toLocaleString() + ")" : "off"],
       ["Operator", s.attended ? "attended" : "unattended"],
     ].concat(r && r.gateways ? [["Internet gateways", gatewaySummary(r)]] : [])));
+    if (r) v.append(el("h3", {}, "Nodes in contact"), neighbours(r));
     if (r && r.backbone && r.backbone.driver) v.append(thisGateway(s, r));
     else if (s.gateway) v.append(el("p", { class: "muted" }, "Designated a gateway, but no backbone driver is running: add one on the Drivers page to connect to other gateways. Node key ", el("code", {}, s.node_key), "."));
   },
   async links(v) {
     const [ls, r] = await Promise.all([api("GET", "/links"), api("GET", "/router")]);
+    learnNames(r);
     // Peers heard comes from the forwarder; a forwarder with no status leaves the column out.
     const heard = r ? new Map(r.links.map((l) => [l.id, l.peers])) : null;
-    const peers = (id) => { const p = heard.get(id) || []; return p.length ? p.map((x) => el("span", { title: x }, shortId(x))).flatMap((e, i) => i ? [", ", e] : [e]) : el("span", { class: "muted" }, "none"); };
+    const peers = (id) => { const p = heard.get(id) || []; return p.length ? p.map((x) => nodeRef(x)).flatMap((e, i) => i ? [", ", e] : [e]) : el("span", { class: "muted" }, "none"); };
     v.replaceChildren(table(["Link", "Interface", "Carrier", "Direction", "MTU", "Transmit", "Encrypted", "Why restricted"].concat(heard ? ["Peers heard"] : []),
       ls.map((l) => [l.id, l.caps.interface, l.caps.carrier, l.caps.direction, l.caps.mtu,
         el("span", { class: l.envelope.may_transmit ? "ok" : "bad" }, l.envelope.may_transmit ? "yes" : "no"),
@@ -496,7 +552,7 @@ const views = {
       el("a", { href: "#", on: { click: (e) => { e.preventDefault(); show("drivers"); } } }, "Drivers page"), ", under Peers by address."));
   },
   async drivers(v) {
-    const d = await api("GET", "/drivers");
+    const [d] = await Promise.all([api("GET", "/drivers"), loadNames()]);
     const blank = JSON.stringify({ name: "sim1", kind: "sim", enabled: true, config: { medium: "lab" } }, null, 2);
     const body = (i) => ({ name: i.name, kind: i.kind, enabled: i.enabled, config: i.config });
     // Staged state: enabled toggles, removals, and the editor's text against what was loaded.
@@ -629,7 +685,7 @@ const views = {
       el("fieldset", {}, el("legend", {}, "Components"), el("div", {}, "policy ", pol), el("div", {}, "forwarder ", fwd)));
   },
   async messages(v) {
-    const inbox = await api("GET", "/messages?view=inbox&limit=100");
+    const [inbox] = await Promise.all([api("GET", "/messages?view=inbox&limit=100"), loadNames()]);
     const sent = await api("GET", "/messages?view=sent&limit=100");
     const cls = el("select", {}, ["chat", "reunification", "status", "experiment", "sos", "triage", "bulletin", "responder-ops", "sos-ack"].map((x) => el("option", {}, x)));
     const kind = el("select", {}, ["node", "channel", "area", "role", "neighbourhood"].map((x) => el("option", {}, x)));
@@ -642,8 +698,8 @@ const views = {
       await api("POST", "/messages", { class: cls.value, destination: dest, body: body.value });
       body.value = ""; show("messages");
     };
-    const fmt = (m) => [new Date(m.created_ms).toLocaleString(), m.message.class, m.source_node.slice(0, 8), m.state.state, m.message.body];
-    const dest = (d) => d.kind === "node" ? "node " + shortId(d.id) : d.kind === "channel" ? "#" + d.name : d.kind === "role" ? "role " + d.role
+    const fmt = (m) => [new Date(m.created_ms).toLocaleString(), m.message.class, nodeRef(m.source_node), m.state.state, m.message.body];
+    const dest = (d) => d.kind === "node" ? nodeRef(d.id, "node ") : d.kind === "channel" ? "#" + d.name : d.kind === "role" ? "role " + d.role
       : d.kind === "area" ? "area " + d.cell : "neighbourhood (" + d.hops + " hops)";
     const pending = (m) => m.state.state === "queued" || m.state.state === "forwarded";
     const state = (m) => m.state.state + (m.state.state === "forwarded" ? " (" + m.state.links + ")" : m.state.reason ? ": " + m.state.reason : "");
@@ -661,15 +717,16 @@ const views = {
   async router(v) {
     const draw = async () => {
       const r = await api("GET", "/router");
+      learnNames(r);
       if (!r) { v.replaceChildren(el("p", {}, "The active forwarder has no status to show. Choose the 'dtn' forwarder on the Mode page.")); return; }
       const c = r.counters;
       const tiers = Object.entries(r.store.by_tier).map(([k, n]) => k + " " + n).join(", ");
       const kv = (pairs) => table(["", ""], pairs);
       redraw(v,
-        el("p", { class: "muted" }, "Refreshes every 2 s. Node " + r.node_id + ", " + r.policy + " routing, " + r.mode + " mode, up " + dur(r.uptime_s) + "."),
+        el("p", { class: "muted" }, "Refreshes every 2 s. Node " + (r.name ? r.name + " (" + r.node_id + ")" : r.node_id) + ", " + r.policy + " routing, " + r.mode + " mode, up " + dur(r.uptime_s) + "."),
         el("h3", {}, "Contacts"),
         r.contacts.length ? table(["Peer", "Carrier", "Link", "State", "Open for", "Last heard", "Sent", "Received", "In flight", "Retries"],
-          r.contacts.map((x) => [el("span", { title: x.peer }, shortId(x.peer)) , x.carrier, x.link,
+          r.contacts.map((x) => [nodeRef(x.peer), x.carrier, x.link,
             el("span", { class: x.state === "open" ? "ok" : "warn" }, x.state + (x.peer_is_leaf ? " (leaf)" : "")),
             dur(x.since_s), dur(x.last_heard_s) + " ago", x.bundles_sent, x.bundles_received, x.in_flight || "", x.retries]))
           : el("p", { class: "muted" }, "No contacts. Peers appear here when a link reaches another node."),
@@ -737,11 +794,12 @@ const views = {
     const out = el("div");
     const find = async () => {
       const name = q.value.trim(); if (!name) return;
+      await loadNames();
       const rs = await api("GET", "/directory?q=" + encodeURIComponent(name));
       const asked = lastHeaders && lastHeaders.get("x-aegis-asked-gateways") === "1";
       out.replaceChildren(rs.length
         ? table(["Address", "Full name", "Fingerprint", "Listed at"], rs.map((r) => [addressLine(r.address), r.full_name || "", r.fingerprint,
-          r.at ? el("span", { title: r.at }, "gateway " + shortId(r.at)) : "this node"]))
+          r.at ? nodeRef(r.at, "gateway ") : "this node"]))
         : el("p", {}, "Nobody listed under " + name + ". The person may not have signed in where this node can see, or chose not to be listed: ask them for their full address."));
       if (rs.length > 1) out.prepend(el("p", { class: "warn" }, rs.length + " people chose this name. Check the fingerprint with the person before you rely on one."));
       if (asked) out.append(el("p", { class: "muted" }, "Also asked the gateways over the mesh. Their answers can take minutes to come back by radio: look up the same name again later."));
@@ -791,6 +849,7 @@ async function start() {
   const label = { users: "People" };
   $("#tabs").replaceChildren(...tabs.map((t) => el("button", { "data-v": t, on: { click: () => show(t) } }, label[t] || t[0].toUpperCase() + t.slice(1))));
   show(me.person ? "me" : "status");
+  api("GET", "/status").then((s) => showNodeName(s.name)).catch(() => {});
   refreshSaved();
   events().catch(() => {});
 }

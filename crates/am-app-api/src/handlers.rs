@@ -264,6 +264,18 @@ pub async fn set_profile(State(st): State<AppState>, h: HeaderMap, Json(b): Json
 }
 
 #[derive(Deserialize)]
+pub struct NameBody {
+    name: String,
+}
+
+/// Rename this node (admin). The name is checked and returned as stored.
+pub async fn set_name(State(st): State<AppState>, h: HeaderMap, Json(b): Json<NameBody>) -> R {
+    admin(&st, &h)?;
+    let name = st.node.set_name(&b.name)?;
+    Ok(Json(json!({ "name": name })))
+}
+
+#[derive(Deserialize)]
 pub struct OperatorBody {
     attended: bool,
 }
