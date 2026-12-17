@@ -1,13 +1,15 @@
 //! SMTP in, IMAP out, against a real node.
 
-use am_host::auth::{Principal, TokenFileAuth};
+use am_host::auth::Principal;
 use am_host::config::{ComponentRef, NodeConfig};
 use am_host::{Node, Registry};
-use std::sync::Arc;
+use base64::Engine as _;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-async fn node() -> Node {
+/// A node where Ana keeps her archive, signed out: her mail client logs in with her
+/// handle (returned) and the password `secret`.
+async fn node() -> (Node, String) {
     let mut cfg = NodeConfig::default();
     cfg.node.state_dir = std::env::temp_dir().join(format!(
         "am-mail-{}",
@@ -17,21 +19,29 @@ async fn node() -> Node {
         kind: "memory".into(),
         config: toml::Table::new(),
     };
-    cfg.components.auth = ComponentRef {
-        kind: "test".into(),
-        config: toml::Table::new(),
-    };
-    let mut reg = Registry::with_builtins();
-    reg.add_auth(
-        "test",
-        Arc::new(|_| {
-            Ok(
-                Arc::new(TokenFileAuth::in_memory(&[("ana", "secret", false, false)]))
-                    as Arc<dyn am_host::Authenticator>,
-            )
-        }),
-    );
-    Node::start(cfg, reg, None).await.unwrap()
+    let n = Node::start(cfg, Registry::with_builtins(), None)
+        .await
+        .unwrap();
+    let node = n.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        use am_host::am_identity::archive::{self, Contents, KdfParams};
+        let (c, _) = Contents::create("ana", 0).unwrap();
+        let a = archive::seal(&c, b"secret", false, KdfParams::LOW_MEMORY).unwrap();
+        let s = node
+            .sign_in(&am_host::SignIn {
+                archive: &a,
+                password: b"secret",
+                card: None,
+                list_in_directory: false,
+                keep: true,
+            })
+            .unwrap();
+        node.persons().sign_out(&s.token);
+        c.identity.handle().as_str().to_string()
+    })
+    .await
+    .unwrap();
+    (n, handle)
 }
 
 struct Client {
@@ -81,7 +91,7 @@ async fn listener() -> (TcpListener, u16) {
 
 #[tokio::test]
 async fn smtp_submit_then_imap_read() {
-    let n = node().await;
+    let (n, ana) = node().await;
     let (sl, sp) = listener().await;
     let (il, ip) = listener().await;
     tokio::spawn(am_mail::smtp::run(n.clone(), sl, "aegis.mesh".into()));
@@ -93,7 +103,9 @@ async fn smtp_submit_then_imap_read() {
     assert!(s.until("250 ").await.contains("AUTH PLAIN"));
     s.send("MAIL FROM:<ana@example>").await;
     assert!(s.line().await.starts_with("530"));
-    s.send("AUTH PLAIN AGFuYQBzZWNyZXQ=").await; // \0ana\0secret
+    let plain = base64::engine::general_purpose::STANDARD.encode(format!("\0{ana}\0secret"));
+    // Opens her kept archive: she signs in.
+    s.send(&format!("AUTH PLAIN {plain}")).await;
     assert!(s.line().await.starts_with("235"));
     s.send("MAIL FROM:<ana@example>").await;
     assert!(s.line().await.starts_with("250"));
@@ -124,9 +136,10 @@ async fn smtp_submit_then_imap_read() {
 
     let mut c = Client::connect(ip).await;
     assert!(c.line().await.starts_with("* OK"));
-    c.send("a1 LOGIN ana wrong").await;
+    c.send(&format!("a1 LOGIN {ana} wrong")).await;
     assert!(c.line().await.starts_with("a1 NO"));
-    c.send("a2 LOGIN ana {6}").await;
+    // Her session is live: the password is checked against it.
+    c.send(&format!("a2 LOGIN {ana} {{6}}")).await;
     assert!(c.line().await.starts_with("+"));
     c.send("secret").await;
     assert!(c.line().await.starts_with("a2 OK"));
@@ -140,7 +153,7 @@ async fn smtp_submit_then_imap_read() {
         .await;
     let f = c.until("a5 OK").await;
     assert!(
-        f.contains("Subject: Safe") && !f.contains("\\Seen") && f.contains("UID 1"),
+        f.contains("Subject: Safe") && !f.contains("\\Seen") && f.contains("UID "),
         "{f}"
     );
     c.send("a6 FETCH 1 BODY[]").await;

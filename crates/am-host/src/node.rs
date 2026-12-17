@@ -162,6 +162,8 @@ struct Inner {
     store: Arc<dyn MessageStore>,
     auth: Arc<dyn Authenticator>,
     persons: Arc<PersonSessions>,
+    vault: Arc<crate::vault::Vault>,
+    admins: Arc<crate::admins::Admins>,
     directory: Arc<crate::directory::PersonDirectory>,
     /// Lookups sent to the gateways: query id to (query, when, unix ms).
     asked: Mutex<HashMap<[u8; 8], (String, u64)>>,
@@ -180,6 +182,9 @@ const DIRECTORY_SENDER: &str = "@directory";
 pub const ASK_AGAIN_MS: u64 = 10 * 60 * 1000;
 /// How long answers to a lookup are taken.
 const ANSWER_WAIT_MS: u64 = 2 * 3600 * 1000;
+/// How long a listing sent to the gateways stands before a sign-in sends it again
+/// (gateway entries lapse after [`crate::directory::DIRECTORY_DAYS`]).
+const REREGISTER_S: u64 = 7 * 24 * 3600;
 /// Lifetime of lookups and answers.
 const QUERY_LIFETIME_S: u32 = 3600;
 
@@ -195,6 +200,33 @@ pub struct NewPerson<'a> {
     pub card_factor: bool,
     /// The person's choice to be listed in the directory.
     pub list_in_directory: bool,
+    /// Keep the sealed archive here, so they can sign in here by name and password.
+    pub keep: bool,
+}
+
+/// A person known at this node, for its admins (the Users page).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PersonView {
+    /// Identity id, 32 hex digits.
+    pub identity_id: String,
+    /// Their address (`admin@<node id>.aegis.mesh` for the node admin).
+    pub address: String,
+    /// Full name, if any.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub full_name: String,
+    /// Listed in the directory.
+    pub listed: bool,
+    /// Last signed in here (or created here), unix minutes; 0 if unknown.
+    pub seen_min: u32,
+    /// The node a registration came from, on a gateway (see the directory).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub via: String,
+    /// Their archive is kept here: they can sign in by name and password.
+    pub kept: bool,
+    /// Admin rights on this node.
+    pub admin: bool,
+    /// The node's own admin.
+    pub node_admin: bool,
 }
 
 /// A person created at the desk: what to hand them.
@@ -211,6 +243,10 @@ pub struct CreatedPerson {
     /// The sealed archive file.
     #[serde(skip)]
     pub archive: Vec<u8>,
+}
+
+fn am_identity_address(handle: &str) -> String {
+    crate::am_identity::Handle::parse(handle).map_or_else(|_| handle.to_string(), |h| h.address())
 }
 
 /// A running node. Cheap to clone.
@@ -271,11 +307,18 @@ impl Node {
         let forwarder =
             registry.forwarder(&comps.forwarder.kind, &cc(&state_dir, &comps.forwarder))?;
         let store = registry.store(&comps.store.kind, &cc(&state_dir, &comps.store))?;
-        let local_auth = registry.auth(&comps.auth.kind, &cc(&state_dir, &comps.auth))?;
+        if comps.auth.is_some() {
+            tracing::warn!(
+                "[components] auth is no longer used: everyone signs in as a person \
+                 (`am-node token` shows the node admin)"
+            );
+        }
         let persons = Arc::new(PersonSessions::new());
+        let vault = Arc::new(crate::vault::Vault::open(&state_dir)?);
+        let admins = Arc::new(crate::admins::Admins::load(&state_dir)?);
         let directory = Arc::new(crate::directory::PersonDirectory::load(&state_dir)?);
         directory.set_self(node_key.public());
-        let auth: Arc<dyn Authenticator> = Arc::new(PersonAuth::new(local_auth, persons.clone()));
+        let auth: Arc<dyn Authenticator> = Arc::new(PersonAuth::new(persons.clone()));
 
         let (link_tx, link_rx) = mpsc::channel(1024);
         let (bus, _) = broadcast::channel(1024);
@@ -297,6 +340,8 @@ impl Node {
                 store,
                 auth,
                 persons,
+                vault,
+                admins,
                 directory,
                 asked: Mutex::new(HashMap::new()),
                 joiner: Mutex::new(crate::dirmsg::Joiner::default()),
@@ -370,33 +415,284 @@ impl Node {
     /// Bad `[trust]` configuration, or see [`PersonSessions::sign_in`].
     pub fn sign_in(&self, req: &SignIn<'_>) -> Result<SignedIn, HostError> {
         let trust = self.inner.cfg.read().expect("lock").trust.to_config()?;
-        let local: Vec<String> = self
+        let (signed, doc) = self
             .inner
-            .auth
-            .users()
-            .into_iter()
-            .map(|u| u.name)
-            .collect();
-        let signed = self.inner.persons.sign_in(req, &trust, &|n| {
-            local.iter().any(|l| l.eq_ignore_ascii_case(n))
-        })?;
-        if let Some(p) = &signed.principal.person {
-            self.set_listed(p, req.list_in_directory);
-            if let Some(doc) = self.inner.persons.identity_doc(&signed.token) {
-                let hex = util::hex(&doc.encode());
+            .persons
+            .sign_in(req, &trust, &|id| self.standing(id))?;
+        let Some(p) = &signed.principal.person else {
+            return Ok(signed);
+        };
+        let node_admin = signed.principal.name == crate::vault::ADMIN_NAME;
+        if req.keep && !node_admin {
+            if let Err(e) = self.inner.vault.keep(
+                crate::vault::Kept {
+                    identity_id: p.identity_id.clone(),
+                    handle: doc.handle().as_str().to_string(),
+                    node_admin: false,
+                },
+                req.archive,
+            ) {
+                tracing::warn!(error = %e, "could not keep the archive");
+            }
+        }
+        // The node's own admin is never in a directory.
+        if !node_admin {
+            let hex = util::hex(&doc.encode());
+            // Signing in again (a mail client every few hours) changes nothing and sends
+            // nothing, unless the listing was last sent a while ago.
+            let unchanged = self
+                .inner
+                .directory
+                .local()
+                .into_iter()
+                .find(|e| e.identity_id == p.identity_id)
+                .is_some_and(|e| {
+                    !e.forgotten
+                        && e.listed == req.list_in_directory
+                        && e.identity_doc == hex
+                        && (util::now_ms() / 1000).saturating_sub(e.changed_s) < REREGISTER_S
+                });
+            if unchanged {
+                self.inner.directory.touch(&p.identity_id);
+            } else {
+                self.set_listed(p, req.list_in_directory);
                 self.inner
                     .directory
                     .update(&p.identity_id, |e| e.identity_doc = hex);
+                self.register_session(&signed.token, p, true);
             }
-            self.register_session(&signed.token, p, true);
         }
         Ok(signed)
     }
 
+    /// Sign in by name (`admin`, a handle or an address) and password, from the archive
+    /// this node keeps (see [`crate::vault`]). The person's listing stays as it was.
+    /// Blocks for the archive's key derivation (about a second): call it from a blocking
+    /// task.
+    ///
+    /// # Errors
+    /// [`HostError::Unauthorized`] for an unknown name or wrong password, otherwise as
+    /// [`Node::sign_in`].
+    pub fn sign_in_name(
+        &self,
+        name: &str,
+        password: &str,
+        card: Option<&str>,
+    ) -> Result<SignedIn, HostError> {
+        let Some((kept, archive)) = self.inner.vault.find(name) else {
+            return Err(HostError::Unauthorized);
+        };
+        let listed = self
+            .inner
+            .directory
+            .local()
+            .into_iter()
+            .find(|e| e.identity_id == kept.identity_id && !e.forgotten)
+            .is_none_or(|e| e.listed);
+        self.sign_in(&SignIn {
+            archive: &archive,
+            password: password.as_bytes(),
+            card,
+            list_in_directory: listed,
+            keep: false,
+        })
+    }
+
+    /// Who `user` with `password` is, for mail clients: a session token as the password,
+    /// the password of a person whose session is live, or else a sign-in by name from the
+    /// archive kept here (which blocks for about a second: call it from a blocking task).
+    #[must_use]
+    pub fn log_in(&self, user: &str, password: &str) -> Option<Principal> {
+        if let Some(p) = self.inner.auth.by_password(user, password) {
+            return Some(p);
+        }
+        self.sign_in_name(user, password, None)
+            .ok()
+            .map(|s| s.principal)
+    }
+
+    fn standing(&self, identity_id: &str) -> crate::persons::Standing {
+        crate::persons::Standing {
+            admin: self.inner.admins.contains(identity_id),
+            node_admin_address: self
+                .inner
+                .vault
+                .get(identity_id)
+                .filter(|k| k.node_admin)
+                .map(|_| crate::vault::admin_address(&self.inner.node_id)),
+        }
+    }
+
+    /// Make the node's own admin person if there is none yet. Blocks for the archive's
+    /// key derivation the first time: call it from a blocking task.
+    ///
+    /// # Errors
+    /// The archive cannot be made or written.
+    pub fn ensure_admin(&self) -> Result<crate::vault::AdminLogin, HostError> {
+        self.inner.vault.ensure_admin(&self.inner.node_id)
+    }
+
+    /// Give a person admin rights on this node, or take them away. Admin rights are
+    /// this node's alone.
+    ///
+    /// # Errors
+    /// [`HostError::Refused`] for the node's own admin, or the list cannot be saved.
+    pub fn set_admin(&self, identity_id: &str, admin: bool) -> Result<(), HostError> {
+        if self
+            .inner
+            .vault
+            .get(identity_id)
+            .is_some_and(|k| k.node_admin)
+        {
+            return Err(HostError::Refused(
+                "the node's own admin is always an admin".into(),
+            ));
+        }
+        self.inner.admins.set(identity_id, admin)?;
+        self.inner.persons.set_admin(identity_id, admin);
+        Ok(())
+    }
+
+    /// Forget a person at this node: their directory entry, kept archive and admin
+    /// rights, and end their sessions. Returns whether they were known.
+    ///
+    /// # Errors
+    /// [`HostError::Refused`] for the node's own admin.
+    pub fn forget_person(&self, identity_id: &str) -> Result<bool, HostError> {
+        let kept = self.inner.vault.forget(identity_id)?;
+        let listed = self.inner.directory.remove(identity_id);
+        self.inner.admins.set(identity_id, false)?;
+        self.inner.persons.sign_out_person(identity_id);
+        Ok(kept || listed)
+    }
+
+    /// Everyone known at this node, for its admins: the node admin first, then people
+    /// most recently seen first.
+    #[must_use]
+    pub fn people(&self) -> Vec<PersonView> {
+        let kept = self.inner.vault.list();
+        let mut out: Vec<PersonView> = Vec::new();
+        if let Some(a) = kept.iter().find(|k| k.node_admin) {
+            out.push(PersonView {
+                identity_id: a.identity_id.clone(),
+                address: crate::vault::admin_address(&self.inner.node_id),
+                full_name: String::new(),
+                listed: false,
+                seen_min: 0,
+                via: String::new(),
+                kept: true,
+                admin: true,
+                node_admin: true,
+            });
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for e in self.inner.directory.entries() {
+            seen.insert(e.identity_id.clone());
+            out.push(PersonView {
+                kept: kept.iter().any(|k| k.identity_id == e.identity_id),
+                admin: self.inner.admins.contains(&e.identity_id),
+                identity_id: e.identity_id,
+                address: e.address,
+                full_name: e.full_name,
+                listed: e.listed,
+                seen_min: e.seen_min,
+                via: e.via,
+                node_admin: false,
+            });
+        }
+        // Kept here but lapsed from the directory.
+        for k in kept
+            .iter()
+            .filter(|k| !k.node_admin && !seen.contains(&k.identity_id))
+        {
+            out.push(PersonView {
+                identity_id: k.identity_id.clone(),
+                address: am_identity_address(&k.handle),
+                full_name: String::new(),
+                listed: false,
+                seen_min: 0,
+                via: String::new(),
+                kept: true,
+                admin: self.inner.admins.contains(&k.identity_id),
+                node_admin: false,
+            });
+        }
+        out
+    }
+
+    /// The signed-in person changes the password of the archive kept here. Blocks for
+    /// two key derivations: call it from a blocking task.
+    ///
+    /// # Errors
+    /// [`HostError::Unauthorized`] for a wrong current password, [`HostError::Refused`]
+    /// when no archive is kept here, the new password is shorter than 8 characters, or
+    /// the archive also needs its recovery card.
+    pub fn change_password(&self, who: &Principal, old: &str, new: &str) -> Result<(), HostError> {
+        use crate::am_identity::archive::{self, KdfParams, ReadPolicy};
+        let Some(p) = &who.person else {
+            return Err(HostError::Unauthorized);
+        };
+        if new.chars().count() < 8 {
+            return Err(HostError::Refused(
+                "the password needs at least 8 characters".into(),
+            ));
+        }
+        let Some(kept) = self.inner.vault.get(&p.identity_id) else {
+            return Err(HostError::Refused(
+                "this node keeps no copy of your archive".into(),
+            ));
+        };
+        let Some((_, bytes)) = self.inner.vault.find(if kept.node_admin {
+            crate::vault::ADMIN_NAME
+        } else {
+            &kept.handle
+        }) else {
+            return Err(HostError::Refused(
+                "this node keeps no copy of your archive".into(),
+            ));
+        };
+        let contents = archive::open(&bytes, old.as_bytes(), None, &ReadPolicy::default())
+            .map_err(|e| match e {
+                crate::am_identity::Error::ArchiveLocked => HostError::Unauthorized,
+                crate::am_identity::Error::CardRequired => HostError::Refused(
+                    "this archive also needs its recovery card: change the password in the app"
+                        .into(),
+                ),
+                other => HostError::Refused(format!("archive: {other}")),
+            })?;
+        let sealed = archive::seal(&contents, new.as_bytes(), false, KdfParams::default())
+            .map_err(|e| HostError::Refused(format!("archive: {e}")))?;
+        self.inner.vault.keep(kept.clone(), &sealed)?;
+        if kept.node_admin {
+            self.inner.vault.set_admin_password(None)?;
+        }
+        tracing::info!(person = %who.name, "archive password changed");
+        Ok(())
+    }
+
     /// The signed-in person (`token`) lists or unlists themself.
-    pub fn set_own_listing(&self, token: &str, person: &crate::persons::PersonRef, listed: bool) {
+    ///
+    /// # Errors
+    /// [`HostError::Refused`] for the node's own admin, who is never listed.
+    pub fn set_own_listing(
+        &self,
+        token: &str,
+        person: &crate::persons::PersonRef,
+        listed: bool,
+    ) -> Result<(), HostError> {
+        if self
+            .inner
+            .vault
+            .get(&person.identity_id)
+            .is_some_and(|k| k.node_admin)
+        {
+            return Err(HostError::Refused(
+                "the node's own admin is never listed".into(),
+            ));
+        }
         self.set_listed(person, listed);
         self.register_session(token, person, false);
+        Ok(())
     }
 
     /// Whether the operator designated this node a gateway.
@@ -707,6 +1003,16 @@ impl Node {
         entry.full_name = full_name;
         entry.identity_doc = util::hex(&doc.encode());
         self.inner.directory.record(entry);
+        if req.keep {
+            self.inner.vault.keep(
+                crate::vault::Kept {
+                    identity_id: created.identity_id.clone(),
+                    handle: doc.handle().as_str().to_string(),
+                    node_admin: false,
+                },
+                &created.archive,
+            )?;
+        }
         if !self.is_gateway() {
             self.register(&contents.root, None, doc, &created.identity_id, true);
         }

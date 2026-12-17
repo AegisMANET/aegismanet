@@ -10,9 +10,9 @@ use std::path::Path;
 
 pub use am_crypto::NodeKey;
 
-use crate::auth::write_private;
 use crate::error::HostError;
 use crate::util;
+use crate::vault::write_private;
 
 const KEY_FILE: &str = "node-key";
 const ID_FILE: &str = "node-id";
@@ -36,7 +36,7 @@ pub fn load_or_create(dir: &Path) -> Result<NodeKey, HostError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(dir)?;
             let key = NodeKey::from_seed(&util::random_bytes::<32>());
-            write_private(&path, &util::hex(&key.seed()))?;
+            write_private(&path, util::hex(&key.seed()).as_bytes())?;
             key
         }
         Err(e) => return Err(e.into()),

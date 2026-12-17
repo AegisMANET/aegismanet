@@ -4,9 +4,11 @@
 //! management UI at `/`. See docs/design/host-radio-drivers.md, "How desktop apps reach
 //! the mesh".
 //!
-//! - Every call needs `Authorization: Bearer <token>`; changes to drivers, profiles,
-//!   components, the operator and users need an admin token. Tokens are not cookies, so
-//!   a web page on another origin cannot ride on them (no CSRF).
+//! - Every call needs `Authorization: Bearer <token>`, the session token a person gets
+//!   from `POST /persons/sign-in` (by name and password, or with their archive file).
+//!   Changes to drivers, profiles, components, the operator and people need a person
+//!   with admin rights on this node. Tokens are not cookies, so a web page on another
+//!   origin cannot ride on them (no CSRF).
 //! - On a loopback address the `Host` header must name the loopback host, which stops
 //!   DNS-rebinding pages from reaching the daemon.
 //! - Message bodies come from the mesh and are untrusted; the UI only ever inserts them
@@ -77,7 +79,10 @@ impl From<am_host::HostError> for ApiError {
 
 impl ApiError {
     fn forbidden() -> Self {
-        Self(StatusCode::FORBIDDEN, "admin token required".into())
+        Self(
+            StatusCode::FORBIDDEN,
+            "admin rights on this node required".into(),
+        )
     }
     fn bad(m: impl Into<String>) -> Self {
         Self(StatusCode::BAD_REQUEST, m.into())
@@ -178,17 +183,17 @@ pub fn router(st: AppState) -> Router {
         .route("/persons/sign-out", axum::routing::post(h::person_sign_out))
         .route("/persons/me/identity", get(h::person_identity))
         .route("/persons/me/directory", put(h::person_listing))
+        .route(
+            "/persons/me/password",
+            axum::routing::post(h::change_password),
+        )
+        .route("/people", get(h::people))
+        .route("/people/{id}", put(h::edit_person).delete(h::forget_person))
         .route("/directory", get(h::directory))
         .route("/directory/entries", get(h::directory_entries))
         .route(
             "/directory/entries/{id}",
             put(h::edit_directory_entry).delete(h::remove_directory_entry),
-        )
-        .route("/users", get(h::users).post(h::add_user))
-        .route("/users/{name}", put(h::update_user).delete(h::remove_user))
-        .route(
-            "/users/{name}/token",
-            axum::routing::post(h::new_user_token),
         )
         .route("/config", get(h::config))
         .route("/config/save", axum::routing::post(h::save_config));

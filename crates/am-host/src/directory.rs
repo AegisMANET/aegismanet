@@ -362,6 +362,15 @@ impl PersonDirectory {
         }
     }
 
+    /// Note that a person signed in here again, without changing their entry.
+    pub fn touch(&self, identity_id: &str) {
+        let mut e = self.entries.write().expect("lock");
+        if let Some(entry) = e.get_mut(identity_id).filter(|x| !x.forgotten) {
+            entry.seen_min = now_min();
+            self.save(&e);
+        }
+    }
+
     /// Move an entry's change time forward to `seq` (when a registration had to be
     /// dated later than the change), so the next change still comes after it.
     pub fn advance(&self, identity_id: &str, seq: u64) {

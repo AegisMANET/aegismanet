@@ -136,7 +136,10 @@ async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<(
                         continue;
                     }
                 };
-                user = creds.and_then(|(u, p)| node.auth().by_password(&u, &p));
+                user = match creds {
+                    Some((u, p)) => crate::log_in(&node, u, p).await,
+                    None => None,
+                };
                 if user.is_some() {
                     c.say("235 2.7.0 authenticated").await?;
                 } else {

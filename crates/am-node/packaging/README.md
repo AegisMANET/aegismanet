@@ -1,11 +1,11 @@
 # Running am-node as a service
 
-`am-node` is a per-user daemon: it keeps its state (node id, users and tokens,
-messages) in the user's application data folder and listens on localhost only.
+`am-node` is a per-user daemon: it keeps its state (node id, the archives of people
+who sign in by name, messages) in the user's application data folder and listens on localhost only.
 
 ```sh
 am-node init              # writes am-node.toml into the state folder
-am-node token             # prints the admin token for the web UI
+am-node token             # how the node admin signs in: name, address, password
 am-node                   # runs; open http://127.0.0.1:8470/
 ```
 
