@@ -25,7 +25,7 @@ mod endpoint;
 mod record;
 pub mod sync;
 
-pub use am_trust::{PublicKey, Signature};
+pub use am_trust::{Credential, PublicKey, Signature, MAX_CHAIN};
 pub use book::{AddressBook, BookEntry};
 pub use catalog::{Catalog, Entry, Policy, Refused};
 pub use dir::{DirBody, DirRecord, Listing};

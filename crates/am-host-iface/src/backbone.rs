@@ -45,7 +45,9 @@
 //! a cut find each other again on their own once it heals. Seeds are pinned and never
 //! forgotten.
 //!
-//! **Credentials.** Records are checked against the node's `[trust]` roots. With
+//! **Credentials.** A gateway's own `gateway.operate` chain, if the operator put one in
+//! `<state_dir>/gateway-credential` (hex, as `am-cli trust issue` writes it), goes
+//! into its record. Records are checked against the node's `[trust]` roots. With
 //! `require_credential`, uncredentialed gateways are not used as exits, but their
 //! records are still stored and synced, so gateways with different settings keep one
 //! catalog.
@@ -195,6 +197,10 @@ const REDIAL_PER_ROUND: usize = 4;
 const SAVE_BOOK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// The address book's file in the state directory.
 const BOOK_FILE: &str = "backbone-book.json";
+/// This gateway's `gateway.operate` credential chain, hex, in the state directory
+/// (as `am-cli trust issue` writes it). Read at every publish, so it can be added or
+/// renewed without a restart.
+const CREDENTIAL_FILE: &str = "gateway-credential";
 
 const SYNC_MESSAGE: u8 = 1;
 const SYNC_RECORD: u8 = 2;
@@ -280,6 +286,8 @@ struct State {
     /// Every gateway known, kept long after its record lapses.
     book: AddressBook,
     book_path: std::path::PathBuf,
+    /// Where this gateway's own `gateway.operate` chain is read from.
+    credential_path: std::path::PathBuf,
     book_saved_at: Option<tokio::time::Instant>,
 }
 
@@ -415,6 +423,7 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         published: HashMap::new(),
         book,
         book_path,
+        credential_path: ctx.state_dir.join(CREDENTIAL_FILE),
         book_saved_at: None,
     };
     let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -791,6 +800,24 @@ fn redial(st: &mut State, wanted: &BTreeSet<Key>, now: Minutes) {
     }
 }
 
+/// This gateway's credential chain, if the operator installed one. A chain that does
+/// not decode is left out (and logged); the catalog decides whether one that does is
+/// valid.
+fn own_credential(path: &std::path::Path) -> Vec<am_catalog::Credential> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let chain = am_host::util::unhex_vec(text.trim())
+        .and_then(|b| am_catalog::Credential::decode_chain(&b).ok());
+    match chain {
+        Some(c) if c.len() <= am_catalog::MAX_CHAIN => c,
+        _ => {
+            tracing::warn!(path = %path.display(), "gateway credential unreadable; publishing without it");
+            Vec::new()
+        }
+    }
+}
+
 /// One saved address book entry.
 #[derive(Debug, Serialize, Deserialize)]
 struct SavedEntry {
@@ -956,7 +983,7 @@ fn publish(st: &mut State, ctx: &DriverContext, now: Minutes) -> Result<(), Stri
         egress: Egress(egress),
         reach: checked.reach,
         endpoints,
-        credential: Vec::new(),
+        credential: own_credential(&st.credential_path),
     };
     let sk = SigningKey::from_bytes(&st.secret);
     let rec = body
@@ -1140,6 +1167,44 @@ mod tests {
         assert_eq!(p.endpoints, eps);
         let (_, parsed) = parse_peer(&p, false).unwrap();
         assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn own_credential_is_read_from_the_state_directory() {
+        use am_trust::{CredentialBody, Role, RoleSet};
+        let dir = std::env::temp_dir().join(format!(
+            "am-bb-cred-{}",
+            hex(&am_host::util::random_bytes::<8>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CREDENTIAL_FILE);
+        assert!(own_credential(&path).is_empty());
+        std::fs::write(&path, "not hex").unwrap();
+        assert!(own_credential(&path).is_empty());
+        let issuer = SigningKey::from_bytes(&[7; 32]);
+        let cred = CredentialBody {
+            serial: [1; 8],
+            issuer: issuer.verifying_key().to_bytes(),
+            subject: [9; 32],
+            subject_x25519: None,
+            roles: RoleSet::of(&[Role::GatewayOperate]),
+            incident: None,
+            cells: Vec::new(),
+            not_before: 0,
+            not_after: u32::MAX,
+            depth: 0,
+            org: *b"TEST",
+        }
+        .sign(|m| issuer.sign(m).to_bytes())
+        .unwrap();
+        let text = format!(
+            "{}\n",
+            hex(&am_catalog::Credential::encode_chain(std::slice::from_ref(
+                &cred
+            )))
+        );
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(own_credential(&path), vec![cred]);
     }
 
     #[test]
