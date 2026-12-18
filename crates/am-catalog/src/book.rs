@@ -1,0 +1,303 @@
+//! The address book: every gateway this one has known, kept long after its record
+//! expires, so that the backbone heals by itself after a cut.
+//!
+//! The catalog answers "which gateways are usable now" and forgets a gateway 30
+//! minutes after its last record. That is right for choosing exits, but after a cut
+//! longer than the TTL each side would also forget how to reach the other, and the two
+//! halves would only meet again by chance. The address book keeps the last known
+//! endpoints of every key for [`RETAIN_DAYS`] and says when to try each one again, with
+//! a backoff from 1 to 15 minutes. Peers added by hand are pinned: kept and retried for
+//! as long as they are configured.
+//!
+//! Endpoints here are hints. Whoever dials one proves the key in the handshake, so a
+//! wrong or stale hint costs one failed dial and nothing else.
+//!
+//! Sans-IO and `no_std`: the host decides how to dial and where to save it. The size is
+//! capped ([`AddressBook::new`]), so the same code fits a microcontroller's few dozen
+//! entries and a PC's thousands.
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+
+use crate::record::Record;
+use crate::{Minutes, PublicKey, MAX_ENDPOINTS};
+
+/// Days an unpinned entry is kept after it was last seen.
+pub const RETAIN_DAYS: u32 = 14;
+/// First retry after a failed dial (minutes).
+pub const BACKOFF_MIN: Minutes = 1;
+/// Longest pause between retries (minutes).
+pub const BACKOFF_MAX: Minutes = 15;
+
+/// What the book holds for one gateway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookEntry {
+    /// Last known endpoints, in the catalog's text form, best first.
+    pub endpoints: Vec<Vec<u8>>,
+    /// When a record or hint for it last arrived (unix minutes).
+    pub seen: Minutes,
+    /// When a connection to it last worked.
+    pub reached: Option<Minutes>,
+    /// Failed attempts since it was last reached.
+    pub fails: u8,
+    /// Not to be tried again before this time.
+    pub next_try: Minutes,
+    /// Added by hand: never dropped, never evicted.
+    pub pinned: bool,
+}
+
+impl BookEntry {
+    fn new(endpoints: Vec<Vec<u8>>, now: Minutes, pinned: bool) -> Self {
+        Self {
+            endpoints,
+            seen: now,
+            reached: None,
+            fails: 0,
+            next_try: now,
+            pinned,
+        }
+    }
+}
+
+/// The book.
+#[derive(Debug, Clone, Default)]
+pub struct AddressBook {
+    cap: usize,
+    entries: BTreeMap<PublicKey, BookEntry>,
+}
+
+fn clip(mut endpoints: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    endpoints.truncate(MAX_ENDPOINTS);
+    endpoints
+}
+
+impl AddressBook {
+    /// An empty book holding at most `cap` unpinned entries (pinned ones do not count).
+    #[must_use]
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Entries held, pinned ones included.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the book is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The entry for a key.
+    #[must_use]
+    pub fn get(&self, key: &PublicKey) -> Option<&BookEntry> {
+        self.entries.get(key)
+    }
+
+    /// Every entry, in key order.
+    pub fn iter(&self) -> impl Iterator<Item = (&PublicKey, &BookEntry)> {
+        self.entries.iter()
+    }
+
+    /// Learn where a gateway is from its catalog record.
+    pub fn learn_record(&mut self, record: &Record, now: Minutes) {
+        self.learn(record.key, record.endpoints.clone(), now);
+    }
+
+    /// Learn where a gateway is from any source (a record, a radio hello, a seed list,
+    /// a lookup). Empty `endpoints` only refresh `seen`. A newly learned gateway may be
+    /// tried at once.
+    pub fn learn(&mut self, key: PublicKey, endpoints: Vec<Vec<u8>>, now: Minutes) {
+        let endpoints = clip(endpoints);
+        if let Some(e) = self.entries.get_mut(&key) {
+            if !endpoints.is_empty() && e.endpoints != endpoints {
+                e.endpoints = endpoints;
+                // New addresses are worth a try now.
+                e.next_try = now;
+            }
+            e.seen = e.seen.max(now);
+            return;
+        }
+        self.entries
+            .insert(key, BookEntry::new(endpoints, now, false));
+        self.evict();
+    }
+
+    /// Add or update a gateway configured by hand. Pinned entries are never dropped.
+    pub fn pin(&mut self, key: PublicKey, endpoints: Vec<Vec<u8>>, now: Minutes) {
+        let endpoints = clip(endpoints);
+        match self.entries.get_mut(&key) {
+            Some(e) => {
+                e.pinned = true;
+                if !endpoints.is_empty() {
+                    e.endpoints = endpoints;
+                }
+            }
+            None => {
+                self.entries
+                    .insert(key, BookEntry::new(endpoints, now, true));
+            }
+        }
+    }
+
+    /// Unpin a gateway (no longer configured). It stays as an ordinary entry.
+    pub fn unpin(&mut self, key: &PublicKey) {
+        if let Some(e) = self.entries.get_mut(key) {
+            e.pinned = false;
+        }
+        self.evict();
+    }
+
+    /// A connection to `key` works.
+    pub fn reached(&mut self, key: &PublicKey, now: Minutes) {
+        if let Some(e) = self.entries.get_mut(key) {
+            e.reached = Some(now);
+            e.seen = e.seen.max(now);
+            e.fails = 0;
+            e.next_try = now;
+        }
+    }
+
+    /// An attempt to reach `key` failed: wait 1, 2, 4, 8, then 15 minutes.
+    pub fn failed(&mut self, key: &PublicKey, now: Minutes) {
+        if let Some(e) = self.entries.get_mut(key) {
+            e.fails = e.fails.saturating_add(1);
+            let shift = u32::from(e.fails.saturating_sub(1)).min(4);
+            let wait = (BACKOFF_MIN << shift).min(BACKOFF_MAX);
+            e.next_try = now.saturating_add(wait);
+        }
+    }
+
+    /// Keys due for another attempt, oldest due first, at most `n`.
+    #[must_use]
+    pub fn due(&self, now: Minutes, n: usize) -> Vec<PublicKey> {
+        let mut v: Vec<(Minutes, PublicKey)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.next_try <= now && !e.endpoints.is_empty())
+            .map(|(k, e)| (e.next_try, *k))
+            .collect();
+        v.sort_unstable();
+        v.into_iter().take(n).map(|(_, k)| k).collect()
+    }
+
+    /// Drop unpinned entries not seen for [`RETAIN_DAYS`]. Returns how many.
+    pub fn expire(&mut self, now: Minutes) -> usize {
+        let keep = RETAIN_DAYS * 24 * 60;
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, e| e.pinned || now.saturating_sub(e.seen) < keep);
+        before - self.entries.len()
+    }
+
+    /// Over the cap: drop the unpinned entries seen longest ago.
+    fn evict(&mut self) {
+        let unpinned = self.entries.values().filter(|e| !e.pinned).count();
+        if unpinned <= self.cap {
+            return;
+        }
+        let mut v: Vec<(Minutes, PublicKey)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| !e.pinned)
+            .map(|(k, e)| (e.seen, *k))
+            .collect();
+        v.sort_unstable();
+        for (_, k) in v.into_iter().take(unpinned - self.cap) {
+            self.entries.remove(&k);
+        }
+    }
+
+    /// Put back an entry saved earlier (for example from disk at start).
+    pub fn restore(&mut self, key: PublicKey, mut entry: BookEntry) {
+        entry.endpoints = clip(entry.endpoints);
+        self.entries.insert(key, entry);
+        self.evict();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn k(n: u8) -> PublicKey {
+        [n; 32]
+    }
+
+    fn ep(s: &str) -> Vec<Vec<u8>> {
+        vec![s.as_bytes().to_vec()]
+    }
+
+    #[test]
+    fn backoff_grows_to_fifteen_minutes_and_resets() {
+        let mut b = AddressBook::new(8);
+        b.learn(k(1), ep("203.0.113.5:7400"), 100);
+        assert_eq!(b.due(100, 9), vec![k(1)]);
+        let mut now = 100;
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            b.failed(&k(1), now);
+            let next = b.get(&k(1)).unwrap().next_try;
+            waits.push(next - now);
+            now = next;
+        }
+        assert_eq!(waits, vec![1, 2, 4, 8, 15, 15, 15]);
+        assert!(b.due(now - 1, 9).is_empty());
+        b.reached(&k(1), now);
+        assert_eq!(b.get(&k(1)).unwrap().fails, 0);
+        assert_eq!(b.due(now, 9), vec![k(1)]);
+    }
+
+    #[test]
+    fn new_addresses_are_tried_at_once() {
+        let mut b = AddressBook::new(8);
+        b.learn(k(1), ep("203.0.113.5:7400"), 100);
+        b.failed(&k(1), 100);
+        b.failed(&k(1), 101);
+        assert!(b.due(102, 9).is_empty());
+        b.learn(k(1), ep("[2001:db8::7]:7400"), 102);
+        assert_eq!(b.due(102, 9), vec![k(1)]);
+        // The same addresses again do not cut the wait short.
+        b.failed(&k(1), 102);
+        b.learn(k(1), ep("[2001:db8::7]:7400"), 102);
+        assert!(b.due(102, 9).is_empty());
+    }
+
+    #[test]
+    fn kept_for_fourteen_days_pinned_for_ever() {
+        let mut b = AddressBook::new(8);
+        b.learn(k(1), ep("203.0.113.5:7400"), 0);
+        b.pin(k(2), ep("203.0.113.6:7400"), 0);
+        let day = 24 * 60;
+        assert_eq!(b.expire(RETAIN_DAYS * day - 1), 0);
+        assert_eq!(b.expire(RETAIN_DAYS * day), 1);
+        assert!(b.get(&k(1)).is_none());
+        assert_eq!(b.expire(1000 * day), 0);
+        assert!(b.get(&k(2)).is_some());
+    }
+
+    #[test]
+    fn cap_evicts_the_oldest_unpinned() {
+        let mut b = AddressBook::new(2);
+        b.pin(k(9), ep("a"), 0);
+        b.learn(k(1), ep("b"), 10);
+        b.learn(k(2), ep("c"), 20);
+        b.learn(k(3), ep("d"), 30);
+        assert_eq!(b.len(), 3);
+        assert!(b.get(&k(1)).is_none());
+        assert!(b.get(&k(9)).is_some());
+    }
+
+    #[test]
+    fn entries_without_endpoints_are_not_due() {
+        let mut b = AddressBook::new(4);
+        b.learn(k(1), Vec::new(), 0);
+        assert!(b.due(0, 9).is_empty());
+    }
+}

@@ -3,6 +3,8 @@
 //! A gateway is a node with mesh radios and a working internet uplink. It publishes a
 //! signed [`Record`] every few minutes while its uplink works; records expire on their
 //! own, so the catalog follows gateways coming and going without anyone reporting them.
+//! The [`book`] keeps every gateway's last known endpoints for much longer, so that the
+//! two sides of a cut keep trying to reach each other after their records lapse.
 //! Every gateway holds the whole catalog ([`Catalog`]) and keeps it in step with the
 //! gateways it talks to through range-based reconciliation ([`sync`]). Radio nodes
 //! never hold it.
@@ -16,6 +18,7 @@
 
 extern crate alloc;
 
+pub mod book;
 mod catalog;
 pub mod dir;
 mod endpoint;
@@ -23,6 +26,7 @@ mod record;
 pub mod sync;
 
 pub use am_trust::{PublicKey, Signature};
+pub use book::{AddressBook, BookEntry};
 pub use catalog::{Catalog, Entry, Policy, Refused};
 pub use dir::{DirBody, DirRecord, Listing};
 pub use endpoint::{endpoints, BadEndpoint, Endpoint, Reach};
