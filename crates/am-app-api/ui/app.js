@@ -500,7 +500,7 @@ async function peopleTable(box) {
       f.focus();
     };
     if (e.node_admin) name.replaceChildren(el("span", { class: "muted" }, "this node's admin")); else view();
-    const where = e.node_admin ? "" : e.via ? el("span", {}, nodeRef(e.via, "node "), " (by radio)") : "here";
+    const where = e.node_admin ? "" : e.via ? el("span", {}, nodeRef(e.via, "node "), " (over the mesh)") : "here";
     return [addressLine(e.address), name, lb, adm, e.kept ? "yes" : "", where, e.seen_min ? new Date(e.seen_min * 60000).toLocaleDateString() : "",
       e.node_admin ? "" : el("button", { class: "act", on: { click: async () => {
         if (!confirm("Forget " + e.address + " at this node? Their directory entry, kept archive and admin rights here go, and they are signed out. They can sign in again with their archive file.")) return;
@@ -508,7 +508,7 @@ async function peopleTable(box) {
       } } }, "Forget")];
   });
   box.replaceChildren(el("h3", {}, "People"),
-    el("p", { class: "muted" }, "Everyone who signed in here or was created here in the last 30 days, and on a gateway also those who signed in at nodes that reach it only by radio. Listing is the person's choice; as an administrator you can change it for them, for example when they cannot come back. On a node that is not a gateway your listing changes stay on this node. Admin rights hold on this node only. Responder rights come from a credential the person carries, not from here."),
+    el("p", { class: "muted" }, "Everyone who signed in here or was created here in the last 30 days, and on a gateway also those who signed in at nodes off the backbone, whose sign-in reached it over the mesh by whatever links joined them (LAN, Wi-Fi, radio or other nodes). Listing is the person's choice; as an administrator you can change it for them, for example when they cannot come back. On a node that is not a gateway your listing changes stay on this node. Admin rights hold on this node only. Responder rights come from a credential the person carries, not from here."),
     table(["Address", "Full name", "Listed", "Admin", "Archive kept", "Signed in at", "Last seen", ""], rows));
 }
 
@@ -803,7 +803,7 @@ const views = {
       table(["", ""], [["Sign-in name", id.handle], ["Fingerprint", id.fingerprint], ["Signed in until", new Date(me.person.expires_min * 60000).toLocaleString()]]),
       id.node_admin ? el("p", { class: "muted" }, "You are this node's own admin. This address reaches you by node id; it is never listed in a directory nor sent to the gateways.") : el("fieldset", {}, el("legend", {}, "Directory"),
         el("label", {}, listed, " List me in the directory, so people who know my name can find my address"),
-        el("p", { class: "muted" }, "Your choice. It goes to the gateways, which share it across the mesh: anyone can then look up your name and see the addresses, full names and fingerprints listed under it. A node off the internet sends it by radio when it reaches a gateway. Gateway administrators can also change your listing, for example if you cannot come back.")),
+        el("p", { class: "muted" }, "Your choice. It goes to the gateways, which share it across the mesh: anyone can then look up your name and see the addresses, full names and fingerprints listed under it. A node off the internet sends it over the mesh when it reaches a gateway. Gateway administrators can also change your listing, for example if you cannot come back.")),
       id.kept ? passwordForm() : "",
       id.kept
         ? el("details", {}, el("summary", {}, "Replace the copy of my archive kept here"),
@@ -826,7 +826,7 @@ const views = {
           r.at ? nodeRef(r.at, "gateway ") : "this node"]))
         : el("p", {}, "Nobody listed under " + name + ". The person may not have signed in where this node can see, or chose not to be listed: ask them for their full address."));
       if (rs.length > 1) out.prepend(el("p", { class: "warn" }, rs.length + " people chose this name. Check the fingerprint with the person before you rely on one."));
-      if (asked) out.append(el("p", { class: "muted" }, "Also asked the gateways over the mesh. Their answers can take minutes to come back by radio: look up the same name again later."));
+      if (asked) out.append(el("p", { class: "muted" }, "Also asked the gateways over the mesh. Their answers can take minutes to come back over the mesh: look up the same name again later."));
     };
     q.addEventListener("keydown", (e) => { if (e.key === "Enter") find(); });
     v.replaceChildren(
