@@ -36,6 +36,8 @@ impl DeviceFlags {
     pub const SHARED_TERMINAL: Self = Self(2);
     /// A session opened from the archive.
     pub const ARCHIVE: Self = Self(4);
+    /// A printed boarding pass (see [`crate::pass`]); weeks, like a phone.
+    pub const PAPER_PASS: Self = Self(8);
 
     /// Whether every flag in `other` is set.
     #[must_use]

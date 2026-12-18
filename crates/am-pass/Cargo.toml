@@ -1,0 +1,17 @@
+[package]
+name = "am-pass"
+description = "Prints boarding passes: a single-page A4 or A5 PDF that, with a short password, signs a person in at any AegisMANET node."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+am-identity = { workspace = true, features = ["std"] }
+clap = { workspace = true }
+qrcodegen = { workspace = true }
+# Password prompts without echo (Apache-2.0).
+rpassword = "7"
+# Password strength estimate for the pass password (MIT).
+zxcvbn = "3"

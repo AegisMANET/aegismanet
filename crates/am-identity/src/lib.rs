@@ -15,7 +15,9 @@
 //! - Board author keys are certified per incident with an [`AuthorCert`].
 //! - [`PersonKey`] is the narrow signing interface other crates (the board, mail) use.
 //! - [`RecoveryCard`] holds the root seed as a 52-character code.
-//! - With the `std` feature, [`archive`] reads and writes the password-protected archive.
+//! - With the `std` feature, [`archive`] reads and writes the password-protected archive,
+//!   and [`pass`] issues and opens printed boarding passes (a paper device key sealed
+//!   under a password).
 //!
 //! Role credentials and their chains are checked in `am-trust`, which uses this crate for
 //! device certificates (trust model rule 5).
@@ -36,6 +38,8 @@ mod succession;
 
 #[cfg(feature = "std")]
 pub mod archive;
+#[cfg(feature = "std")]
+pub mod pass;
 
 pub use am_types::{DeviceRef, IdentityId, RecipientTag};
 pub use author::AuthorCert;
@@ -59,6 +63,8 @@ pub type Minutes = u32;
 pub const CREDENTIAL_HOLDER_MAX_CERT: Minutes = 72 * 60;
 /// Default lifetime of a phone's device certificate: 90 days.
 pub const PHONE_CERT_LIFETIME: Minutes = 90 * 24 * 60;
+/// Default lifetime of a boarding pass's device certificate: 90 days, like a phone.
+pub const PASS_CERT_LIFETIME: Minutes = 90 * 24 * 60;
 /// Default lifetime of a shared-terminal session certificate: 8 hours.
 pub const TERMINAL_CERT_LIFETIME: Minutes = 8 * 60;
 
