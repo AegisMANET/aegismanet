@@ -130,7 +130,8 @@ function showOk(m) { toast(m, "success"); }
 
 let lastHeaders = null; // of the last api() response
 async function api(method, path, body, raw) {
-  const opt = { method, headers: { Authorization: "Bearer " + token } };
+  const sent = token;
+  const opt = { method, headers: { Authorization: "Bearer " + sent } };
   if (body !== undefined) {
     opt.body = raw ? body : JSON.stringify(body);
     opt.headers["Content-Type"] = raw ? "text/plain" : "application/json";
@@ -139,8 +140,31 @@ async function api(method, path, body, raw) {
   lastHeaders = r.headers;
   const text = await r.text();
   let data; try { data = JSON.parse(text); } catch { data = text; }
+  // 401 means the node no longer knows this session (it expired, or the node restarted):
+  // back to sign-in rather than an error over pages that still show the old data. Only for
+  // the token sent, so a late answer to a request from before a fresh sign-in is ignored.
+  if (r.status === 401 && sent) { if (sent === token) signedOut(); throw new Error("signed out"); }
   if (!r.ok) { const m = (data && data.error) || r.statusText; showErr(m); throw new Error(m); }
   return data;
+}
+
+// Forget the session and everything shown under it, and show the sign-in form.
+let eventsAbort = null;
+function signedOut() {
+  token = ""; me = null; current = null;
+  sessionStorage.removeItem("am-token");
+  clearInterval(refreshTimer); refreshTimer = null;
+  if (eventsAbort) { eventsAbort.abort(); eventsAbort = null; }
+  setPending(null);
+  for (const v of document.querySelectorAll(".view")) { v.classList.add("hidden"); if (v.id !== "v-events") v.replaceChildren(); }
+  $("#log").textContent = "";
+  $("#tabs").replaceChildren();
+  $("#who").textContent = "";
+  $("#unsaved").classList.add("hidden");
+  $("#toast").style.display = "none";
+  $("#login-note").classList.remove("hidden");
+  $("#login").classList.remove("hidden");
+  $("#p-name").focus();
 }
 
 // ---- pending changes ---------------------------------------------------------------
@@ -826,7 +850,10 @@ function show(name, force) {
 let savedTimer;
 async function events() {
   // EventSource cannot send an Authorization header, so read the SSE stream with fetch.
-  const r = await fetch("/api/v1/events", { headers: { Authorization: "Bearer " + token } });
+  const sent = token;
+  eventsAbort = new AbortController();
+  const r = await fetch("/api/v1/events", { headers: { Authorization: "Bearer " + sent }, signal: eventsAbort.signal });
+  if (r.status === 401) { if (sent === token) signedOut(); return; }
   const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
   for (;;) {
     const { value, done } = await rd.read(); if (done) break;
@@ -844,6 +871,7 @@ async function start() {
   try { me = await api("GET", "/whoami"); } catch { $("#login").classList.remove("hidden"); return; }
   sessionStorage.setItem("am-token", token);
   $("#login").classList.add("hidden");
+  $("#login-note").classList.add("hidden");
   $("#who").textContent = (me.person ? me.person.address : me.name) + (me.admin ? " (admin)" : "");
   const tabs = (me.person ? ["me"] : []).concat(["status", "router", "links", "drivers", "mode", "messages", "directory"], me.admin ? ["users", "events"] : []);
   const label = { users: "People" };
