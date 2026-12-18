@@ -11,4 +11,13 @@ repository.workspace = true
 am-types = { workspace = true, features = ["std"] }
 dtn-core = { workspace = true, features = ["std"] }
 am-transport-udp = { workspace = true }
+am-trust = { workspace = true }
+am-geo = { workspace = true }
+ed25519-dalek = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+getrandom = { workspace = true }
+# Threshold (FROST, RFC 9591) Ed25519 for root keys; its signatures are plain Ed25519.
+frost-ed25519 = { version = "3", default-features = false, features = ["serialization"] }
 
