@@ -72,26 +72,33 @@ const tomlStr = (x) => JSON.stringify(x);
 function peerBlock(key, eps) {
   return "[[drivers.config.peers]]\nkey = " + tomlStr(key) + "\nendpoints = [" + eps.map(tomlStr).join(", ") + "]\n";
 }
+// The key's fingerprint, as `am-node peer-info` and peers added by address show it.
+const fingerprint = (key) => ((key || "").slice(0, 16).match(/.{1,4}/g) || []).join("-");
 function thisGateway(s, r) {
   const b = (r && r.backbone) || {};
   const eps = b.endpoints || [];
   const good = eps.filter((e) => e.answered !== false).map((e) => e.endpoint);
-  const block = peerBlock(s.node_key, good.length ? good : eps.map((e) => e.endpoint));
+  const block = b.ticket ? "[[drivers.config.peers]]\nticket = " + tomlStr(b.ticket) + "\n"
+    : peerBlock(s.node_key, good.length ? good : eps.map((e) => e.endpoint));
   const check = (e) => e.answered === true ? el("span", { class: "ok" }, "reached by another gateway")
     : e.answered === false ? el("span", { class: "warn" }, "not reached by the last check")
     : el("span", { class: "muted" }, e.endpoint.startsWith("relay:") ? "relay" : "not checked yet");
   return el("div", {},
     el("h3", {}, "This gateway"),
     el("p", { class: "muted" }, "To connect another gateway to this one, paste the block below under the backbone driver in the other gateway's configuration (am-node.toml). " +
-      "The other gateway needs it only if it cannot find this one in the gateway catalog, for example the first two gateways of a network."),
+      "It holds this gateway's ticket: its key and the addresses another gateway reached, signed and dated. " +
+      "If the other gateway can reach this one at a fixed address, `address = \"<address>:" + (b.port || 7400) + "\"` is enough; then compare the fingerprint below with the one it shows. " +
+      "The other gateway needs either only if it cannot find this one in the gateway catalog, for example the first two gateways of a network."),
     table(["", ""], [
       ["Node key", addressLine(s.node_key)],
+      ["Fingerprint", el("code", {}, fingerprint(s.node_key))],
       ["Backbone port", b.port ? b.port + " (UDP)" : ""],
     ]),
     eps.length ? table(["Address", "Dial-back check"], eps.map((e) => [el("code", {}, e.endpoint), check(e)]))
       : el("p", { class: "muted" }, "No addresses yet: the backbone driver is starting or found no usable interface."),
     el("pre", { style: "user-select: all; padding: .5rem; border: 1px solid var(--b); border-radius: 6px; overflow-x: auto" }, block),
     el("button", { class: "act", on: { click: () => copyText(block, "the peer block") } }, "Copy peer block"),
+    b.ticket ? el("button", { class: "act", on: { click: () => copyText(b.ticket, "the ticket") } }, "Copy ticket only") : null,
     el("p", { class: "muted" }, "Keep the addresses the other gateway can reach and drop the rest. Temporary IPv6 addresses change, so prefer a stable one. " +
       "Addresses are checked once another gateway is connected."));
 }

@@ -12,7 +12,19 @@
 //! [[drivers.config.peers]]                     # seeds: gateways to start from
 //! key = "<64 hex digits: the peer gateway's node key>"
 //! endpoints = ["[2001:db8::7]:7400", "203.0.113.5:7400", "relay:https://relay.example.org"]
+//! [[drivers.config.peers]]                     # or: the other gateway's ticket
+//! ticket = "aegisgw1:..."
+//! [[drivers.config.peers]]                     # or: just its address (trust on first use)
+//! address = "203.0.113.5:7400"
 //! ```
+//!
+//! **Adding a peer by hand.** Three forms, all always available: a ticket
+//! ([`crate::gwticket`]), which carries the key and addresses, signed and dated; a key
+//! with endpoints; or an address alone, for example read out over a radio. For an
+//! address alone the driver asks the gateway there for its ticket on the backbone port
+//! plus one (`ticket_port`), pins the key it names, and shows its fingerprint on the
+//! Status page so the operators can compare it. A later answer from that address with
+//! another key is refused.
 //!
 //! The driver authenticates as the node key, so a peer's key is also its identity on
 //! the link. A gateway's own key, addresses and ready-made peer block are on its Status
@@ -89,15 +101,36 @@ const fn default_book_size() -> usize {
     4096
 }
 
-/// One seed gateway.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One seed gateway: `ticket`, or `key` with `endpoints`, or `address` alone.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerConfig {
     /// Its node key, 64 hex digits.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
     /// Where to reach it, in the catalog's endpoint forms.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<String>,
+    /// Its ticket (`aegisgw1:...`), in place of `key` and `endpoints`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
+    /// Its backbone address alone (`203.0.113.5:7400`, `[2001:db8::7]:7400` or
+    /// `gw.example.org:7400`): the key is learned from it on first contact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+}
+
+/// A configured peer, parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Peer {
+    /// Key and endpoints known; `hints` are other gateways a ticket named.
+    Known {
+        key: Key,
+        endpoints: Vec<Endpoint>,
+        hints: Vec<Key>,
+    },
+    /// Only an address: the key comes from the gateway's ticket.
+    Address(String),
 }
 
 /// `[drivers.config]` of the `backbone` driver.
@@ -123,6 +156,10 @@ pub struct BackboneConfig {
     /// Most gateways the address book keeps, besides seeds.
     #[serde(default = "default_book_size")]
     pub address_book: usize,
+    /// UDP port answering ticket requests, for peers that know only this gateway's
+    /// address. Default: `port` + 1; 0: do not answer.
+    #[serde(default)]
+    pub ticket_port: Option<u16>,
     /// Seed gateways.
     #[serde(default)]
     pub peers: Vec<PeerConfig>,
@@ -138,18 +175,51 @@ fn parse_endpoint(e: &str, loopback: bool) -> Option<Endpoint> {
     Endpoint::parse(e.as_bytes()).ok()
 }
 
-fn parse_peer(p: &PeerConfig, loopback: bool) -> Result<(Key, Vec<Endpoint>), HostError> {
-    let key = am_host::util::unhex::<32>(&p.key)
-        .ok_or_else(|| HostError::Config(format!("peer key '{}' is not 64 hex digits", p.key)))?;
+fn parse_peer(p: &PeerConfig, loopback: bool) -> Result<Peer, HostError> {
+    let forms = usize::from(!p.key.is_empty())
+        + usize::from(p.ticket.is_some())
+        + usize::from(p.address.is_some());
+    if forms != 1 || (!p.endpoints.is_empty() && p.key.is_empty()) {
+        return Err(HostError::Config(
+            "a peer needs exactly one of: `ticket`, `key` (with `endpoints`), or `address`".into(),
+        ));
+    }
+    if let Some(a) = &p.address {
+        if a.trim().is_empty() || !a.contains(':') {
+            return Err(HostError::Config(format!(
+                "peer address '{a}' needs a port, like 203.0.113.5:7400"
+            )));
+        }
+        return Ok(Peer::Address(a.trim().to_owned()));
+    }
+    let (key, texts, hints) = if let Some(t) = &p.ticket {
+        let t = crate::gwticket::from_text(t)
+            .map_err(|e| HostError::Config(format!("peer ticket: {e:?}")))?;
+        let texts: Vec<String> = t
+            .endpoints
+            .iter()
+            .map(|e| String::from_utf8_lossy(e).into_owned())
+            .collect();
+        (t.key, texts, t.peers.clone())
+    } else {
+        let key = am_host::util::unhex::<32>(&p.key).ok_or_else(|| {
+            HostError::Config(format!("peer key '{}' is not 64 hex digits", p.key))
+        })?;
+        (key, p.endpoints.clone(), Vec::new())
+    };
     let mut endpoints = Vec::new();
-    for e in &p.endpoints {
+    for e in &texts {
         endpoints.push(
             parse_endpoint(e, loopback)
                 .ok_or_else(|| HostError::Config(format!("peer endpoint '{e}' is not usable")))?,
         );
     }
     endpoints.sort_by_key(Endpoint::preference);
-    Ok((key, endpoints))
+    Ok(Peer::Known {
+        key,
+        endpoints,
+        hints,
+    })
 }
 
 /// The `backbone` driver.
@@ -197,6 +267,14 @@ const REDIAL_PER_ROUND: usize = 4;
 const SAVE_BOOK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// The address book's file in the state directory.
 const BOOK_FILE: &str = "backbone-book.json";
+/// Keys learned from peers configured by address, in the state directory.
+const TOFU_FILE: &str = "backbone-tofu.json";
+/// How often the ticket is made again.
+const TICKET_EVERY: Duration = Duration::from_secs(60);
+/// How long to wait for a ticket from an address.
+const TICKET_WAIT: Duration = Duration::from_secs(5);
+/// Pause after an address gave no ticket.
+const ADDRESS_RETRY: Duration = Duration::from_secs(60);
 /// This gateway's `gateway.operate` credential chain, hex, in the state directory
 /// (as `am-cli trust issue` writes it). Read at every publish, so it can be added or
 /// renewed without a restart.
@@ -288,6 +366,14 @@ struct State {
     book_path: std::path::PathBuf,
     /// Where this gateway's own `gateway.operate` chain is read from.
     credential_path: std::path::PathBuf,
+    /// Peers configured by address alone.
+    by_address: Vec<AddressPeer>,
+    /// Keys learned from addresses on first contact: address to key (hex).
+    tofu: HashMap<String, String>,
+    tofu_path: std::path::PathBuf,
+    /// This gateway's current ticket, encoded, for the ticket responder.
+    ticket_slot: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    ticket_at: Option<tokio::time::Instant>,
     book_saved_at: Option<tokio::time::Instant>,
 }
 
@@ -369,11 +455,26 @@ impl State {
 #[allow(clippy::too_many_lines)]
 async fn run(cfg: BackboneConfig, ctx: DriverContext) {
     let sink = ctx.sink.clone();
-    let seeds: Vec<(Key, Vec<Endpoint>)> = cfg
+    let mut seeds: Vec<(Key, Vec<Endpoint>)> = Vec::new();
+    let mut hints: Vec<Key> = Vec::new();
+    let mut by_address: Vec<AddressPeer> = Vec::new();
+    for p in cfg
         .peers
         .iter()
         .filter_map(|p| parse_peer(p, cfg.loopback_only).ok())
-        .collect();
+    {
+        match p {
+            Peer::Known {
+                key,
+                endpoints,
+                hints: h,
+            } => {
+                seeds.push((key, endpoints));
+                hints.extend(h);
+            }
+            Peer::Address(a) => by_address.push(AddressPeer::new(a)),
+        }
+    }
     let mut bcfg = Config::new(ctx.node_secret.0);
     bcfg.port = cfg.port;
     bcfg.relays.clone_from(&cfg.relays);
@@ -401,6 +502,18 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
     for (k, eps) in &seeds {
         book.pin(*k, eps.iter().map(Endpoint::to_bytes).collect(), now_min());
     }
+    for k in hints {
+        book.learn(k, Vec::new(), now_min());
+    }
+    let ticket_slot: Arc<std::sync::Mutex<Option<Vec<u8>>>> = Arc::default();
+    let tport = cfg
+        .ticket_port
+        .unwrap_or_else(|| crate::gwticket::ticket_port(cfg.port));
+    if tport != 0 {
+        serve_tickets(tport, cfg.loopback_only, &ticket_slot, &ctx);
+    }
+    let tofu_path = ctx.state_dir.join(TOFU_FILE);
+    let tofu = load_tofu(&tofu_path);
     let mut st = State {
         me: bb.key(),
         bb,
@@ -424,6 +537,11 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         book,
         book_path,
         credential_path: ctx.state_dir.join(CREDENTIAL_FILE),
+        by_address,
+        tofu,
+        tofu_path,
+        ticket_slot,
+        ticket_at: None,
         book_saved_at: None,
     };
     let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -767,6 +885,8 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
         }
     }
     redial(st, &wanted, now);
+    resolve_addresses(st, now);
+    make_ticket(st, ctx, now);
     check_reach(st);
     let serving = publish(st, ctx, now);
     publish_directory(st, ctx, serving.is_ok());
@@ -815,6 +935,227 @@ fn own_credential(path: &std::path::Path) -> Vec<am_catalog::Credential> {
             tracing::warn!(path = %path.display(), "gateway credential unreadable; publishing without it");
             Vec::new()
         }
+    }
+}
+
+/// What asking an address for its ticket gave.
+type Fetched = Result<(SocketAddr, am_catalog::Ticket), String>;
+
+/// A peer configured by its address alone.
+struct AddressPeer {
+    address: String,
+    /// The key it turned out to have, once known.
+    key: Option<Key>,
+    fetching: Option<tokio::task::JoinHandle<()>>,
+    result: Arc<std::sync::Mutex<Option<Fetched>>>,
+    next_try: tokio::time::Instant,
+    /// What went wrong last, for the operator.
+    problem: Option<String>,
+}
+
+impl AddressPeer {
+    fn new(address: String) -> Self {
+        Self {
+            address,
+            key: None,
+            fetching: None,
+            result: Arc::default(),
+            next_try: tokio::time::Instant::now(),
+            problem: None,
+        }
+    }
+}
+
+/// Ask peers known only by address for their tickets, and turn the answers into seeds.
+fn resolve_addresses(st: &mut State, now: Minutes) {
+    for i in 0..st.by_address.len() {
+        let p = &mut st.by_address[i];
+        if p.key.is_some() {
+            continue;
+        }
+        if let Some(h) = &p.fetching {
+            if !h.is_finished() {
+                continue;
+            }
+            p.fetching = None;
+            let got = p.result.lock().expect("lock").take();
+            let address = p.address.clone();
+            match got {
+                Some(Ok((addr, t))) => {
+                    let key_hex = hex(&t.key);
+                    match st.tofu.get(&address) {
+                        Some(k) if *k != key_hex => {
+                            let p = &mut st.by_address[i];
+                            p.problem = Some(format!(
+                                "{address} now answers with key {} instead of the {} first seen there; not connecting. Remove `{TOFU_FILE}` entry to accept it.",
+                                crate::gwticket::fingerprint(&t.key),
+                                k.get(..19).unwrap_or(k)
+                            ));
+                            p.next_try = tokio::time::Instant::now() + ADDRESS_RETRY;
+                            tracing::warn!(%address, "peer address answered with another key");
+                            continue;
+                        }
+                        Some(_) => {}
+                        None => {
+                            st.tofu.insert(address.clone(), key_hex);
+                            save_tofu(&st.tofu, &st.tofu_path);
+                        }
+                    }
+                    let mut eps: Vec<Endpoint> = vec![Endpoint::Direct(addr)];
+                    eps.extend(t.endpoints.iter().filter_map(|e| {
+                        core::str::from_utf8(e)
+                            .ok()
+                            .and_then(|s| parse_endpoint(s, st.loopback))
+                    }));
+                    eps.dedup();
+                    st.book
+                        .pin(t.key, eps.iter().map(Endpoint::to_bytes).collect(), now);
+                    for k in &t.peers {
+                        st.book.learn(*k, Vec::new(), now);
+                    }
+                    if !st.seeds.iter().any(|(k, _)| *k == t.key) && t.key != st.me {
+                        st.seeds.push((t.key, eps));
+                    }
+                    tracing::info!(
+                        %address,
+                        fingerprint = %crate::gwticket::fingerprint(&t.key),
+                        "learned a peer's key from its address"
+                    );
+                    let p = &mut st.by_address[i];
+                    p.key = Some(t.key);
+                    p.problem = None;
+                }
+                Some(Err(e)) => {
+                    let p = &mut st.by_address[i];
+                    p.problem = Some(e);
+                    p.next_try = tokio::time::Instant::now() + ADDRESS_RETRY;
+                }
+                None => {
+                    st.by_address[i].next_try = tokio::time::Instant::now() + ADDRESS_RETRY;
+                }
+            }
+            continue;
+        }
+        if p.next_try > tokio::time::Instant::now() {
+            continue;
+        }
+        let address = p.address.clone();
+        let slot = p.result.clone();
+        p.fetching = Some(tokio::spawn(async move {
+            let r = async {
+                let mut last = String::new();
+                for a in crate::gwticket::resolve(&address).await? {
+                    match crate::gwticket::fetch(a, TICKET_WAIT).await {
+                        Ok(t) => return Ok((a, t)),
+                        Err(e) => last = e,
+                    }
+                }
+                Err(last)
+            }
+            .await;
+            *slot.lock().expect("lock") = Some(r);
+        }));
+    }
+}
+
+/// Make this gateway's ticket again now and then: its checked endpoints and a few
+/// gateways it is connected to.
+fn make_ticket(st: &mut State, ctx: &DriverContext, now: Minutes) {
+    if st.ticket_at.is_some_and(|t| t.elapsed() < TICKET_EVERY) {
+        return;
+    }
+    st.ticket_at = Some(tokio::time::Instant::now());
+    let checked = st.checked.clone().unwrap_or_default();
+    let mut endpoints: Vec<Vec<u8>> = Vec::new();
+    for e in st.bb.candidates() {
+        let keep = match &e {
+            Endpoint::Direct(a) => st.checked.is_none() || checked.answered.contains(a),
+            Endpoint::Relay(_) => true,
+        };
+        if keep && endpoints.len() < am_catalog::MAX_ENDPOINTS {
+            endpoints.push(e.to_bytes());
+        }
+    }
+    let peers: Vec<Key> = st
+        .links
+        .keys()
+        .filter(|k| st.bb.connected(k))
+        .take(am_catalog::ticket::MAX_TICKET_PEERS)
+        .copied()
+        .collect();
+    let sk = SigningKey::from_bytes(&st.secret);
+    let Ok(t) = am_catalog::TicketBody {
+        key: st.me,
+        issued: now,
+        endpoints,
+        peers,
+    }
+    .sign(|m| sk.sign(m).to_bytes()) else {
+        return;
+    };
+    *st.ticket_slot.lock().expect("lock") = Some(t.encode());
+    ctx.gateway.lock().expect("lock").ticket = crate::gwticket::to_text(&t);
+}
+
+/// Answer ticket requests on `port`, over IPv6 and IPv4.
+fn serve_tickets(
+    port: u16,
+    loopback: bool,
+    slot: &Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    ctx: &DriverContext,
+) {
+    let addrs: [SocketAddr; 2] = if loopback {
+        [
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+        ]
+    } else {
+        [
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+            SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port)),
+        ]
+    };
+    for a in addrs {
+        let sock = socket2::Socket::new(
+            socket2::Domain::for_address(a),
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .and_then(|s| {
+            if a.is_ipv6() {
+                s.set_only_v6(true)?;
+            }
+            s.set_nonblocking(true)?;
+            s.bind(&a.into())?;
+            Ok(s)
+        })
+        .and_then(|s| tokio::net::UdpSocket::from_std(s.into()));
+        match sock {
+            Ok(sock) => {
+                let slot = slot.clone();
+                let cancel = ctx.cancel.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = cancel.cancelled() => {}
+                        () = crate::gwticket::serve(sock, slot) => {}
+                    }
+                });
+            }
+            Err(e) => tracing::debug!(addr = %a, error = %e, "ticket responder not started"),
+        }
+    }
+}
+
+fn load_tofu(path: &std::path::Path) -> HashMap<String, String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_tofu(map: &HashMap<String, String>, path: &std::path::Path) {
+    if let Ok(text) = serde_json::to_string_pretty(map) {
+        let _ = std::fs::write(path, text);
     }
 }
 
@@ -1023,6 +1364,28 @@ pub fn peer_block(key_hex: &str, endpoints: &[String]) -> String {
     )
 }
 
+/// A ticket for the gateway with this node key seed and these endpoints (text forms;
+/// unusable ones are left out), dated now, naming no other gateways.
+#[must_use]
+pub fn ticket_text(seed: &[u8; 32], endpoints: &[String]) -> Option<String> {
+    let sk = SigningKey::from_bytes(seed);
+    let endpoints: Vec<Vec<u8>> = endpoints
+        .iter()
+        .filter(|e| Endpoint::parse(e.as_bytes()).is_ok())
+        .take(am_catalog::MAX_ENDPOINTS)
+        .map(|e| e.as_bytes().to_vec())
+        .collect();
+    am_catalog::TicketBody {
+        key: sk.verifying_key().to_bytes(),
+        issued: now_min(),
+        endpoints,
+        peers: Vec::new(),
+    }
+    .sign(|m| sk.sign(m).to_bytes())
+    .ok()
+    .map(|t| crate::gwticket::to_text(&t))
+}
+
 /// This machine's addresses as backbone endpoints for `cfg`, best first, with its
 /// relays last: what the driver would offer, worked out without running it (the
 /// driver's own list, with the dial-back result, is on the Status page).
@@ -1140,8 +1503,32 @@ async fn report(st: &mut State, ctx: &DriverContext) {
             },
             node: Some(hex(k)),
             link: st.links.get(k).cloned(),
-            detail: None,
+            detail: st
+                .by_address
+                .iter()
+                .find(|p| p.key.as_ref() == Some(k))
+                .map(|p| {
+                    format!(
+                        "key learned from {}: fingerprint {}; compare it with the other gateway's Status page",
+                        p.address,
+                        crate::gwticket::fingerprint(k)
+                    )
+                }),
         })
+        .chain(st.by_address.iter().filter(|p| p.key.is_none()).map(|p| {
+            PeerStatus {
+                address: p.address.clone(),
+                resolved: None,
+                state: PeerState::Waiting,
+                node: None,
+                link: None,
+                detail: Some(
+                    p.problem
+                        .clone()
+                        .unwrap_or_else(|| "asking for its ticket".to_owned()),
+                ),
+            }
+        }))
         .collect();
     if st.last_report.as_ref() != Some(&status) {
         st.last_report = Some(status.clone());
@@ -1165,8 +1552,62 @@ mod tests {
         let p: PeerConfig = peers[0].clone().try_into().unwrap();
         assert_eq!(p.key, key);
         assert_eq!(p.endpoints, eps);
-        let (_, parsed) = parse_peer(&p, false).unwrap();
-        assert_eq!(parsed.len(), 2);
+        let Peer::Known { endpoints, .. } = parse_peer(&p, false).unwrap() else {
+            panic!("not a known peer");
+        };
+        assert_eq!(endpoints.len(), 2);
+    }
+
+    #[test]
+    fn a_peer_is_a_ticket_a_key_or_an_address() {
+        let sk = SigningKey::from_bytes(&[6; 32]);
+        let t = am_catalog::TicketBody {
+            key: sk.verifying_key().to_bytes(),
+            issued: 1,
+            endpoints: vec![b"203.0.113.5:7400".to_vec()],
+            peers: vec![[8; 32]],
+        }
+        .sign(|m| sk.sign(m).to_bytes())
+        .unwrap();
+        let from_ticket = PeerConfig {
+            ticket: Some(crate::gwticket::to_text(&t)),
+            ..PeerConfig::default()
+        };
+        assert_eq!(
+            parse_peer(&from_ticket, false).unwrap(),
+            Peer::Known {
+                key: t.key,
+                endpoints: vec![Endpoint::Direct("203.0.113.5:7400".parse().unwrap())],
+                hints: vec![[8; 32]],
+            }
+        );
+        let by_address = PeerConfig {
+            address: Some("gw.example.org:7400".into()),
+            ..PeerConfig::default()
+        };
+        assert_eq!(
+            parse_peer(&by_address, false).unwrap(),
+            Peer::Address("gw.example.org:7400".into())
+        );
+        // One form at a time, and an address needs its port.
+        let both = PeerConfig {
+            key: "ab".repeat(32),
+            address: Some("203.0.113.5:7400".into()),
+            ..PeerConfig::default()
+        };
+        assert!(parse_peer(&both, false).is_err());
+        assert!(parse_peer(&PeerConfig::default(), false).is_err());
+        let no_port = PeerConfig {
+            address: Some("gw.example.org".into()),
+            ..PeerConfig::default()
+        };
+        assert!(parse_peer(&no_port, false).is_err());
+        let endpoints_alone = PeerConfig {
+            endpoints: vec!["203.0.113.5:7400".into()],
+            ticket: Some(crate::gwticket::to_text(&t)),
+            ..PeerConfig::default()
+        };
+        assert!(parse_peer(&endpoints_alone, false).is_err());
     }
 
     #[test]

@@ -72,6 +72,9 @@ pub struct GatewayState {
     pub port: u16,
     /// Driver: this node's own addresses, best first.
     pub endpoints: Vec<EndpointView>,
+    /// Backbone driver: this gateway's ticket (`aegisgw1:...`), for other gateways to
+    /// connect to it; empty until the driver has made one.
+    pub ticket: String,
     /// Driver: gateways in the catalog.
     pub catalog: Vec<GatewayView>,
     /// Driver: exits per region, from the catalog.

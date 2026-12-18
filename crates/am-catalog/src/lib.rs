@@ -24,6 +24,7 @@ pub mod dir;
 mod endpoint;
 mod record;
 pub mod sync;
+pub mod ticket;
 
 pub use am_trust::{Credential, PublicKey, Signature, MAX_CHAIN};
 pub use book::{AddressBook, BookEntry};
@@ -33,6 +34,7 @@ pub use endpoint::{endpoints, BadEndpoint, Endpoint, Reach};
 pub use record::{
     Egress, Record, RecordBody, RecordError, MAX_ENDPOINTS, MAX_ENDPOINT_LEN, MAX_REGIONS,
 };
+pub use ticket::{Ticket, TicketBody, TicketError};
 
 /// Unix minutes.
 pub type Minutes = u32;
