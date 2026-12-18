@@ -20,7 +20,7 @@ use crate::keys::RootKey;
 use crate::{check_sig, Error, Minutes, PublicKey, Signature};
 
 /// Most devices an identity document lists.
-pub const MAX_DEVICES: usize = 4;
+pub const MAX_DEVICES: usize = 6;
 
 const CERT_LABEL: &[u8] = b"aegis-device-cert-v1";
 const DOC_LABEL: &[u8] = b"aegis-identity-doc-v1";

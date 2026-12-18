@@ -10,9 +10,10 @@
 //! is reachable, so a node that is cut off sends them when it reconnects.
 //!
 //! **Two parts.** The person's identity document travels as a message of its own
-//! ([`DirMessage::Document`]), and the registration names it by version. Each part fits
-//! the class's 1024-byte limit however many devices the document lists (at most
-//! [`am_identity::MAX_DEVICES`]), which a single message would not. The root's signature
+//! ([`DirMessage::Document`]), and the registration names it by version. A document
+//! that lists many devices (up to [`am_identity::MAX_DEVICES`]) does not fit the
+//! class's 1024-byte limit on its own, so [`document_messages`] splits it into
+//! [`DirMessage::DocumentPart`]s, which a gateway's [`Joiner`] puts back together. The root's signature
 //! makes the document check itself, so the parts need no tie but the identity. A
 //! gateway that holds the document (or a newer version) acts on the registration at
 //! once; otherwise it keeps the registration in a [`Joiner`] until the document comes.
@@ -43,6 +44,15 @@ const REGISTER: u8 = 1;
 const QUERY: u8 = 2;
 const ANSWER: u8 = 3;
 const DOCUMENT: u8 = 4;
+const DOCUMENT_PART: u8 = 5;
+
+/// Largest message body the `reunification` class carries.
+pub const MAX_BODY: usize = 1024;
+/// Bytes of a document in one [`DirMessage::DocumentPart`]: its body stays under
+/// [`MAX_BODY`] after base64.
+const PART_BYTES: usize = 700;
+/// Most parts a document is split into (6 devices need 2).
+pub const MAX_PARTS: u8 = 4;
 
 /// A person's choice about their directory listing, signed by the person.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +168,20 @@ pub enum DirMessage {
     Register(Box<Registration>),
     /// A person's identity document, for the gateways.
     Document(Box<IdentityDoc>),
+    /// One piece of an identity document too large for one message. The pieces only
+    /// make a document once all have arrived and its root's signature checks.
+    DocumentPart {
+        /// The person's identity id.
+        identity: [u8; 16],
+        /// The document's version.
+        version: u32,
+        /// This piece, from 0.
+        index: u8,
+        /// How many pieces.
+        count: u8,
+        /// The piece.
+        bytes: Vec<u8>,
+    },
     /// A lookup, for the gateways.
     Query {
         /// Matches the answer to the question.
@@ -211,6 +235,20 @@ impl DirMessage {
                 w.push(DOCUMENT);
                 w.extend_from_slice(&d.encode());
             }
+            Self::DocumentPart {
+                identity,
+                version,
+                index,
+                count,
+                bytes,
+            } => {
+                w.push(DOCUMENT_PART);
+                w.extend_from_slice(identity);
+                w.extend_from_slice(&version.to_be_bytes());
+                w.push(*index);
+                w.push(*count);
+                push_bytes(&mut w, bytes);
+            }
             Self::Query { qid, q } => {
                 w.push(QUERY);
                 w.extend_from_slice(qid);
@@ -262,6 +300,26 @@ impl DirMessage {
                 r.0 = &[];
                 Self::Document(Box::new(doc))
             }
+            DOCUMENT_PART => {
+                let identity = r.arr()?;
+                let version = u32::from_be_bytes(r.arr()?);
+                let index = r.u8()?;
+                let count = r.u8()?;
+                if count == 0 || count > MAX_PARTS || index >= count {
+                    return None;
+                }
+                let bytes = r.bytes()?.to_vec();
+                if bytes.is_empty() || bytes.len() > PART_BYTES {
+                    return None;
+                }
+                Self::DocumentPart {
+                    identity,
+                    version,
+                    index,
+                    count,
+                    bytes,
+                }
+            }
             QUERY => Self::Query {
                 qid: r.arr()?,
                 q: r.str()?,
@@ -286,12 +344,43 @@ impl DirMessage {
     }
 }
 
+/// The messages that carry `doc` to the gateways: one [`DirMessage::Document`] when it
+/// fits [`MAX_BODY`], otherwise [`DirMessage::DocumentPart`]s.
+#[must_use]
+pub fn document_messages(doc: &IdentityDoc) -> Vec<DirMessage> {
+    let whole = DirMessage::Document(Box::new(doc.clone()));
+    if whole.to_body().len() <= MAX_BODY {
+        return vec![whole];
+    }
+    let b = doc.encode();
+    let count = u8::try_from(b.len().div_ceil(PART_BYTES)).unwrap_or(u8::MAX);
+    b.chunks(PART_BYTES)
+        .enumerate()
+        .map(|(i, c)| DirMessage::DocumentPart {
+            identity: doc.identity_id().0,
+            version: doc.version(),
+            index: u8::try_from(i).unwrap_or(u8::MAX),
+            count,
+            bytes: c.to_vec(),
+        })
+        .collect()
+}
+
+/// Pieces of one document version, as they arrive.
+#[derive(Debug)]
+struct Pieces {
+    version: u32,
+    parts: Vec<Option<Vec<u8>>>,
+}
+
 /// On a gateway: identity documents and registrations that came apart, held until the
-/// other part arrives. Bounded; the oldest are dropped first.
+/// other part arrives, and documents that came in pieces. Bounded; the oldest are
+/// dropped first.
 #[derive(Debug, Default)]
 pub struct Joiner {
     docs: std::collections::HashMap<[u8; 16], (IdentityDoc, u64)>,
     waiting: std::collections::HashMap<[u8; 16], (Registration, u64)>,
+    pieces: std::collections::HashMap<[u8; 16], (Pieces, u64)>,
 }
 
 /// Most documents, and most registrations, a [`Joiner`] holds.
@@ -358,6 +447,55 @@ impl Joiner {
         }
     }
 
+    /// Take in one piece of a document (from [`DirMessage::DocumentPart`]). Returns the
+    /// document once every piece of one version has come and it checks: decodes,
+    /// verifies, and belongs to `identity`. Pass it on to [`Joiner::document`]. A
+    /// newer version's pieces replace an older one's; pieces that disagree on the
+    /// count, or that do not make a valid document, are dropped.
+    pub fn part(
+        &mut self,
+        identity: [u8; 16],
+        version: u32,
+        index: u8,
+        count: u8,
+        bytes: Vec<u8>,
+        now_s: u64,
+    ) -> Option<IdentityDoc> {
+        self.expire(now_s);
+        if count == 0 || count > MAX_PARTS || index >= count {
+            return None;
+        }
+        if self
+            .docs
+            .get(&identity)
+            .is_some_and(|(d, _)| d.version() >= version)
+        {
+            return None;
+        }
+        let fresh = match self.pieces.get(&identity) {
+            Some((p, _)) if p.version > version => return None,
+            Some((p, _)) => p.version < version || p.parts.len() != usize::from(count),
+            None => true,
+        };
+        if fresh {
+            let p = Pieces {
+                version,
+                parts: vec![None; usize::from(count)],
+            };
+            insert_capped(&mut self.pieces, identity, (p, now_s));
+        }
+        let (p, _) = self.pieces.get_mut(&identity)?;
+        p.parts[usize::from(index)] = Some(bytes);
+        if p.parts.iter().any(Option::is_none) {
+            return None;
+        }
+        let (p, _) = self.pieces.remove(&identity)?;
+        let b: Vec<u8> = p.parts.into_iter().flatten().flatten().collect();
+        IdentityDoc::decode(&b)
+            .ok()
+            .filter(|d| d.identity_id().0 == identity && d.version() == version)
+    }
+
     /// Registrations waiting for their document.
     #[must_use]
     pub fn waiting(&self) -> usize {
@@ -368,6 +506,7 @@ impl Joiner {
         let keep = |t: &u64| now_s.saturating_sub(*t) < JOINER_HOLD_S;
         self.docs.retain(|_, (_, t)| keep(t));
         self.waiting.retain(|_, (_, t)| keep(t));
+        self.pieces.retain(|_, (_, t)| keep(t));
     }
 }
 
@@ -498,8 +637,8 @@ mod tests {
 
     #[test]
     fn each_part_fits_the_class_limit_at_the_largest() {
-        // Four devices (the most a document lists), a session certificate and a full
-        // name of 100 four-byte characters: each part still fits 1024 bytes.
+        // Six devices (the most a document lists), a session certificate and a full
+        // name of 100 four-byte characters: each message still fits 1024 bytes.
         let root = RootKey::from_seed(&[1; 32]);
         let devices = (0..am_identity::MAX_DEVICES)
             .map(|i| {
@@ -515,9 +654,13 @@ mod tests {
         let r = Registration::sign(&signer, Some(cert), &doc, seq, true, &name);
         r.verify(&doc, seq).unwrap();
         let reg = DirMessage::Register(Box::new(r)).to_body();
-        let d = DirMessage::Document(Box::new(doc)).to_body();
-        assert!(reg.len() <= 1024, "registration {} bytes", reg.len());
-        assert!(d.len() <= 1024, "document {} bytes", d.len());
+        assert!(reg.len() <= MAX_BODY, "registration {} bytes", reg.len());
+        let msgs = document_messages(&doc);
+        assert_eq!(msgs.len(), 2);
+        for m in &msgs {
+            let d = m.to_body();
+            assert!(d.len() <= MAX_BODY, "document part {} bytes", d.len());
+        }
     }
 
     #[test]
@@ -569,5 +712,116 @@ mod tests {
         assert_eq!(DirMessage::from_body(&a.to_body()).unwrap(), a);
         assert!(DirMessage::from_body("not base64!").is_none());
         assert!(DirMessage::from_body("AA==").is_none());
+    }
+
+    fn big_doc(root: &RootKey, version: u32) -> IdentityDoc {
+        let devices = (0..am_identity::MAX_DEVICES)
+            .map(|i| {
+                let k = DeviceKey::from_seed(&[u8::try_from(i).unwrap() + 10; 32]);
+                root.certify_device(&k, NOW_MIN, NOW_MIN + 9999, DeviceFlags::default())
+            })
+            .collect();
+        let handle = Handle::parse("jane-123456").unwrap();
+        IdentityDoc::sign(root, handle, version, NOW_MIN, devices, [3; 32], None).unwrap()
+    }
+
+    fn parts(doc: &IdentityDoc) -> Vec<(u8, u8, Vec<u8>)> {
+        document_messages(doc)
+            .into_iter()
+            .map(|m| {
+                let back = DirMessage::from_body(&m.to_body()).unwrap();
+                assert_eq!(back, m);
+                match back {
+                    DirMessage::DocumentPart {
+                        identity,
+                        version,
+                        index,
+                        count,
+                        bytes,
+                    } => {
+                        assert_eq!(identity, doc.identity_id().0);
+                        assert_eq!(version, doc.version());
+                        (index, count, bytes)
+                    }
+                    _ => panic!("expected a part"),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn small_documents_travel_whole() {
+        let (c, _) = Contents::create("jane", NOW_MIN).unwrap();
+        assert_eq!(
+            document_messages(&c.identity),
+            vec![DirMessage::Document(Box::new(c.identity.clone()))]
+        );
+    }
+
+    #[test]
+    fn document_parts_join_in_any_order() {
+        let root = RootKey::from_seed(&[1; 32]);
+        let doc = big_doc(&root, 3);
+        let id = doc.identity_id().0;
+        let p = parts(&doc);
+        assert_eq!(p.len(), 2);
+        let s = u64::from(NOW_MIN) * 60;
+
+        let mut j = Joiner::default();
+        assert!(j.part(id, 3, p[1].0, p[1].1, p[1].2.clone(), s).is_none());
+        // The same piece twice changes nothing.
+        assert!(j.part(id, 3, p[1].0, p[1].1, p[1].2.clone(), s).is_none());
+        assert_eq!(
+            j.part(id, 3, p[0].0, p[0].1, p[0].2.clone(), s),
+            Some(doc.clone())
+        );
+        // Once the gateway holds it, pieces of the same version are ignored.
+        assert!(j.document(doc.clone(), s).is_none());
+        let r = Registration::sign(&root, None, &doc, s, true, "Jane");
+        assert!(j.registration(r, None, s).is_some());
+        assert!(j.part(id, 3, p[0].0, p[0].1, p[0].2.clone(), s).is_none());
+        assert!(j.part(id, 3, p[1].0, p[1].1, p[1].2.clone(), s).is_none());
+
+        // A newer version's pieces replace an older one's half-set.
+        let mut j = Joiner::default();
+        let newer = big_doc(&root, 4);
+        let q = parts(&newer);
+        assert!(j.part(id, 3, p[0].0, p[0].1, p[0].2.clone(), s).is_none());
+        assert!(j.part(id, 4, q[0].0, q[0].1, q[0].2.clone(), s).is_none());
+        assert!(j.part(id, 3, p[1].0, p[1].1, p[1].2.clone(), s).is_none());
+        assert_eq!(
+            j.part(id, 4, q[1].0, q[1].1, q[1].2.clone(), s),
+            Some(newer)
+        );
+    }
+
+    #[test]
+    fn bad_pieces_make_no_document() {
+        let root = RootKey::from_seed(&[1; 32]);
+        let doc = big_doc(&root, 3);
+        let id = doc.identity_id().0;
+        let p = parts(&doc);
+        let s = u64::from(NOW_MIN) * 60;
+        // A flipped byte fails the signature.
+        let mut j = Joiner::default();
+        let mut bad = p[0].2.clone();
+        bad[40] ^= 1;
+        assert!(j.part(id, 3, 0, 2, bad, s).is_none());
+        assert!(j.part(id, 3, 1, 2, p[1].2.clone(), s).is_none());
+        // Pieces filed under someone else's identity make nothing.
+        let mut j = Joiner::default();
+        assert!(j.part([9; 16], 3, 0, 2, p[0].2.clone(), s).is_none());
+        assert!(j.part([9; 16], 3, 1, 2, p[1].2.clone(), s).is_none());
+        // Out-of-range indexes and counts are refused, on the wire and in the joiner.
+        assert!(j.part(id, 3, 2, 2, p[0].2.clone(), s).is_none());
+        assert!(j.part(id, 3, 0, MAX_PARTS + 1, p[0].2.clone(), s).is_none());
+        let m = DirMessage::DocumentPart {
+            identity: id,
+            version: 3,
+            index: 2,
+            count: 2,
+            bytes: vec![1],
+        };
+        assert!(DirMessage::from_body(&m.to_body()).is_none());
     }
 }

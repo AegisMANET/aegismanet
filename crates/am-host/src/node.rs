@@ -838,11 +838,9 @@ impl Node {
             area: None,
         };
         if with_doc {
-            self.send_directory(
-                &crate::dirmsg::DirMessage::Document(Box::new(doc.clone())),
-                gateways(),
-                None,
-            );
+            for m in crate::dirmsg::document_messages(doc) {
+                self.send_directory(&m, gateways(), None);
+            }
         }
         let listed = e.listed && !e.forgotten;
         // Not before the signing key's certificate starts (at most a minute ahead).
@@ -953,6 +951,23 @@ impl Node {
                     .lock()
                     .expect("lock")
                     .document(*doc, util::now_ms() / 1000);
+                if let Some((r, doc)) = joined {
+                    self.take_registration(&r, &doc, &rec.source_node);
+                }
+            }
+            DirMessage::DocumentPart {
+                identity,
+                version,
+                index,
+                count,
+                bytes,
+            } if self.is_gateway() => {
+                let now_s = util::now_ms() / 1000;
+                let mut joiner = self.inner.joiner.lock().expect("lock");
+                let joined = joiner
+                    .part(identity, version, index, count, bytes, now_s)
+                    .and_then(|doc| joiner.document(doc, now_s));
+                drop(joiner);
                 if let Some((r, doc)) = joined {
                     self.take_registration(&r, &doc, &rec.source_node);
                 }
