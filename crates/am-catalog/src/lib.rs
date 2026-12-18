@@ -21,6 +21,7 @@ extern crate alloc;
 pub mod book;
 mod catalog;
 pub mod dir;
+pub mod diversity;
 mod endpoint;
 mod record;
 pub mod sync;

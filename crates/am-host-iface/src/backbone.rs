@@ -40,7 +40,12 @@
 //! the shared [`am_host::gateway::GatewayDirectory`].
 //!
 //! **Connections.** It keeps connections to the seeds, to the exits it chose, and to
-//! three more gateways from the catalog for sync. One it cannot reach is dialed by
+//! three more gateways from the catalog for sync: the nearest by key, which stays the
+//! same, and two chosen for spread over organisations and areas, which turn over every
+//! hour, so groups of gateways cannot keep reconciling only among themselves. After
+//! each sync round it sends a summary of the gateways its catalog holds; a connected
+//! gateway whose summary still differs after ten minutes is logged and shown on the
+//! status page as a possible split or withheld records. One it cannot reach is dialed by
 //! rendezvous (every 5 s for 30 s, then again after a minute), and a signed rendezvous
 //! request goes to every connected gateway, which passes it on to the target if it is
 //! connected to it. The target then dials back at the same time, which opens both IPv6
@@ -70,6 +75,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use am_backbone::{reach, Backbone, Config, Frame, Key, RendezvousRequest};
+use am_catalog::diversity::{Candidate, CrossCheck, Summary};
 use am_catalog::sync::Message;
 use am_catalog::{
     AddressBook, BookEntry, Catalog, DirBody, DirRecord, Egress, Endpoint, Listing, Minutes,
@@ -87,6 +93,7 @@ use am_host::{Driver, LinkId};
 use am_types::Protection;
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use tokio::sync::mpsc;
 
 const fn default_port() -> u16 {
@@ -259,8 +266,15 @@ const REQUEST_SECS: u64 = 120;
 const RECHECK: Duration = Duration::from_secs(30 * 60);
 /// How often the catalog is reconciled with each connected gateway.
 const SYNC_EVERY: Duration = Duration::from_secs(60);
-/// Gateways from the catalog kept connected for sync, besides seeds and exits.
+/// Gateways from the catalog kept connected for sync, besides seeds and exits: one
+/// stable neighbour and the rest chosen for spread (see [`am_catalog::diversity`]).
 const SYNC_PEERS: usize = 3;
+/// How often the spread part of the sync peers turns over.
+const SYNC_EPOCH_SECS: u64 = 3600;
+/// How long a connected gateway's catalog may differ from ours before it is reported.
+const MISMATCH_GRACE: Minutes = 10;
+/// Peers whose catalog summaries are remembered.
+const CROSS_CHECK_PEERS: usize = 64;
 /// Gateways from the address book dialed per round, at most.
 const REDIAL_PER_ROUND: usize = 4;
 /// How often the address book is saved.
@@ -286,6 +300,9 @@ const SYNC_RECORD: u8 = 2;
 /// not know these kinds ignore them.
 const DIR_MESSAGE: u8 = 3;
 const DIR_RECORD: u8 = 4;
+/// A catalog summary ([`am_catalog::diversity::Summary`]) sent after each sync round,
+/// for the cross-check.
+const SYNC_SUMMARY: u8 = 5;
 /// Days a published directory record lives after the person last signed in.
 const DIR_DAYS: u32 = am_host::directory::DIRECTORY_DAYS;
 
@@ -375,6 +392,10 @@ struct State {
     ticket_slot: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
     ticket_at: Option<tokio::time::Instant>,
     book_saved_at: Option<tokio::time::Instant>,
+    /// Connected gateways' catalog summaries, compared with ours.
+    cross: CrossCheck,
+    /// Mismatches already logged, so each is logged once.
+    mismatch_logged: BTreeSet<Key>,
 }
 
 impl State {
@@ -402,6 +423,11 @@ impl State {
         v
     }
 
+    /// Our catalog's summary.
+    fn summary(&self) -> Summary {
+        Summary::of(self.catalog.iter().map(|e| e.record.key))
+    }
+
     /// A gateway we deal with: a seed, in the catalog, or in the address book.
     fn known(&self, key: &Key) -> bool {
         *key != self.me
@@ -421,9 +447,9 @@ impl State {
         Ok(())
     }
 
-    /// Gateways to keep connected: seeds, chosen exits, and a few more for sync
-    /// (the catalog keys nearest ours by XOR, so the choice is stable and differs per
-    /// gateway).
+    /// Gateways to keep connected: seeds (the anchors), chosen exits, and a few more
+    /// for sync: the nearest by key, so one partner is stable, and others chosen for
+    /// spread over organisations and areas, turning over every hour.
     fn wanted(&self, exits: &[ExitView]) -> BTreeSet<Key> {
         let mut w: BTreeSet<Key> = self.seeds.iter().map(|(k, _)| *k).collect();
         for e in exits {
@@ -433,20 +459,20 @@ impl State {
                 }
             }
         }
-        let mut others: Vec<Key> = self
+        let others: Vec<Candidate> = self
             .catalog
             .iter()
-            .map(|e| e.record.key)
-            .filter(|k| *k != self.me && !w.contains(k))
+            .filter(|e| e.record.key != self.me && !w.contains(&e.record.key))
+            .map(|e| Candidate {
+                key: e.record.key,
+                org: e.org,
+                home: Some(e.record.home),
+            })
             .collect();
-        others.sort_by_key(|k| {
-            let mut d = [0u8; 32];
-            for (i, b) in d.iter_mut().enumerate() {
-                *b = k[i] ^ self.me[i];
-            }
-            d
-        });
-        w.extend(others.into_iter().take(SYNC_PEERS));
+        let epoch = u32::try_from(now_unix() / SYNC_EPOCH_SECS).unwrap_or_default();
+        w.extend(am_catalog::diversity::pick(
+            &self.me, &others, SYNC_PEERS, epoch,
+        ));
         w.remove(&self.me);
         w
     }
@@ -543,6 +569,8 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         ticket_slot,
         ticket_at: None,
         book_saved_at: None,
+        cross: CrossCheck::new(CROSS_CHECK_PEERS),
+        mismatch_logged: BTreeSet::new(),
     };
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     loop {
@@ -679,6 +707,12 @@ async fn sync_in(st: &mut State, ctx: &DriverContext, from: Key, b: &[u8]) {
                 let _ = st.bb.send(&from, &[], &Frame::Sync(f)).await;
             }
         }
+        SYNC_SUMMARY => {
+            if let Some(theirs) = Summary::decode(body) {
+                let ours = st.summary();
+                st.cross.note(from, theirs, &ours, now_min());
+            }
+        }
         DIR_RECORD if st.known(&from) => {
             if let Some(e) = check_dir_record(st, body, now_min()) {
                 ctx.directory.offer(e);
@@ -797,6 +831,10 @@ async fn sync_with(st: &mut State, ctx: &DriverContext, key: Key) {
     let mut f = vec![DIR_MESSAGE];
     f.extend_from_slice(&am_catalog::sync::start(&ctx.directory.shared_items()).encode());
     let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
+    // What we hold as of the previous round, for the peer's cross-check.
+    let mut f = vec![SYNC_SUMMARY];
+    f.extend_from_slice(&st.summary().encode());
+    let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
     st.synced_at.insert(key, tokio::time::Instant::now());
 }
 
@@ -884,6 +922,7 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
             send_request(st, &req).await;
         }
     }
+    cross_check(st, &connected, now);
     redial(st, &wanted, now);
     resolve_addresses(st, now);
     make_ticket(st, ctx, now);
@@ -892,6 +931,36 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
     publish_directory(st, ctx, serving.is_ok());
     share(st, ctx, now, exits, serving);
     report(st, ctx).await;
+}
+
+/// Compare connected gateways' catalogs with ours: forget ones that went away, clear
+/// ones that now match, and log each lasting difference once.
+fn cross_check(st: &mut State, candidates: &[Key], now: Minutes) {
+    for k in candidates {
+        if !st.bb.connected(k) {
+            st.cross.forget(k);
+            st.mismatch_logged.remove(k);
+        }
+    }
+    let ours = st.summary();
+    st.cross.ours_changed(&ours);
+    let now_mismatched: BTreeSet<Key> = st
+        .cross
+        .mismatches(now, MISMATCH_GRACE)
+        .map(|m| {
+            if !st.mismatch_logged.contains(&m.key) {
+                tracing::warn!(
+                    peer = %short(&m.key),
+                    theirs = m.theirs,
+                    ours = ours.count,
+                    minutes = m.minutes,
+                    "gateway catalog still differs from ours after reconciling"
+                );
+            }
+            m.key
+        })
+        .collect();
+    st.mismatch_logged = now_mismatched;
 }
 
 /// Dial a few gateways from the address book that are not otherwise wanted: mostly
@@ -1486,6 +1555,13 @@ async fn report(st: &mut State, ctx: &DriverContext) {
     if let Some(c) = &st.checked {
         detail.push_str("; ");
         detail.push_str(&describe(c.reach));
+    }
+    if !st.mismatch_logged.is_empty() {
+        let _ = write!(
+            detail,
+            "; catalog differs from {} connected gateway(s) after reconciling (possible split or withheld records)",
+            st.mismatch_logged.len()
+        );
     }
     let mut status = DriverStatus::new(DriverState::Running, detail);
     status.peers = st
