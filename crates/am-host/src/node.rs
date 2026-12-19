@@ -69,6 +69,21 @@ pub enum NodeEvent {
     },
     /// Profile, policy, forwarder or operator settings changed.
     Config,
+    /// A received message matched an alert rule (see [`crate::alerts`]).
+    Alert {
+        /// The rule's name.
+        rule: String,
+        /// What the client should do.
+        actions: Vec<crate::alerts::AlertAction>,
+        /// The message.
+        id: MessageId,
+        /// Its class.
+        class: crate::message::MessageClass,
+        /// Sender display name, if given (untrusted text).
+        sender_name: Option<String>,
+        /// The start of its text, on one line (untrusted text).
+        excerpt: String,
+    },
 }
 
 /// A driver instance as the operator sees it.
@@ -1414,6 +1429,27 @@ impl Node {
         &self.inner.state_dir
     }
 
+    /// Raise an alert for each rule a received message matches.
+    fn alert(&self, r: &MessageRecord) {
+        let events: Vec<NodeEvent> = {
+            let cfg = self.inner.cfg.read().expect("config lock");
+            cfg.alerts
+                .matching(r)
+                .map(|rule| NodeEvent::Alert {
+                    rule: rule.name.clone(),
+                    actions: rule.actions.clone(),
+                    id: r.id,
+                    class: r.message.class,
+                    sender_name: r.sender_name.clone(),
+                    excerpt: crate::alerts::excerpt(&r.message.body),
+                })
+                .collect()
+        };
+        for ev in events {
+            self.emit(ev);
+        }
+    }
+
     /// Subscribe to node events.
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<NodeEvent> {
@@ -1752,8 +1788,9 @@ impl Node {
                         Ok(true) => {
                             if let Some(r) = self.inner.store.get(&id) {
                                 self.emit(NodeEvent::Message {
-                                    record: Box::new(r),
+                                    record: Box::new(r.clone()),
                                 });
+                                self.alert(&r);
                             }
                         }
                         Ok(false) => {}

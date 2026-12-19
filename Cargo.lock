@@ -149,6 +149,7 @@ name = "am-host"
 version = "0.1.0"
 dependencies = [
  "am-crypto",
+ "am-geo",
  "am-identity",
  "am-trust",
  "am-types",

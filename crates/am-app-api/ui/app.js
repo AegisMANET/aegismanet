@@ -920,9 +920,44 @@ async function events() {
     let i; while ((i = buf.indexOf("\n\n")) >= 0) {
       const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
       const data = chunk.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).join("\n");
+      if (data && data.includes('"event":"alert"')) { try { onAlert(JSON.parse(data)); } catch {} }
       if (data && /"event":"(config|driver)"/.test(data)) { clearTimeout(savedTimer); savedTimer = setTimeout(refreshSaved, 300); }
       if (data) { const log = $("#log"); log.textContent = new Date().toLocaleTimeString() + " " + data + "\n" + log.textContent.slice(0, 20000); }
     }
+  }
+}
+
+// Alerts: a received message matched one of the node's alert rules. Sender and text come
+// from the mesh, so they are only ever set as text.
+let audioCtx = null;
+function beep() {
+  try {
+    audioCtx = audioCtx || new AudioContext();
+    const t = audioCtx.currentTime;
+    for (const [i, f] of [880, 660, 880].entries()) {
+      const o = audioCtx.createOscillator(); const g = audioCtx.createGain();
+      o.frequency.value = f; g.gain.setValueAtTime(0.2, t + i * 0.25); g.gain.setValueAtTime(0, t + i * 0.25 + 0.2);
+      o.connect(g).connect(audioCtx.destination); o.start(t + i * 0.25); o.stop(t + i * 0.25 + 0.2);
+    }
+  } catch {}
+}
+function onAlert(a) {
+  const acts = a.actions || [];
+  const who = a.sender_name ? a.sender_name + ": " : "";
+  if (acts.includes("sound")) beep();
+  if (acts.includes("notify") && "Notification" in window && Notification.permission === "granted") {
+    try { new Notification(a.rule + " (" + a.class + ")", { body: who + a.excerpt, tag: a.id }); } catch {}
+  }
+  if (acts.includes("banner")) {
+    const box = $("#alerts");
+    const ask = "Notification" in window && Notification.permission === "default" && acts.includes("notify")
+      ? el("button", { class: "act", on: { click: (e) => { Notification.requestPermission(); e.target.remove(); } } }, "Turn on notifications") : null;
+    const row = el("div", { class: "alert" },
+      el("div", {}, el("b", {}, a.rule), el("span", {}, who + a.excerpt)),
+      ...(ask ? [ask] : []),
+      el("button", { class: "act", on: { click: () => row.remove() } }, "Dismiss"));
+    box.prepend(row);
+    while (box.children.length > 5) box.lastChild.remove();
   }
 }
 

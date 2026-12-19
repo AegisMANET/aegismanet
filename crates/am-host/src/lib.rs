@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admins;
+pub mod alerts;
 pub mod auth;
 pub mod caps;
 pub mod config;
