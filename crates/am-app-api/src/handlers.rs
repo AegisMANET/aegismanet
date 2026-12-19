@@ -577,20 +577,30 @@ pub async fn recover_person(State(st): State<AppState>, Json(b): Json<RecoverBod
 pub struct PasswordChange {
     old: String,
     new: String,
+    /// Recovery card code, if the archive needs it.
+    #[serde(default)]
+    card: Option<String>,
 }
 
-/// The caller changes the password of the archive this node keeps for them.
+/// The caller changes the password of the archive this node keeps for them, and gets
+/// it back sealed under the new password (base64), to replace the file they carry.
 pub async fn change_password(
     State(st): State<AppState>,
     h: HeaderMap,
     Json(b): Json<PasswordChange>,
 ) -> R {
+    use base64::Engine as _;
     let p = principal(&st, &h)?;
     let node = st.node.clone();
-    tokio::task::spawn_blocking(move || node.change_password(&p, &b.old, &b.new))
-        .await
-        .map_err(|e| am_host::HostError::Refused(format!("password task: {e}")))??;
-    ok()
+    let (file_name, bytes) = tokio::task::spawn_blocking(move || {
+        node.change_password(&p, &b.old, &b.new, b.card.as_deref())
+    })
+    .await
+    .map_err(|e| am_host::HostError::Refused(format!("password task: {e}")))??;
+    Ok(Json(json!({
+        "file_name": file_name,
+        "archive": base64::engine::general_purpose::STANDARD.encode(&bytes),
+    })))
 }
 
 pub async fn config(State(st): State<AppState>, h: HeaderMap) -> Result<String, ApiError> {

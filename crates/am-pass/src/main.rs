@@ -1,4 +1,5 @@
-//! `am-pass`: print, list, revoke and check boarding passes. See the crate docs.
+//! `am-pass`: print, list, revoke and check boarding passes, and change an archive's
+//! password. See the crate docs.
 
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
@@ -64,6 +65,12 @@ enum Cmd {
         /// Revoke every pass.
         #[arg(long)]
         all: bool,
+    },
+    /// Change the archive's password. The archive is updated in place. Copies kept on
+    /// nodes, and passes printed with the old password, still open with the old one.
+    Passwd {
+        /// The person's .aegis archive.
+        archive: PathBuf,
     },
     /// Check a scanned pass and its password, as a node would at sign-in.
     Check {
@@ -223,6 +230,52 @@ fn run(cli: Cli) -> Result<(), String> {
                 "Revoked {n} pass{}. The change reaches others at the person's next sign-in.",
                 if n == 1 { "" } else { "es" }
             );
+            Ok(())
+        }
+        Cmd::Passwd { archive } => {
+            let mut o = open_archive(&archive)?;
+            let a = prompt("New archive password: ")?;
+            let b = prompt("Same password again: ")?;
+            if a != b {
+                return Err("the two passwords differ".into());
+            }
+            if a.as_bytes() == o.password.as_slice() {
+                return Err("that is the current password".into());
+            }
+            let handle = o.contents.identity.handle().clone();
+            let name = handle.as_str().split('-').next().unwrap_or_default();
+            if let Err(PassError::WeakPassword { hint }) =
+                am_pass::check_strength(&a, &[name, handle.as_str()])
+            {
+                return Err(format!(
+                    "that password is too easy to guess for an archive, which anyone holding \
+                     the file can try offline; choose a longer one{}",
+                    hint.map(|h| format!(" ({h})")).unwrap_or_default()
+                ));
+            }
+            o.password = a.into_bytes();
+            eprintln!("Sealing the archive (about a second)...");
+            write_back(&archive, &o.seal().map_err(|e| e.to_string())?)?;
+            println!("Password changed for {}.", archive.display());
+            println!(
+                "Other copies of this file, and copies kept on nodes, still open with the old \
+                 password: replace them, or change it on each node's Me page."
+            );
+            let t = now();
+            let live = pass::passes(&o.contents.identity)
+                .into_iter()
+                .filter(|c| c.not_after() >= t)
+                .count();
+            if live > 0 {
+                println!(
+                    "{live} pass{} printed earlier keep{} the password {} printed with. If the \
+                     old password leaked, print a new pass (it revokes the old ones) or run \
+                     `am-pass revoke --all`.",
+                    if live == 1 { "" } else { "es" },
+                    if live == 1 { "s" } else { "" },
+                    if live == 1 { "it was" } else { "they were" },
+                );
+            }
             Ok(())
         }
         Cmd::Check { text } => {

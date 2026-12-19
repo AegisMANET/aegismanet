@@ -275,4 +275,29 @@ mod tests {
             .check_device(signer.cert(), NOW + 1)
             .unwrap();
     }
+
+    #[test]
+    fn a_new_password_reseals_the_archive_and_keeps_its_passes() {
+        let (c, _) = Contents::create("ana.lopez", NOW).unwrap();
+        let bytes = archive::seal(&c, b"archive words here", false, KdfParams::LOW_MEMORY).unwrap();
+        let mut o = Opened::open(&bytes, b"archive words here", None).unwrap();
+        print(
+            &mut o,
+            "tulip-ferry-orbit-42",
+            None,
+            NOW,
+            60,
+            FAST,
+            Paper::A4,
+            None,
+        )
+        .unwrap();
+        let before = o.contents.identity.clone();
+        o.password = b"harbour-quince-lantern-9".to_vec();
+        let sealed = o.seal().unwrap();
+        assert!(Opened::open(&sealed, b"archive words here", None).is_err());
+        let back = Opened::open(&sealed, b"harbour-quince-lantern-9", None).unwrap();
+        assert_eq!(back.contents.identity, before);
+        assert_eq!(back.params, o.params);
+    }
 }
