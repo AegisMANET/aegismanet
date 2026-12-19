@@ -57,7 +57,9 @@
 //! neighbours, which carry it to other gateways. Beacons the router hears come back to
 //! the driver: their endpoints go in the address book, and one from a gateway that is
 //! not connected and sees a different set of gateways shows a split, so that gateway
-//! is dialed at once (at most every five minutes) and the status page counts it.
+//! is dialed at once, and again every five minutes until it is connected or in the
+//! catalog (the internet between the parts may still be cut), and the status page
+//! counts it.
 //!
 //! **Reachability.** Once a gateway is connected, the driver asks it to dial back each
 //! of this node's addresses, and publishes only those that answered, with the
@@ -299,7 +301,9 @@ const BOOK_FILE: &str = "backbone-book.json";
 const TOFU_FILE: &str = "backbone-tofu.json";
 /// How often the backbone beacon is made again.
 const BEACON_EVERY: Duration = Duration::from_secs(10 * 60);
-/// A gateway found split off by a radio beacon is dialed at most this often.
+/// A gateway found split off by a radio beacon is dialed at most this often, until it
+/// is connected or in the catalog, or its beacon is older than
+/// `am_catalog::beacon::MAX_BEACON_AGE`.
 const HEAL_RETRY: Duration = Duration::from_secs(5 * 60);
 /// How often the ticket is made again.
 const TICKET_EVERY: Duration = Duration::from_secs(60);
@@ -417,8 +421,9 @@ struct State {
     /// Put endpoints in the beacon.
     beacon_endpoints: bool,
     beacon_at: Option<tokio::time::Instant>,
-    /// Gateways dialed because a radio beacon showed a split, and when.
-    healing: HashMap<Key, tokio::time::Instant>,
+    /// Gateways a radio beacon showed on another part of the backbone: when they were
+    /// last dialed, and when their newest such beacon was made.
+    healing: HashMap<Key, (tokio::time::Instant, Minutes)>,
     /// Beacons taken from the radio, and splits they showed, since start.
     beacons_heard: u64,
     splits_seen: u64,
@@ -1241,14 +1246,12 @@ fn make_beacon(st: &mut State, ctx: &DriverContext, serving: bool, now: Minutes)
 
 /// Take the beacons the router heard on radio. Each one's endpoints go in the address
 /// book; one from a gateway we are not connected to, with a different view of the
-/// backbone, shows a split, and that gateway is dialed at once.
+/// backbone, shows a split, and that gateway is dialed at once, then again every
+/// [`HEAL_RETRY`] while the split lasts (the internet between the parts may still be
+/// cut, and the next beacon may be long in coming).
 async fn take_beacons(st: &mut State, ctx: &DriverContext, now: Minutes) {
     let heard = std::mem::take(&mut ctx.gateway.lock().expect("lock").beacons_in);
-    if heard.is_empty() {
-        return;
-    }
     let ours = st.summary();
-    st.healing.retain(|_, t| t.elapsed() < HEAL_RETRY);
     for bytes in heard {
         let Ok(b) = am_catalog::beacon::Beacon::decode(&bytes) else {
             continue;
@@ -1261,20 +1264,52 @@ async fn take_beacons(st: &mut State, ctx: &DriverContext, now: Minutes) {
         }
         st.beacons_heard += 1;
         st.book.learn(b.key, b.endpoints.clone(), now);
-        if !b.shows_split(&ours, st.bb.connected(&b.key)) || st.healing.contains_key(&b.key) {
+        if !b.shows_split(&ours, st.bb.connected(&b.key)) {
             continue;
         }
-        st.splits_seen += 1;
-        st.healing.insert(b.key, tokio::time::Instant::now());
-        tracing::warn!(
-            gateway = %short(&b.key),
-            theirs = b.summary.count,
-            ours = ours.count,
-            minutes_old = now.saturating_sub(b.issued),
-            "a gateway heard over radio sees a different backbone; dialing it"
-        );
-        start_rendezvous(st, b.key, true);
-        let req = st.bb.rendezvous_request(b.key, now_unix(), REQUEST_SECS);
+        match st.healing.get_mut(&b.key) {
+            Some(h) => h.1 = h.1.max(b.issued),
+            None => {
+                st.splits_seen += 1;
+                tracing::warn!(
+                    gateway = %short(&b.key),
+                    theirs = b.summary.count,
+                    ours = ours.count,
+                    minutes_old = now.saturating_sub(b.issued),
+                    "a gateway heard over radio sees a different backbone; dialing it"
+                );
+                let long_ago = tokio::time::Instant::now()
+                    .checked_sub(HEAL_RETRY)
+                    .unwrap_or_else(tokio::time::Instant::now);
+                st.healing.insert(b.key, (long_ago, b.issued));
+            }
+        }
+    }
+    let healed: Vec<Key> = st
+        .healing
+        .iter()
+        .filter(|(k, (_, issued))| {
+            st.bb.connected(k)
+                || st.catalog.get(k).is_some()
+                || now.saturating_sub(*issued) > am_catalog::beacon::MAX_BEACON_AGE
+        })
+        .map(|(k, _)| *k)
+        .collect();
+    for k in healed {
+        st.healing.remove(&k);
+    }
+    let due: Vec<Key> = st
+        .healing
+        .iter()
+        .filter(|(_, (tried, _))| tried.elapsed() >= HEAL_RETRY)
+        .map(|(k, _)| *k)
+        .collect();
+    for key in due {
+        if let Some(h) = st.healing.get_mut(&key) {
+            h.0 = tokio::time::Instant::now();
+        }
+        start_rendezvous(st, key, true);
+        let req = st.bb.rendezvous_request(key, now_unix(), REQUEST_SECS);
         send_request(st, &req).await;
     }
 }
