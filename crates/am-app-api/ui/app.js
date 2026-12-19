@@ -469,16 +469,29 @@ function passwordForm() {
   const old = el("input", { type: "password", size: 24, placeholder: "current password", autocomplete: "current-password", "aria-label": "Current password" });
   const pw = el("input", { type: "password", size: 24, placeholder: "new password (8+ characters)", autocomplete: "new-password", "aria-label": "New password" });
   const pw2 = el("input", { type: "password", size: 20, placeholder: "new password again", autocomplete: "new-password", "aria-label": "New password again" });
+  const card = el("input", { size: 22, placeholder: "recovery code, if needed", autocomplete: "off", "aria-label": "Recovery code for the password change" });
+  const out = el("div", { role: "status" });
   const go = el("button", { class: "act", on: { click: async () => {
     if (pw.value !== pw2.value) { showErr("The two new passwords differ."); return; }
+    const body = { old: old.value, new: pw.value };
+    if (card.value.trim()) body.card = card.value.trim();
     go.disabled = true;
-    try { await api("POST", "/persons/me/password", { old: old.value, new: pw.value }); }
+    let r;
+    try { r = await api("POST", "/persons/me/password", body); }
     catch { return; } finally { go.disabled = false; }
-    old.value = pw.value = pw2.value = ""; showOk("Password changed for the archive kept here");
-  } } }, "Change password");
+    old.value = pw.value = pw2.value = card.value = "";
+    const save = () => download(r.file_name, r.archive);
+    save();
+    showOk("Password changed for the archive kept here");
+    out.replaceChildren(el("p", {}, "Your archive with the new password, " + r.file_name + ", has downloaded ",
+      el("button", { class: "act", on: { click: save } }, "Download again"),
+      ". Replace every copy of your old file with it: the old file still opens with the old password. " +
+      "Other nodes that keep a copy of your archive keep the old password until you change it there too. " +
+      "A boarding pass printed with your old password still opens with it: if that password leaked, print a new pass, which revokes the old one."));
+  } } }, "Change password and download");
   return el("fieldset", {}, el("legend", {}, "Password"),
-    el("p", { class: "muted" }, "Changes the password of the copy of your archive kept on this node. The file you carry keeps its own password."),
-    el("p", {}, old, " ", pw, " ", pw2), go);
+    el("p", { class: "muted" }, "Changes the password of the copy of your archive kept on this node, then downloads it with the new password, so you can replace the file you carry."),
+    el("p", {}, old, " ", pw, " ", pw2), el("p", {}, card), go, out);
 }
 
 // Download the archive this node keeps for the signed-in person (still locked by their

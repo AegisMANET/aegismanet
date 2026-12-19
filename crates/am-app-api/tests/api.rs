@@ -694,6 +694,23 @@ async fn everyone_is_a_person_and_admin_rights_are_local() {
     )
     .await;
     assert_eq!(c, 200, "{out}");
+    // The archive comes back under the new password, to replace the file carried.
+    let changed = json(&out);
+    assert!(changed["file_name"].as_str().unwrap().starts_with("admin-"));
+    let file = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(changed["archive"].as_str().unwrap())
+            .unwrap()
+    };
+    let policy = am_host::am_identity::archive::ReadPolicy::default();
+    assert!(
+        am_host::am_identity::archive::open(&file, b"a new admin password", None, &policy).is_ok()
+    );
+    assert!(
+        am_host::am_identity::archive::open(&file, t.admin_password.as_bytes(), None, &policy)
+            .is_err()
+    );
     assert!(t.node.ensure_admin().unwrap().password.is_none());
     assert_eq!(by_name("admin", &t.admin_password).await.0, 401);
     let (c, out) = by_name("admin", "a new admin password").await;

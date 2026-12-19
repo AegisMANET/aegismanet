@@ -280,6 +280,15 @@ pub struct Recovered {
     pub archive: Vec<u8>,
 }
 
+/// A recovery code given with a request, if any.
+fn parse_card(card: Option<&str>) -> Result<Option<crate::am_identity::RecoveryCard>, HostError> {
+    card.map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(crate::am_identity::RecoveryCard::parse)
+        .transpose()
+        .map_err(|_| HostError::Refused("that recovery code does not read".into()))
+}
+
 fn am_identity_address(handle: &str) -> String {
     crate::am_identity::Handle::parse(handle).map_or_else(|_| handle.to_string(), |h| h.address())
 }
@@ -771,14 +780,23 @@ impl Node {
         })
     }
 
-    /// The signed-in person changes the password of the archive kept here. Blocks for
-    /// two key derivations: call it from a blocking task.
+    /// The signed-in person changes the password of the archive kept here, and gets the
+    /// archive back sealed under the new password, to replace the file they carry (which
+    /// still opens with the old one). An archive that needs its recovery card keeps
+    /// needing it. Blocks for two key derivations: call it from a blocking task.
+    /// Returns a file name and the file.
     ///
     /// # Errors
     /// [`HostError::Unauthorized`] for a wrong current password, [`HostError::Refused`]
     /// when no archive is kept here, the new password is shorter than 8 characters, or
-    /// the archive also needs its recovery card.
-    pub fn change_password(&self, who: &Principal, old: &str, new: &str) -> Result<(), HostError> {
+    /// the archive also needs its recovery card and `card` is missing or does not read.
+    pub fn change_password(
+        &self,
+        who: &Principal,
+        old: &str,
+        new: &str,
+        card: Option<&str>,
+    ) -> Result<(String, Vec<u8>), HostError> {
         use crate::am_identity::archive::{self, KdfParams, ReadPolicy};
         if who.person.is_none() {
             return Err(HostError::Unauthorized);
@@ -789,23 +807,39 @@ impl Node {
             ));
         }
         let (kept, bytes) = self.kept_copy(who)?;
-        let contents = archive::open(&bytes, old.as_bytes(), None, &ReadPolicy::default())
-            .map_err(|e| match e {
-                crate::am_identity::Error::ArchiveLocked => HostError::Unauthorized,
-                crate::am_identity::Error::CardRequired => HostError::Refused(
-                    "this archive also needs its recovery card: change the password in the app"
-                        .into(),
-                ),
-                other => HostError::Refused(format!("archive: {other}")),
-            })?;
-        let sealed = archive::seal(&contents, new.as_bytes(), false, KdfParams::default())
+        let card = parse_card(card)?;
+        let needs_card = archive::header_info(&bytes)
+            .map_err(|e| HostError::Refused(format!("archive: {e}")))?
+            .needs_card;
+        let contents = archive::open(
+            &bytes,
+            old.as_bytes(),
+            card.as_ref(),
+            &ReadPolicy::default(),
+        )
+        .map_err(|e| match e {
+            crate::am_identity::Error::ArchiveLocked => HostError::Unauthorized,
+            crate::am_identity::Error::CardRequired => {
+                HostError::Refused("this archive also needs its recovery code".into())
+            }
+            other => HostError::Refused(format!("archive: {other}")),
+        })?;
+        let sealed = archive::seal(&contents, new.as_bytes(), needs_card, KdfParams::default())
             .map_err(|e| HostError::Refused(format!("archive: {e}")))?;
         self.inner.vault.keep(kept.clone(), &sealed)?;
         if kept.node_admin {
             self.inner.vault.set_admin_password(None)?;
         }
         tracing::info!(person = %who.name, "archive password changed");
-        Ok(())
+        Ok((self.kept_file_name(&kept), sealed))
+    }
+
+    fn kept_file_name(&self, kept: &crate::vault::Kept) -> String {
+        if kept.node_admin {
+            format!("admin-{}.aegis", self.inner.node_id)
+        } else {
+            format!("{}.aegis", kept.handle)
+        }
     }
 
     /// The signed-in person (`token`) lists or unlists themself.
@@ -1322,12 +1356,7 @@ impl Node {
     ) -> Result<(String, Vec<u8>), HostError> {
         use crate::am_identity::archive::{self, ReadPolicy};
         let (kept, bytes) = self.kept_copy(who)?;
-        let card = card
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .map(crate::am_identity::RecoveryCard::parse)
-            .transpose()
-            .map_err(|_| HostError::Refused("that recovery code does not read".into()))?;
+        let card = parse_card(card)?;
         let _ = archive::open(
             &bytes,
             password.as_bytes(),
@@ -1342,13 +1371,8 @@ impl Node {
             }
             other => HostError::Refused(format!("archive: {other}")),
         })?;
-        let name = if kept.node_admin {
-            format!("admin-{}", self.inner.node_id)
-        } else {
-            kept.handle.clone()
-        };
         tracing::info!(person = %who.name, "kept archive downloaded");
-        Ok((format!("{name}.aegis"), bytes))
+        Ok((self.kept_file_name(&kept), bytes))
     }
 
     fn kept_copy(&self, who: &Principal) -> Result<(crate::vault::Kept, Vec<u8>), HostError> {
