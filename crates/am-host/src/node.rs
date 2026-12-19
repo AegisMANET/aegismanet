@@ -442,6 +442,21 @@ impl Node {
         }
         // The node's own admin is never in a directory.
         if !node_admin {
+            self.listing_after_sign_in(&signed, p, &doc, req.list_in_directory);
+        }
+        Ok(signed)
+    }
+
+    /// After a sign-in: record the person's listing choice and newest identity
+    /// document, and tell the gateways when either changed or was last sent a while ago.
+    fn listing_after_sign_in(
+        &self,
+        signed: &SignedIn,
+        p: &crate::persons::PersonRef,
+        doc: &crate::am_identity::IdentityDoc,
+        list_in_directory: bool,
+    ) {
+        {
             let hex = util::hex(&doc.encode());
             // Signing in again (a mail client every few hours) changes nothing and sends
             // nothing, unless the listing was last sent a while ago.
@@ -453,19 +468,66 @@ impl Node {
                 .find(|e| e.identity_id == p.identity_id)
                 .is_some_and(|e| {
                     !e.forgotten
-                        && e.listed == req.list_in_directory
+                        && e.listed == list_in_directory
                         && e.identity_doc == hex
                         && (util::now_ms() / 1000).saturating_sub(e.changed_s) < REREGISTER_S
                 });
             if unchanged {
                 self.inner.directory.touch(&p.identity_id);
             } else {
-                self.set_listed(p, req.list_in_directory);
+                self.set_listed(p, list_in_directory);
                 self.inner
                     .directory
                     .update(&p.identity_id, |e| e.identity_doc = hex);
                 self.register_session(&signed.token, p, true);
             }
+        }
+    }
+
+    /// The newest identity document this node holds for a person: from its directory,
+    /// or (on a gateway) one that came over the mesh.
+    fn known_doc(&self, identity_id: &str) -> Option<crate::am_identity::IdentityDoc> {
+        let from_dir = self
+            .inner
+            .directory
+            .local()
+            .into_iter()
+            .find(|e| e.identity_id == identity_id)
+            .and_then(|e| util::unhex_vec(&e.identity_doc))
+            .and_then(|b| crate::am_identity::IdentityDoc::decode(&b).ok());
+        let joined = util::unhex(identity_id)
+            .and_then(|id| self.inner.joiner.lock().expect("lock").doc(&id));
+        [from_dir, joined]
+            .into_iter()
+            .flatten()
+            .max_by_key(crate::am_identity::IdentityDoc::version)
+    }
+
+    /// Sign a person in with a boarding pass (its text, as scanned) and the pass's
+    /// password. The person's listing stays as it was. Blocks for the pass's key
+    /// derivation (about a second): call it from a blocking task.
+    ///
+    /// # Errors
+    /// See [`PersonSessions::sign_in_pass`].
+    pub fn sign_in_pass(&self, text: &str, password: &str) -> Result<SignedIn, HostError> {
+        let (signed, doc) = self.inner.persons.sign_in_pass(
+            text,
+            password.as_bytes(),
+            &|id| self.known_doc(id),
+            &|id| self.standing(id),
+        )?;
+        let Some(p) = &signed.principal.person else {
+            return Ok(signed);
+        };
+        if signed.principal.name != crate::vault::ADMIN_NAME {
+            let listed = self
+                .inner
+                .directory
+                .local()
+                .into_iter()
+                .find(|e| e.identity_id == p.identity_id && !e.forgotten)
+                .is_none_or(|e| e.listed);
+            self.listing_after_sign_in(&signed, p, &doc, listed);
         }
         Ok(signed)
     }

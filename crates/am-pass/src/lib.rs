@@ -9,6 +9,11 @@
 //! key. Printing a pass re-signs the person's identity document to list it (and to drop
 //! any earlier pass), so the program writes the `.aegis` archive back.
 //!
+//! The pass also carries the person's identity document, so a node that has never seen
+//! them signs them in offline: in the node's web page, scan it into the name field with
+//! a USB barcode scanner (or with the camera button where the browser allows it), then
+//! type the password.
+//!
 //! The page also carries four cut-off strips with only the person's address and its QR
 //! code, to give to family or a help desk.
 //!

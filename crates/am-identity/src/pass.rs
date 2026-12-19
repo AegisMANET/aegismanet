@@ -14,13 +14,21 @@
 //!
 //! ```text
 //! "AMP"           3 bytes magic
-//! version         u8 (1)
-//! handle          u8 length, UTF-8
+//! version         u8: 2
 //! kdf             Argon2id m (KiB, u32 BE), t (u32 BE), p (u8), 16-byte salt
-//! cert            the pass's device certificate (169 bytes, see DeviceCert::encode)
+//! document        u16 BE length, the identity document that lists the pass
+//! index           u8, the pass's certificate among the document's devices
 //! nonce           24 bytes
 //! sealed seed     XChaCha20-Poly1305 of the 32-byte device seed (48 bytes)
 //! ```
+//!
+//! Version 1 (the first release) had, after the version: the handle (u8 length, UTF-8),
+//! the kdf fields, the pass's device certificate (169 bytes) and then the nonce and
+//! sealed seed, with no document. It is still read.
+//!
+//! The identity document lets a node that has never seen the person sign them in and
+//! show who they are. A newer document the node holds that no longer lists the pass
+//! revokes it.
 //!
 //! - `seal key = BLAKE3-derive-key("aegis pass v1 seal", Argon2id(password, salt))`.
 //! - Everything before the sealed seed is the AEAD's associated data, so the handle,
@@ -43,7 +51,8 @@ use crate::keys::{DeviceKey, DeviceSigner};
 use crate::{Error, Minutes};
 
 const MAGIC: &[u8; 3] = b"AMP";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
+const VERSION_NO_DOC: u8 = 1;
 const CERT_LEN: usize = 169;
 const SEALED_LEN: usize = 32 + 16;
 
@@ -57,6 +66,7 @@ pub struct Pass {
     params: KdfParams,
     salt: [u8; 16],
     cert: DeviceCert,
+    doc: Option<IdentityDoc>,
     nonce: [u8; 24],
     sealed: [u8; SEALED_LEN],
 }
@@ -83,21 +93,27 @@ fn seal_key(
 }
 
 impl Pass {
-    /// Seal `device` (certified by `cert`) under `password`.
+    /// Seal `device` (certified by `cert`) under `password`, with the identity document
+    /// `doc` that lists it.
     ///
     /// # Errors
-    /// [`Error::WrongIdentity`] if `cert` is not for `device` or is not a pass
-    /// certificate, [`Error::WeakParameters`] if Argon2 rejects `params`.
+    /// [`Error::WrongIdentity`] if `cert` is not for `device`, is not a pass
+    /// certificate, or is not listed in `doc`; [`Error::WeakParameters`] if Argon2
+    /// rejects `params`.
     pub fn seal(
         device: &DeviceKey,
         cert: DeviceCert,
-        handle: Handle,
+        doc: IdentityDoc,
         password: &[u8],
         params: KdfParams,
     ) -> Result<Self, Error> {
-        if cert.device() != &device.public() || !cert.flags().contains(DeviceFlags::PAPER_PASS) {
+        if cert.device() != &device.public()
+            || !cert.flags().contains(DeviceFlags::PAPER_PASS)
+            || !doc.devices().contains(&cert)
+        {
             return Err(Error::WrongIdentity);
         }
+        let handle = doc.handle().clone();
         let mut salt = [0u8; 16];
         let mut nonce = [0u8; 24];
         random(&mut salt);
@@ -107,6 +123,7 @@ impl Pass {
             params,
             salt,
             cert,
+            doc: Some(doc),
             nonce,
             sealed: [0; SEALED_LEN],
         };
@@ -126,22 +143,45 @@ impl Pass {
 
     /// Everything before the sealed seed: the associated data.
     fn header(&self) -> Vec<u8> {
-        let h = self.handle.as_str().as_bytes();
-        let mut v = Vec::with_capacity(4 + 1 + h.len() + 9 + 16 + CERT_LEN + 24);
+        let mut v = Vec::with_capacity(1_200);
         v.extend_from_slice(MAGIC);
-        v.push(VERSION);
-        v.push(h.len() as u8);
-        v.extend_from_slice(h);
-        v.extend_from_slice(&self.params.m_kib.to_be_bytes());
-        v.extend_from_slice(&self.params.t.to_be_bytes());
-        v.push(self.params.p);
-        v.extend_from_slice(&self.salt);
-        v.extend_from_slice(&self.cert.encode());
+        match &self.doc {
+            // Version 2: the handle and certificate are in the document.
+            Some(doc) => {
+                let d = doc.encode();
+                let idx = doc
+                    .devices()
+                    .iter()
+                    .position(|c| c == &self.cert)
+                    .unwrap_or(usize::MAX);
+                v.push(VERSION);
+                self.kdf(&mut v);
+                v.extend_from_slice(&u16::try_from(d.len()).unwrap_or(0).to_be_bytes());
+                v.extend_from_slice(&d);
+                v.push(u8::try_from(idx).unwrap_or(u8::MAX));
+            }
+            None => {
+                let h = self.handle.as_str().as_bytes();
+                v.push(VERSION_NO_DOC);
+                v.push(h.len() as u8);
+                v.extend_from_slice(h);
+                self.kdf(&mut v);
+                v.extend_from_slice(&self.cert.encode());
+            }
+        }
         v.extend_from_slice(&self.nonce);
         v
     }
 
-    /// The pass as bytes (about 300).
+    fn kdf(&self, v: &mut Vec<u8>) {
+        v.extend_from_slice(&self.params.m_kib.to_be_bytes());
+        v.extend_from_slice(&self.params.t.to_be_bytes());
+        v.push(self.params.p);
+        v.extend_from_slice(&self.salt);
+    }
+
+    /// The pass as bytes: about 125 plus the identity document (about 150, plus 137
+    /// per device).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut v = self.header();
@@ -156,44 +196,70 @@ impl Pass {
     /// [`Error::BadSignature`], or [`Error::WrongIdentity`] if the certificate is not a
     /// pass certificate.
     pub fn decode(b: &[u8]) -> Result<Self, Error> {
-        if b.len() < 5 || &b[..3] != MAGIC {
+        if b.len() < 4 || &b[..3] != MAGIC {
             return Err(Error::Malformed);
         }
-        if b[3] != VERSION {
-            return Err(Error::UnsupportedVersion);
-        }
-        let hl = usize::from(b[4]);
-        let rest = b.get(5..).ok_or(Error::Malformed)?;
-        if rest.len() != hl + 9 + 16 + CERT_LEN + 24 + SEALED_LEN {
-            return Err(Error::Malformed);
-        }
-        let handle_text = core::str::from_utf8(&rest[..hl]).map_err(|_| Error::Malformed)?;
-        let handle = Handle::parse(handle_text)?;
-        if handle.as_str() != handle_text {
-            return Err(Error::Malformed);
-        }
-        let r = &rest[hl..];
-        let u = |i: usize| u32::from_be_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
+        let with_doc = match b[3] {
+            VERSION => true,
+            VERSION_NO_DOC => false,
+            _ => return Err(Error::UnsupportedVersion),
+        };
+        let mut r = &b[4..];
+        let mut take = |n: usize| -> Result<&[u8], Error> {
+            if r.len() < n {
+                return Err(Error::Malformed);
+            }
+            let (a, rest) = r.split_at(n);
+            r = rest;
+            Ok(a)
+        };
+        let handle = if with_doc {
+            None
+        } else {
+            let hl = usize::from(take(1)?[0]);
+            let text = core::str::from_utf8(take(hl)?).map_err(|_| Error::Malformed)?;
+            let handle = Handle::parse(text)?;
+            if handle.as_str() != text {
+                return Err(Error::Malformed);
+            }
+            Some(handle)
+        };
+        let k = take(9)?;
+        let u = |i: usize| u32::from_be_bytes([k[i], k[i + 1], k[i + 2], k[i + 3]]);
         let params = KdfParams {
             m_kib: u(0),
             t: u(4),
-            p: r[8],
+            p: k[8],
         };
         let mut salt = [0u8; 16];
-        salt.copy_from_slice(&r[9..25]);
-        let cert = DeviceCert::decode(&r[25..25 + CERT_LEN])?;
+        salt.copy_from_slice(take(16)?);
+        let (handle, cert, doc) = match handle {
+            Some(handle) => (handle, DeviceCert::decode(take(CERT_LEN)?)?, None),
+            None => {
+                let n = take(2)?;
+                let n = usize::from(u16::from_be_bytes([n[0], n[1]]));
+                let doc = IdentityDoc::decode(take(n)?)?;
+                let idx = usize::from(take(1)?[0]);
+                let cert = doc.devices().get(idx).ok_or(Error::Malformed)?.clone();
+                (doc.handle().clone(), cert, Some(doc))
+            }
+        };
         if !cert.flags().contains(DeviceFlags::PAPER_PASS) {
             return Err(Error::WrongIdentity);
         }
         let mut nonce = [0u8; 24];
-        nonce.copy_from_slice(&r[25 + CERT_LEN..49 + CERT_LEN]);
+        nonce.copy_from_slice(take(24)?);
         let mut sealed = [0u8; SEALED_LEN];
-        sealed.copy_from_slice(&r[49 + CERT_LEN..]);
+        sealed.copy_from_slice(take(SEALED_LEN)?);
+        if !r.is_empty() {
+            return Err(Error::Malformed);
+        }
         Ok(Self {
             handle,
             params,
             salt,
             cert,
+            doc,
             nonce,
             sealed,
         })
@@ -280,6 +346,34 @@ impl Pass {
         &self.cert
     }
 
+    /// The identity document printed with the pass, which lists it (none in passes of
+    /// format version 1). Its signature was checked when the pass was read.
+    #[must_use]
+    pub fn doc(&self) -> Option<&IdentityDoc> {
+        self.doc.as_ref()
+    }
+
+    /// Whether this pass may sign its holder in at `now`, given the newest identity
+    /// document the node holds for the person, if any. Returns the newer of that and the
+    /// pass's own document.
+    ///
+    /// # Errors
+    /// [`Error::Expired`] or [`Error::NotYetValid`]; [`Error::Revoked`] when a newer
+    /// document does not list the pass; [`Error::Frozen`] for an identity with a
+    /// successor; [`Error::UnknownDevice`] for a version 1 pass when the node holds no
+    /// document.
+    pub fn check(&self, known: Option<&IdentityDoc>, now: Minutes) -> Result<IdentityDoc, Error> {
+        let known = known.filter(|d| d.root() == self.cert.root());
+        let doc = match (self.doc.as_ref(), known) {
+            (Some(a), Some(b)) if b.version() > a.version() => b,
+            (Some(a), _) => a,
+            (None, Some(b)) => b,
+            (None, None) => return Err(Error::UnknownDevice),
+        };
+        doc.check_device(&self.cert, now)?;
+        Ok(doc.clone())
+    }
+
     /// The pass id, as printed and as `am-pass revoke` takes it.
     #[must_use]
     pub fn id(&self) -> String {
@@ -314,23 +408,30 @@ pub fn passes(doc: &IdentityDoc) -> Vec<&DeviceCert> {
         .collect()
 }
 
-/// Re-sign the person's identity document with `devices`, one version up, issued no
+/// The person's identity document re-signed with `devices`, one version up, issued no
 /// earlier than the current document.
-fn resign(contents: &mut Contents, now: Minutes, devices: Vec<DeviceCert>) -> Result<(), Error> {
+fn next_doc(
+    contents: &Contents,
+    now: Minutes,
+    devices: Vec<DeviceCert>,
+) -> Result<IdentityDoc, Error> {
     let doc = &contents.identity;
     if doc.successor().is_some() {
         return Err(Error::Frozen);
     }
-    let issued = now.max(doc.issued());
-    contents.identity = IdentityDoc::sign(
+    IdentityDoc::sign(
         &contents.root,
         doc.handle().clone(),
         doc.version() + 1,
-        issued,
+        now.max(doc.issued()),
         devices,
         contents.archive_key.public(),
         None,
-    )?;
+    )
+}
+
+fn resign(contents: &mut Contents, now: Minutes, devices: Vec<DeviceCert>) -> Result<(), Error> {
+    contents.identity = next_doc(contents, now, devices)?;
     Ok(())
 }
 
@@ -367,14 +468,9 @@ pub fn issue(
         .cloned()
         .collect();
     devices.push(cert.clone());
-    let pass = Pass::seal(
-        &device,
-        cert,
-        contents.identity.handle().clone(),
-        password,
-        params,
-    )?;
-    resign(contents, now, devices)?;
+    let doc = next_doc(contents, now, devices)?;
+    let pass = Pass::seal(&device, cert, doc.clone(), password, params)?;
+    contents.identity = doc;
     Ok(pass)
 }
 
@@ -512,7 +608,9 @@ mod tests {
 
         let text = pass.to_text();
         assert!(Pass::is_pass_text(&text));
-        assert!(text.len() < 600, "{}", text.len());
+        // A pass and a document with one device: about 1,000 characters.
+        assert!(text.len() < 1_100, "{}", text.len());
+        assert_eq!(pass.doc(), Some(&c.identity));
         assert!(text[TEXT_PREFIX.len()..].bytes().all(|b| B45.contains(&b)));
         let back = Pass::from_text(&format!("  {}\n", text.to_lowercase())).unwrap();
         assert_eq!(back, pass);
@@ -636,8 +734,98 @@ mod tests {
         let k = DeviceKey::from_seed(&[5; 32]);
         let phone = c.root.certify_device(&k, NOW, NOW + 60, DeviceFlags::PHONE);
         assert_eq!(
-            Pass::seal(&k, phone, c.identity.handle().clone(), b"pw", FAST).unwrap_err(),
+            Pass::seal(&k, phone, c.identity.clone(), b"pw", FAST).unwrap_err(),
             Error::WrongIdentity
         );
+    }
+
+    #[test]
+    fn a_pass_without_a_document_cannot_be_forged_one() {
+        let (mut c, _) = Contents::create("ana.lopez", NOW).unwrap();
+        let pass = issue(&mut c, b"pw", NOW, 1_000, FAST).unwrap();
+        // Another identity's document can't be slipped into the pass.
+        let (other, _) = Contents::create("ana.lopez", NOW).unwrap();
+        let k = DeviceKey::from_seed(&[5; 32]);
+        let cert = c
+            .root
+            .certify_device(&k, NOW, NOW + 60, DeviceFlags::PAPER_PASS);
+        assert_eq!(
+            Pass::seal(&k, cert, other.identity.clone(), b"pw", FAST).unwrap_err(),
+            Error::WrongIdentity
+        );
+        // Dropping the document from a sealed pass breaks the seal.
+        let mut cut = pass.clone();
+        cut.doc = None;
+        assert_eq!(
+            Pass::decode(&cut.encode())
+                .unwrap()
+                .open(b"pw", &LAX)
+                .unwrap_err(),
+            Error::ArchiveLocked
+        );
+        // A genuine version 1 pass (sealed without a document) still reads, and needs
+        // a document the node holds.
+        let k = DeviceKey::from_seed(&[6; 32]);
+        let cert = c
+            .root
+            .certify_device(&k, NOW, NOW + 60, DeviceFlags::PAPER_PASS);
+        let mut devices = c.identity.devices().to_vec();
+        devices.push(cert.clone());
+        resign(&mut c, NOW, devices).unwrap();
+        let mut v1 = Pass {
+            handle: c.identity.handle().clone(),
+            params: FAST,
+            salt: [1; 16],
+            cert,
+            doc: None,
+            nonce: [2; 24],
+            sealed: [0; SEALED_LEN],
+        };
+        let key = seal_key(b"pw", &v1.salt, FAST).unwrap();
+        let ct = XChaCha20Poly1305::new(&(*key).into())
+            .encrypt(
+                &XNonce::from(v1.nonce),
+                Payload {
+                    msg: k.seed().as_ref(),
+                    aad: &v1.header(),
+                },
+            )
+            .unwrap();
+        v1.sealed.copy_from_slice(&ct);
+        assert_eq!(v1.encode()[3], VERSION_NO_DOC);
+        let back = Pass::decode(&v1.encode()).unwrap();
+        assert_eq!(back.doc(), None);
+        back.open(b"pw", &LAX).unwrap();
+        assert_eq!(back.check(None, NOW + 1), Err(Error::UnknownDevice));
+        assert_eq!(back.check(Some(&c.identity), NOW + 1).unwrap(), c.identity);
+    }
+
+    #[test]
+    fn check_uses_the_newest_document() {
+        let (mut c, _) = Contents::create("ana.lopez", NOW).unwrap();
+        let pass = issue(&mut c, b"pw", NOW, 1_000, FAST).unwrap();
+        let printed = c.identity.clone();
+        assert_eq!(pass.check(None, NOW + 1).unwrap(), printed);
+        assert_eq!(pass.check(None, NOW + 2_000), Err(Error::Expired));
+        // An older document the node holds does not override the printed one.
+        let (someone, _) = Contents::create("bob", NOW).unwrap();
+        assert_eq!(
+            pass.check(Some(&someone.identity), NOW + 1).unwrap(),
+            printed
+        );
+        // A newer document that still lists the pass is used.
+        let phone = c.root.certify_device(
+            &DeviceKey::from_seed(&[8; 32]),
+            NOW,
+            NOW + 9_000,
+            DeviceFlags::PHONE,
+        );
+        let mut devices = printed.devices().to_vec();
+        devices.push(phone);
+        resign(&mut c, NOW + 3, devices).unwrap();
+        assert_eq!(pass.check(Some(&c.identity), NOW + 4).unwrap(), c.identity);
+        // Revoked by a newer document.
+        revoke(&mut c, NOW + 5, None).unwrap();
+        assert_eq!(pass.check(Some(&c.identity), NOW + 6), Err(Error::Revoked));
     }
 }

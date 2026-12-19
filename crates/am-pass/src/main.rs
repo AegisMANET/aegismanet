@@ -214,6 +214,13 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("Handle       {}", p.handle().address());
             println!("Fingerprint  {}", fingerprint(&c.identity_id()));
             println!("Pass id      {}", p.id());
+            if let Some(d) = p.doc() {
+                println!(
+                    "Document     version {}, {} devices",
+                    d.version(),
+                    d.devices().len()
+                );
+            }
             println!(
                 "Valid        {} to {}",
                 am_pass::sheet::date(c.not_before()),
