@@ -52,6 +52,9 @@ const K_BUNDLE: u8 = 3;
 const K_ACK: u8 = 4;
 const K_FRAG: u8 = 5;
 const K_NAME: u8 = 6;
+const K_BEACON: u8 = 7;
+/// Longest backbone beacon carried, in bytes.
+pub const BEACON_MAX_BYTES: usize = 320;
 
 const BUNDLE_CONTEXT: &[u8] = b"aegismanet bundle v1";
 const BUNDLE_CONTEXT_V2: &[u8] = b"aegismanet bundle v2";
@@ -111,6 +114,9 @@ pub enum Body {
     },
     /// The sender's display name, signed with its node key.
     Name(WireName),
+    /// A gateway's backbone beacon (`am_catalog::beacon`), from the gateway itself or
+    /// carried by the sender. Opaque here; gateways verify it.
+    Beacon(Vec<u8>),
 }
 
 /// What a receiver did with a bundle.
@@ -186,7 +192,13 @@ pub struct WireHello {
     pub channels: Vec<u32>,
     /// Cancels the sender knows of.
     pub tombstones: Vec<WireTombstone>,
+    /// Tags of the backbone views whose beacons the sender carries (at most
+    /// [`HELLO_VIEWS`]), so that neighbours hand it only beacons of other views.
+    pub views: Vec<[u8; 4]>,
 }
+
+/// Most view tags in a hello.
+pub const HELLO_VIEWS: usize = 4;
 
 /// A node's signed display name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -510,6 +522,7 @@ impl Frame {
             Body::Ack { .. } => K_ACK,
             Body::Frag { .. } => K_FRAG,
             Body::Name(_) => K_NAME,
+            Body::Beacon(_) => K_BEACON,
         });
         w.extend_from_slice(&self.from);
         w.extend_from_slice(&self.to);
@@ -542,6 +555,13 @@ impl Frame {
                     w.extend_from_slice(&t.sig);
                 }
                 w.push(h.backbone_p);
+                if !h.views.is_empty() {
+                    let n = h.views.len().min(HELLO_VIEWS);
+                    w.push(u8::try_from(n).unwrap_or(0));
+                    for v in &h.views[..n] {
+                        w.extend_from_slice(v);
+                    }
+                }
             }
             Body::Bundle(b) => w.extend_from_slice(&b.encode()),
             Body::Ack { src, seq, status } => {
@@ -567,6 +587,7 @@ impl Frame {
                 w.extend_from_slice(bytes);
                 w.extend_from_slice(&n.sig);
             }
+            Body::Beacon(b) => w.extend_from_slice(&b[..b.len().min(BEACON_MAX_BYTES)]),
         }
         w
     }
@@ -605,6 +626,16 @@ impl Frame {
                     })
                     .collect::<Option<Vec<_>>>()?;
                 let backbone_p = if r.0.is_empty() { 0 } else { r.u8()? };
+                let mut views = Vec::new();
+                if !r.0.is_empty() {
+                    let n = usize::from(r.u8()?);
+                    if n > HELLO_VIEWS {
+                        return None;
+                    }
+                    for _ in 0..n {
+                        views.push(r.arr()?);
+                    }
+                }
                 Body::Hello(WireHello {
                     session,
                     refresh: flags & 1 != 0,
@@ -615,6 +646,7 @@ impl Frame {
                     gateway: flags & 32 != 0,
                     out_of_service: flags & 64 != 0,
                     backbone_p,
+                    views,
                     summary,
                     channels,
                     tombstones,
@@ -651,6 +683,14 @@ impl Frame {
                     name,
                     sig: r.arr()?,
                 })
+            }
+            K_BEACON => {
+                if r.0.is_empty() || r.0.len() > BEACON_MAX_BYTES {
+                    return None;
+                }
+                let b = r.0.to_vec();
+                r.0 = &[];
+                Body::Beacon(b)
             }
             _ => return None,
         };
@@ -876,6 +916,7 @@ mod tests {
                 gateway: true,
                 out_of_service: true,
                 backbone_p: 200,
+                views: vec![[1, 2, 3, 4], [5, 6, 7, 8]],
                 summary: vec![0xa5; 64],
                 channels: vec![1, 2, 3],
                 tombstones: vec![t],
@@ -883,6 +924,22 @@ mod tests {
             }),
         };
         assert_eq!(Frame::decode(&f.encode()), Some(f));
+    }
+
+    #[test]
+    fn beacon_round_trip() {
+        let f = Frame {
+            from: [1; 16],
+            to: [2; 16],
+            body: Body::Beacon(vec![9; 160]),
+        };
+        let e = f.encode();
+        assert_eq!(e.len(), HEADER + 160);
+        assert_eq!(Frame::decode(&e), Some(f));
+        let mut empty = e[..HEADER].to_vec();
+        assert_eq!(Frame::decode(&empty), None);
+        empty.extend_from_slice(&[0; BEACON_MAX_BYTES + 1]);
+        assert_eq!(Frame::decode(&empty), None);
     }
 
     #[test]

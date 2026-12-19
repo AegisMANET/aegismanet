@@ -51,6 +51,14 @@
 //! connected to it. The target then dials back at the same time, which opens both IPv6
 //! firewalls with no relay.
 //!
+//! **Radio beacons.** While serving, the driver signs a backbone beacon every ten
+//! minutes (`am_catalog::beacon`: its key, the summary of its catalog and, unless
+//! `beacon_endpoints = false`, two of its endpoints), and the router hands it to radio
+//! neighbours, which carry it to other gateways. Beacons the router hears come back to
+//! the driver: their endpoints go in the address book, and one from a gateway that is
+//! not connected and sees a different set of gateways shows a split, so that gateway
+//! is dialed at once (at most every five minutes) and the status page counts it.
+//!
 //! **Reachability.** Once a gateway is connected, the driver asks it to dial back each
 //! of this node's addresses, and publishes only those that answered, with the
 //! resulting reach byte.
@@ -167,6 +175,12 @@ pub struct BackboneConfig {
     /// address. Default: `port` + 1; 0: do not answer.
     #[serde(default)]
     pub ticket_port: Option<u16>,
+    /// Put up to two of this gateway's endpoints in the backbone beacon that radio
+    /// neighbours carry to other gateways. Off ("quiet"): the beacon still names the
+    /// gateway and its view of the backbone, and other gateways find its addresses in
+    /// the catalog or address book.
+    #[serde(default = "yes")]
+    pub beacon_endpoints: bool,
     /// Seed gateways.
     #[serde(default)]
     pub peers: Vec<PeerConfig>,
@@ -283,6 +297,10 @@ const SAVE_BOOK_EVERY: Duration = Duration::from_secs(5 * 60);
 const BOOK_FILE: &str = "backbone-book.json";
 /// Keys learned from peers configured by address, in the state directory.
 const TOFU_FILE: &str = "backbone-tofu.json";
+/// How often the backbone beacon is made again.
+const BEACON_EVERY: Duration = Duration::from_secs(10 * 60);
+/// A gateway found split off by a radio beacon is dialed at most this often.
+const HEAL_RETRY: Duration = Duration::from_secs(5 * 60);
 /// How often the ticket is made again.
 const TICKET_EVERY: Duration = Duration::from_secs(60);
 /// How long to wait for a ticket from an address.
@@ -396,6 +414,14 @@ struct State {
     cross: CrossCheck,
     /// Mismatches already logged, so each is logged once.
     mismatch_logged: BTreeSet<Key>,
+    /// Put endpoints in the beacon.
+    beacon_endpoints: bool,
+    beacon_at: Option<tokio::time::Instant>,
+    /// Gateways dialed because a radio beacon showed a split, and when.
+    healing: HashMap<Key, tokio::time::Instant>,
+    /// Beacons taken from the radio, and splits they showed, since start.
+    beacons_heard: u64,
+    splits_seen: u64,
 }
 
 impl State {
@@ -545,6 +571,11 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         bb,
         secret: ctx.node_secret.0,
         loopback: cfg.loopback_only,
+        beacon_endpoints: cfg.beacon_endpoints,
+        beacon_at: None,
+        healing: HashMap::new(),
+        beacons_heard: 0,
+        splits_seen: 0,
         seeds,
         catalog: Catalog::new(policy),
         seq: 0,
@@ -928,6 +959,8 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
     make_ticket(st, ctx, now);
     check_reach(st);
     let serving = publish(st, ctx, now);
+    make_beacon(st, ctx, serving.is_ok(), now);
+    take_beacons(st, ctx, now).await;
     publish_directory(st, ctx, serving.is_ok());
     share(st, ctx, now, exits, serving);
     report(st, ctx).await;
@@ -1164,6 +1197,86 @@ fn make_ticket(st: &mut State, ctx: &DriverContext, now: Minutes) {
     };
     *st.ticket_slot.lock().expect("lock") = Some(t.encode());
     ctx.gateway.lock().expect("lock").ticket = crate::gwticket::to_text(&t);
+}
+
+/// Sign this gateway's backbone beacon for radio neighbours to carry, while serving.
+fn make_beacon(st: &mut State, ctx: &DriverContext, serving: bool, now: Minutes) {
+    if !serving {
+        st.beacon_at = None;
+        ctx.gateway.lock().expect("lock").beacon.clear();
+        return;
+    }
+    if st.beacon_at.is_some_and(|t| t.elapsed() < BEACON_EVERY) {
+        return;
+    }
+    st.beacon_at = Some(tokio::time::Instant::now());
+    let endpoints: Vec<Vec<u8>> = if st.beacon_endpoints {
+        let checked = st.checked.clone().unwrap_or_default();
+        st.bb
+            .candidates()
+            .into_iter()
+            .filter(|e| match e {
+                Endpoint::Direct(a) => st.checked.is_none() || checked.answered.contains(a),
+                Endpoint::Relay(_) => true,
+            })
+            .map(|e| e.to_bytes())
+            .filter(|e| e.len() <= am_catalog::MAX_ENDPOINT_LEN)
+            .take(am_catalog::beacon::MAX_BEACON_ENDPOINTS)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let sk = SigningKey::from_bytes(&st.secret);
+    let Ok(b) = am_catalog::beacon::BeaconBody {
+        key: st.me,
+        issued: now,
+        summary: st.summary(),
+        endpoints,
+    }
+    .sign(|m| sk.sign(m).to_bytes()) else {
+        return;
+    };
+    ctx.gateway.lock().expect("lock").beacon = b.encode();
+}
+
+/// Take the beacons the router heard on radio. Each one's endpoints go in the address
+/// book; one from a gateway we are not connected to, with a different view of the
+/// backbone, shows a split, and that gateway is dialed at once.
+async fn take_beacons(st: &mut State, ctx: &DriverContext, now: Minutes) {
+    let heard = std::mem::take(&mut ctx.gateway.lock().expect("lock").beacons_in);
+    if heard.is_empty() {
+        return;
+    }
+    let ours = st.summary();
+    st.healing.retain(|_, t| t.elapsed() < HEAL_RETRY);
+    for bytes in heard {
+        let Ok(b) = am_catalog::beacon::Beacon::decode(&bytes) else {
+            continue;
+        };
+        if b.key == st.me
+            || b.issued > now.saturating_add(5)
+            || now.saturating_sub(b.issued) > am_catalog::beacon::MAX_BEACON_AGE
+        {
+            continue;
+        }
+        st.beacons_heard += 1;
+        st.book.learn(b.key, b.endpoints.clone(), now);
+        if !b.shows_split(&ours, st.bb.connected(&b.key)) || st.healing.contains_key(&b.key) {
+            continue;
+        }
+        st.splits_seen += 1;
+        st.healing.insert(b.key, tokio::time::Instant::now());
+        tracing::warn!(
+            gateway = %short(&b.key),
+            theirs = b.summary.count,
+            ours = ours.count,
+            minutes_old = now.saturating_sub(b.issued),
+            "a gateway heard over radio sees a different backbone; dialing it"
+        );
+        start_rendezvous(st, b.key, true);
+        let req = st.bb.rendezvous_request(b.key, now_unix(), REQUEST_SECS);
+        send_request(st, &req).await;
+    }
 }
 
 /// Answer ticket requests on `port`, over IPv6 and IPv4.
@@ -1555,6 +1668,13 @@ async fn report(st: &mut State, ctx: &DriverContext) {
     if let Some(c) = &st.checked {
         detail.push_str("; ");
         detail.push_str(&describe(c.reach));
+    }
+    if st.splits_seen > 0 {
+        let _ = write!(
+            detail,
+            "; {} radio beacon(s) heard, {} showed a gateway on another part of the backbone",
+            st.beacons_heard, st.splits_seen
+        );
     }
     if !st.mismatch_logged.is_empty() {
         let _ = write!(

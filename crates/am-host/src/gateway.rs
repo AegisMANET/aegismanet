@@ -75,6 +75,13 @@ pub struct GatewayState {
     /// Backbone driver: this gateway's ticket (`aegisgw1:...`), for other gateways to
     /// connect to it; empty until the driver has made one.
     pub ticket: String,
+    /// Backbone driver: this gateway's signed backbone beacon (`am_catalog::beacon`),
+    /// for the router to hand to radio neighbours; empty while not serving.
+    #[serde(skip)]
+    pub beacon: Vec<u8>,
+    /// Router: beacons from other gateways heard on radio, for the driver to take.
+    #[serde(skip)]
+    pub beacons_in: Vec<Vec<u8>>,
     /// Driver: gateways in the catalog.
     pub catalog: Vec<GatewayView>,
     /// Driver: exits per region, from the catalog.
