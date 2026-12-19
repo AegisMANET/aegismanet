@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+am-catalog = { workspace = true }
 am-geo = { workspace = true }
 am-host = { workspace = true }
 am-types = { workspace = true, features = ["std", "serde"] }
@@ -21,3 +22,4 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+ed25519-dalek = { workspace = true }

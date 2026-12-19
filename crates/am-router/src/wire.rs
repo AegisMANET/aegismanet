@@ -52,6 +52,9 @@ const K_BUNDLE: u8 = 3;
 const K_ACK: u8 = 4;
 const K_FRAG: u8 = 5;
 const K_NAME: u8 = 6;
+const K_BEACON: u8 = 7;
+/// Longest backbone beacon carried, in bytes.
+pub const BEACON_MAX_BYTES: usize = 320;
 
 const BUNDLE_CONTEXT: &[u8] = b"aegismanet bundle v1";
 const BUNDLE_CONTEXT_V2: &[u8] = b"aegismanet bundle v2";
@@ -111,6 +114,9 @@ pub enum Body {
     },
     /// The sender's display name, signed with its node key.
     Name(WireName),
+    /// A gateway's backbone beacon (`am_catalog::beacon`), from the gateway itself or
+    /// carried by the sender. Opaque here; gateways verify it.
+    Beacon(Vec<u8>),
 }
 
 /// What a receiver did with a bundle.
@@ -510,6 +516,7 @@ impl Frame {
             Body::Ack { .. } => K_ACK,
             Body::Frag { .. } => K_FRAG,
             Body::Name(_) => K_NAME,
+            Body::Beacon(_) => K_BEACON,
         });
         w.extend_from_slice(&self.from);
         w.extend_from_slice(&self.to);
@@ -567,6 +574,7 @@ impl Frame {
                 w.extend_from_slice(bytes);
                 w.extend_from_slice(&n.sig);
             }
+            Body::Beacon(b) => w.extend_from_slice(&b[..b.len().min(BEACON_MAX_BYTES)]),
         }
         w
     }
@@ -651,6 +659,14 @@ impl Frame {
                     name,
                     sig: r.arr()?,
                 })
+            }
+            K_BEACON => {
+                if r.0.is_empty() || r.0.len() > BEACON_MAX_BYTES {
+                    return None;
+                }
+                let b = r.0.to_vec();
+                r.0 = &[];
+                Body::Beacon(b)
             }
             _ => return None,
         };
@@ -883,6 +899,22 @@ mod tests {
             }),
         };
         assert_eq!(Frame::decode(&f.encode()), Some(f));
+    }
+
+    #[test]
+    fn beacon_round_trip() {
+        let f = Frame {
+            from: [1; 16],
+            to: [2; 16],
+            body: Body::Beacon(vec![9; 160]),
+        };
+        let e = f.encode();
+        assert_eq!(e.len(), HEADER + 160);
+        assert_eq!(Frame::decode(&e), Some(f));
+        let mut empty = e[..HEADER].to_vec();
+        assert_eq!(Frame::decode(&empty), None);
+        empty.extend_from_slice(&[0; BEACON_MAX_BYTES + 1]);
+        assert_eq!(Frame::decode(&empty), None);
     }
 
     #[test]

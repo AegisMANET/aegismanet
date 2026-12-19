@@ -18,6 +18,7 @@
 
 extern crate alloc;
 
+pub mod beacon;
 pub mod book;
 mod catalog;
 pub mod dir;

@@ -28,8 +28,23 @@
 //! shares, sent at every contact, for a label that the routing does not need. A
 //! neighbour heard only by radio is shown by its name if this node ever met it on
 //! another link, and by its node id otherwise.
+//!
+//! ## Backbone beacons
+//!
+//! The radio mesh carries news of backbone splits across cuts in the internet (see
+//! `am_catalog::beacon`). A serving gateway hands its signed beacon to every neighbour
+//! it meets, and every node keeps the newest beacons of up to [`BEACONS_CARRIED`]
+//! gateways and hands up to [`BEACONS_PER_MEETING`] of them to each serving gateway it
+//! meets. A gateway's router passes the beacons it receives to its backbone driver,
+//! which dials a gateway whose beacon shows a different view of the backbone. The same
+//! beacon goes to the same neighbour at most every [`BEACON_RESEND_MS`], so on a slow
+//! channel this is a frame of about 200 bytes per neighbour per half hour. Beacons do
+//! not go on leaf links or over the backbone itself. They are signed, not encrypted, so
+//! they may use amateur links.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+use am_catalog::beacon::{peek as peek_beacon, BeaconCache};
 use std::path::{Path, PathBuf};
 
 use am_crypto::NodeKey;
@@ -81,6 +96,14 @@ pub const NAMES: usize = 4096;
 const GATEWAY_FORGET_MS: u64 = 24 * 3_600_000;
 /// Most gateways remembered.
 const GATEWAYS_KEPT: usize = 64;
+/// Gateways whose newest backbone beacon a node carries.
+pub const BEACONS_CARRIED: usize = 8;
+/// Carried beacons handed to one serving gateway at a meeting.
+pub const BEACONS_PER_MEETING: usize = 3;
+/// The same gateway's beacon goes to the same neighbour at most this often.
+pub const BEACON_RESEND_MS: u64 = 30 * 60_000;
+/// Beacons waiting for this node's backbone driver, at most.
+const BEACONS_FOR_DRIVER: usize = 64;
 const FRAG_TTL_MS: u64 = 30_000;
 const UNKNOWN_TOMBSTONE_MS: u64 = 7 * 24 * 3_600_000;
 /// Most regions with exits (from the backbone driver's catalog).
@@ -229,6 +252,8 @@ struct Counters {
     expired_dropped: u64,
     cancels_sent: u64,
     bad_cancel_signatures: u64,
+    beacons_sent: u64,
+    beacons_kept: u64,
     frames_in: u64,
     frames_out: u64,
     bytes_in: u64,
@@ -269,6 +294,14 @@ pub struct Router {
     name: Option<crate::wire::WireName>,
     /// Names other nodes sent, by node.
     names: BTreeMap<NodeId, KnownName>,
+    /// Backbone beacons carried for gateways.
+    beacons: BeaconCache,
+    /// This gateway's own beacon, from the backbone driver, while serving.
+    own_beacon: Vec<u8>,
+    /// When each gateway's beacon last went to each neighbour.
+    beacon_sent: HashMap<(NodeId, [u8; 32]), u64>,
+    /// Beacons received, for this node's backbone driver.
+    beacons_for_driver: Vec<Vec<u8>>,
     stats: Counters,
     frag_msg: u32,
     started_ms: u64,
@@ -549,6 +582,10 @@ impl Router {
             channels,
             name: None,
             names: BTreeMap::new(),
+            beacons: BeaconCache::new(BEACONS_CARRIED),
+            own_beacon: Vec::new(),
+            beacon_sent: HashMap::new(),
+            beacons_for_driver: Vec::new(),
             stats: Counters::default(),
             frag_msg: 0,
             started_ms: now,
@@ -813,6 +850,17 @@ impl Router {
             // am_catalog::Egress: licence-free always; amateur when licensed.
             g.egress = 1 | if amateur { 2 } else { 0 };
             let serving = self.cfg.gateway && g.driver && g.serving;
+            self.own_beacon = if serving {
+                g.beacon.clone()
+            } else {
+                Vec::new()
+            };
+            if g.driver {
+                let room = BEACONS_FOR_DRIVER.saturating_sub(g.beacons_in.len());
+                let n = self.beacons_for_driver.len().min(room);
+                g.beacons_in.extend(self.beacons_for_driver.drain(..n));
+            }
+            self.beacons_for_driver.clear();
             let exits = if serving {
                 g.exits
                     .iter()
@@ -1169,6 +1217,7 @@ impl Router {
             }
             Body::Hello(h) => self.on_hello(peer, carrier, link, h, now, out),
             Body::Name(n) => self.on_name(peer, &n, now),
+            Body::Beacon(b) => self.on_beacon(&b, now, out),
             Body::Bundle(b) => self.on_bundle(peer, carrier, link, *b, now, out),
             Body::Ack { src, seq, status } => {
                 self.on_ack(
@@ -1226,6 +1275,7 @@ impl Router {
         out: &mut Vec<Action>,
     ) {
         self.note_gateway(peer, carrier, wh.gateway, !wh.out_of_service, now);
+        self.hand_beacons(peer, link, wh.gateway && !wh.out_of_service, now, out);
         let key = (peer, carrier);
         let reopen = match self.contacts.get(&key) {
             None => true,
@@ -1712,6 +1762,86 @@ impl Router {
             self.settled.retain(|id| own.contains(id));
             self.gateways
                 .retain(|_, g| now.saturating_sub(g.last_heard_ms) < GATEWAY_FORGET_MS);
+            self.beacons
+                .expire(u32::try_from(now / 60_000).unwrap_or(u32::MAX));
+            self.beacon_sent
+                .retain(|_, t| now.saturating_sub(*t) < BEACON_RESEND_MS);
+        }
+    }
+
+    /// Give `peer` this gateway's own beacon, and, if `peer` is a serving gateway, the
+    /// newest beacons carried from other gateways; each at most every
+    /// [`BEACON_RESEND_MS`].
+    fn hand_beacons(
+        &mut self,
+        peer: NodeId,
+        link: &LinkId,
+        peer_serves: bool,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        if !self
+            .links
+            .get(link)
+            .is_some_and(|l| !l.leaf && l.interface != InterfaceKind::Backbone)
+        {
+            return;
+        }
+        let mut give: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+        if let Some((k, _)) = peek_beacon(&self.own_beacon) {
+            give.push((k, self.own_beacon.clone()));
+        }
+        if peer_serves {
+            give.extend(
+                self.beacons
+                    .for_gateway(&peer.0, BEACONS_PER_MEETING)
+                    .into_iter()
+                    .map(|c| (c.key, c.bytes.clone())),
+            );
+        }
+        for (key, b) in give {
+            if self
+                .beacon_sent
+                .get(&(peer, key))
+                .is_some_and(|t| now.saturating_sub(*t) < BEACON_RESEND_MS)
+            {
+                continue;
+            }
+            if self.send(link, peer.0, Body::Beacon(b), None, out) {
+                self.beacon_sent.insert((peer, key), now);
+                self.stats.beacons_sent += 1;
+            }
+        }
+    }
+
+    /// A beacon heard: carry it, hand it on to serving gateways in contact now, and, on
+    /// a gateway, pass it to the backbone driver.
+    fn on_beacon(&mut self, b: &[u8], now: u64, out: &mut Vec<Action>) {
+        let Some((key, _)) = peek_beacon(b) else {
+            return;
+        };
+        if key[..16] == self.me.0 {
+            return;
+        }
+        let min = u32::try_from(now / 60_000).unwrap_or(u32::MAX);
+        if self.beacons.offer(b, min) {
+            self.stats.beacons_kept += 1;
+            if self.cfg.gateway && self.beacons_for_driver.len() < BEACONS_FOR_DRIVER {
+                self.beacons_for_driver.push(b.to_vec());
+            }
+            let serving: Vec<(NodeId, LinkId)> = self
+                .contacts
+                .iter()
+                .filter(|((p, _), c)| {
+                    c.hello_rcvd_ms.is_some()
+                        && key[..16] != p.0
+                        && self.gateways.get(p).is_some_and(|g| g.serving)
+                })
+                .map(|((p, _), c)| (*p, c.link.clone()))
+                .collect();
+            for (peer, link) in serving {
+                self.hand_beacons(peer, &link, true, now, out);
+            }
         }
     }
 
@@ -2078,6 +2208,7 @@ impl Forwarder for Router {
             "contacts": contacts,
             "gateway": self.cfg.gateway,
             "gateways": gateways,
+            "beacons_carried": self.beacons.len(),
             "backbone": backbone,
             "links": links,
             "channels": self.channels.iter().map(|(n, id)| json!({ "name": n, "id": format!("{id:08x}") })).collect::<Vec<_>>(),

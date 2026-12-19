@@ -279,11 +279,13 @@ dependencies = [
 name = "am-router"
 version = "0.1.0"
 dependencies = [
+ "am-catalog",
  "am-crypto",
  "am-geo",
  "am-host",
  "am-types",
  "dtn-core",
+ "ed25519-dalek",
  "heapless 0.9.4",
  "serde",
  "serde_json",

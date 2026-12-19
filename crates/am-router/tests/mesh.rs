@@ -391,3 +391,57 @@ async fn names_stay_off_slow_radio_links() {
     a.shutdown();
     b.shutdown();
 }
+
+/// A signed backbone beacon from a made-up gateway, dated now.
+fn beacon(seed: u8) -> Vec<u8> {
+    use ed25519_dalek::Signer as _;
+    let k = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+    let now = u32::try_from(am_host::util::now_ms() / 60_000).unwrap();
+    am_catalog::beacon::BeaconBody {
+        key: k.verifying_key().to_bytes(),
+        issued: now,
+        summary: am_catalog::diversity::Summary::of([[seed; 32]]),
+        endpoints: vec![b"[2001:db8::7]:7400".to_vec()],
+    }
+    .sign(|m| k.sign(m).to_bytes())
+    .unwrap()
+    .encode()
+}
+
+fn serve(n: &Node, own: Vec<u8>) {
+    let d = n.gateway();
+    let mut g = d.lock().unwrap();
+    g.driver = true;
+    g.serving = true;
+    g.beacon = own;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_carries_a_gateway_beacon_to_another_gateway() {
+    // Two gateways that never hear each other, and a node that hears both.
+    let (m1, m2) = (unique("beacon-a"), unique("beacon-b"));
+    let gw1 = node(&[&m1], "gateway = true").await;
+    let own = beacon(1);
+    serve(&gw1, own.clone());
+    let gw2 = node(&[&m2], "gateway = true").await;
+    let two = beacon(2);
+    serve(&gw2, two.clone());
+    let carrier = node(&[&m1, &m2], "").await;
+    until("beacon at the far gateway", || {
+        let d = gw2.gateway();
+        let g = d.lock().unwrap();
+        g.beacons_in.contains(&own).then_some(())
+    })
+    .await;
+    // The carrier keeps both gateways' beacons; gw1 also heard gw2's through it.
+    assert_eq!(status(&carrier)["beacons_carried"], 2);
+    until("beacon at the first gateway", || {
+        let d = gw1.gateway();
+        let g = d.lock().unwrap();
+        g.beacons_in.contains(&two).then_some(())
+    })
+    .await;
+    gw1.shutdown();
+    gw2.shutdown();
+    carrier.shutdown();
+}
