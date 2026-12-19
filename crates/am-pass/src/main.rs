@@ -98,12 +98,27 @@ fn open_archive(path: &Path) -> Result<Opened, String> {
 }
 
 /// Replace the file atomically: write beside it, then rename over it.
+/// The new file keeps the old one's permissions; it is created readable by its owner only,
+/// so the archive is never readable by others, not even for a moment.
 fn write_back(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let perms = std::fs::metadata(path).map(|m| m.permissions()).ok();
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp).map_err(|e| err(&tmp, e))?;
+    f.write_all(bytes).map_err(|e| err(&tmp, e))?;
+    f.sync_all().map_err(|e| err(&tmp, e))?;
+    drop(f);
+    if let Some(perms) = perms {
+        std::fs::set_permissions(&tmp, perms).map_err(|e| err(&tmp, e))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| err(path, e))
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -250,5 +265,24 @@ fn main() -> ExitCode {
             eprintln!("am-pass: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn write_back_keeps_the_file_private() {
+        let dir = std::env::temp_dir().join(format!("am-pass-wb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.aegis");
+        std::fs::write(&f, b"old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        super::write_back(&f, b"new").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"new");
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
