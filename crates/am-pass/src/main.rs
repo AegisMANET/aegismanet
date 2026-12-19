@@ -43,6 +43,10 @@ enum Cmd {
         /// Choose a separate password for the pass instead of the archive's.
         #[arg(long)]
         new_password: bool,
+        /// A font file (TrueType or OpenType) for a full name outside Latin-1, tried
+        /// before the fonts installed on this computer. May be given more than once.
+        #[arg(long = "font")]
+        fonts: Vec<PathBuf>,
     },
     /// List the passes an archive's identity document holds.
     List {
@@ -94,12 +98,27 @@ fn open_archive(path: &Path) -> Result<Opened, String> {
 }
 
 /// Replace the file atomically: write beside it, then rename over it.
+/// The new file keeps the old one's permissions; it is created readable by its owner only,
+/// so the archive is never readable by others, not even for a moment.
 fn write_back(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let perms = std::fs::metadata(path).map(|m| m.permissions()).ok();
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp).map_err(|e| err(&tmp, e))?;
+    f.write_all(bytes).map_err(|e| err(&tmp, e))?;
+    f.sync_all().map_err(|e| err(&tmp, e))?;
+    drop(f);
+    if let Some(perms) = perms {
+        std::fs::set_permissions(&tmp, perms).map_err(|e| err(&tmp, e))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| err(path, e))
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -111,6 +130,7 @@ fn run(cli: Cli) -> Result<(), String> {
             name,
             days,
             new_password,
+            fonts,
         } => {
             let mut o = open_archive(&archive)?;
             let pw = if new_password {
@@ -124,6 +144,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 String::from_utf8(o.password.clone())
                     .map_err(|_| "the archive password is not text; use --new-password")?
             };
+            // Fonts are looked up only for a name the standard fonts cannot print.
+            let font_set = name
+                .as_deref()
+                .filter(|n| !am_pass::text::standard_fonts_suffice(n.trim()))
+                .map(|_| am_pass::text::FontSet::new(&fonts, true));
             let printed = am_pass::print(
                 &mut o,
                 &pw,
@@ -132,6 +157,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 days * 24 * 60,
                 KdfParams::default(),
                 paper,
+                font_set.as_ref(),
             )
             .map_err(|e| match e {
                 PassError::Identity(am_identity::Error::TooManyDevices) => format!(
@@ -149,6 +175,12 @@ fn run(cli: Cli) -> Result<(), String> {
             });
             std::fs::write(&out, &printed.pdf).map_err(|e| format!("{}: {e}", out.display()))?;
             println!("Pass {} written to {}", printed.pass.id(), out.display());
+            if printed.name_incomplete {
+                eprintln!(
+                    "am-pass: no installed font has every character of the name, so it \
+                     prints with '?' for those; give one that does with --font"
+                );
+            }
             println!(
                 "Valid until {}. The archive now lists it; it reaches others at the next sign-in.",
                 am_pass::sheet::date(printed.pass.cert().not_after())
@@ -240,5 +272,24 @@ fn main() -> ExitCode {
             eprintln!("am-pass: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn write_back_keeps_the_file_private() {
+        let dir = std::env::temp_dir().join(format!("am-pass-wb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.aegis");
+        std::fs::write(&f, b"old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        super::write_back(&f, b"new").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"new");
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

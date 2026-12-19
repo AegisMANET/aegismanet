@@ -17,14 +17,16 @@
 //! The page also carries four cut-off strips with only the person's address and its QR
 //! code, to give to family or a help desk.
 //!
-//! Known limit: the PDF uses the PDF standard fonts, so a full name in a script outside
-//! Latin-1 (Cyrillic, Arabic, …) prints as `?`. The address, which is ASCII, is always
-//! right. Embedding a Unicode font is a follow-up.
+//! Text is in the PDF standard fonts, except a full name outside Latin-1 (Cyrillic,
+//! Arabic, Devanagari, Chinese, …): that is shaped in fonts installed on the computer, or
+//! given with `--font`, and embedded as a subset (see [`text`]). If no font has all its
+//! characters, the name prints with `?` for the missing ones and `print` says so.
 
 #![forbid(unsafe_code)]
 
 pub mod pdf;
 pub mod sheet;
+pub mod text;
 
 use am_identity::archive::{self, Contents, KdfParams, ReadPolicy};
 use am_identity::pass::{self, Pass};
@@ -149,6 +151,9 @@ pub struct Printed {
     pub pass: Pass,
     /// The page.
     pub pdf: Vec<u8>,
+    /// The full name needed a font that has none of some of its characters, and prints
+    /// with `?` for them.
+    pub name_incomplete: bool,
 }
 
 /// Issue a pass from an opened archive and lay out its page. `pass_password` is the
@@ -167,6 +172,7 @@ pub fn print(
     lifetime: Minutes,
     params: KdfParams,
     paper: Paper,
+    fonts: Option<&text::FontSet>,
 ) -> Result<Printed, PassError> {
     let handle = opened.contents.identity.handle().clone();
     let mut context = vec![handle.name(), handle.as_str()];
@@ -185,10 +191,16 @@ pub fn print(
     let text = pass.to_text();
     let issued = sheet::date(pass.cert().not_before());
     let until = sheet::date(pass.cert().not_after());
+    let name = name.map(str::trim).filter(|n| !n.is_empty());
+    let needs_font = name.is_some_and(|n| !text::standard_fonts_suffice(n));
+    let shaped = name
+        .filter(|_| needs_font)
+        .and_then(|n| text::shape(fonts?, n));
     let pdf = sheet::render(
         &sheet::Sheet {
             pass_text: &text,
             name,
+            shaped_name: shaped.as_ref(),
             address: &address,
             fingerprint: &fp,
             pass_id: &id,
@@ -198,7 +210,11 @@ pub fn print(
         paper,
     )
     .map_err(|_| PassError::Qr)?;
-    Ok(Printed { pass, pdf })
+    Ok(Printed {
+        pass,
+        pdf,
+        name_incomplete: needs_font && shaped.is_none(),
+    })
 }
 
 #[cfg(test)]
@@ -227,7 +243,7 @@ mod tests {
         let mut o = Opened::open(&bytes, b"archive words here", None).unwrap();
         let v = o.contents.identity.version();
         assert!(matches!(
-            print(&mut o, "1234", None, NOW, 60, FAST, Paper::A4),
+            print(&mut o, "1234", None, NOW, 60, FAST, Paper::A4, None),
             Err(PassError::WeakPassword { .. })
         ));
         assert_eq!(o.contents.identity.version(), v);
@@ -239,6 +255,7 @@ mod tests {
             am_identity::PASS_CERT_LIFETIME,
             FAST,
             Paper::A5,
+            None,
         )
         .unwrap();
         assert!(out.pdf.starts_with(b"%PDF-1.4"));
