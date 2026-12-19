@@ -292,6 +292,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "am-rig"
+version = "0.1.0"
+
+[[package]]
 name = "am-router"
 version = "0.1.0"
 dependencies = [

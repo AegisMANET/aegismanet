@@ -1,0 +1,12 @@
+[package]
+name = "am-rig"
+description = "Transceiver control over the network (Hamlib rigctld, FLRig), a dial check before transmitting, and ADIF contact logs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# No dependencies: rigctld and FLRig are GPL programs, so they are reached only over
+# their network protocols (plain text over TCP, XML-RPC over HTTP), never linked.
+[dependencies]
