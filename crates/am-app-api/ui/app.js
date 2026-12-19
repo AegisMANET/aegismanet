@@ -481,6 +481,27 @@ function passwordForm() {
     el("p", {}, old, " ", pw, " ", pw2), go);
 }
 
+// Download the archive this node keeps for the signed-in person (still locked by their
+// password), to carry or to keep somewhere safe.
+function downloadForm() {
+  const pw = el("input", { type: "password", size: 24, placeholder: "your password", autocomplete: "current-password", "aria-label": "Password for the download" });
+  const card = el("input", { size: 22, placeholder: "recovery code, if needed", autocomplete: "off", "aria-label": "Recovery code for the download" });
+  const go = el("button", { class: "act", on: { click: async () => {
+    const body = { password: pw.value };
+    if (card.value.trim()) body.card = card.value.trim();
+    go.disabled = true;
+    let r;
+    try { r = await api("POST", "/persons/me/archive/download", body); } catch { return; } finally { go.disabled = false; }
+    pw.value = ""; card.value = "";
+    download(r.file_name, r.archive);
+    showOk("Downloaded " + r.file_name + ": keep it somewhere safe, apart from your recovery code");
+  } } }, "Download my archive");
+  pw.addEventListener("keydown", (e) => { if (e.key === "Enter") go.click(); });
+  return el("fieldset", {}, el("legend", {}, "Download my archive"),
+    el("p", { class: "muted" }, "Get a copy of the archive this node keeps for you, as an .aegis file. It stays locked by your password. Keep it on a USB stick or another device: with it you can sign in at any node, or print a boarding pass."),
+    el("p", {}, pw, " ", card), go);
+}
+
 // Everyone this node knows: its admin, and people who signed in or were created here.
 // Admins list or unlist them, rename them, give or take admin rights, or forget them.
 async function peopleTable(box) {
@@ -811,6 +832,7 @@ const views = {
       id.node_admin ? el("p", { class: "muted" }, "You are this node's own admin. This address reaches you by node id; it is never listed in a directory nor sent to the gateways.") : el("fieldset", {}, el("legend", {}, "Directory"),
         el("label", {}, listed, " List me in the directory, so people who know my name can find my address"),
         el("p", { class: "muted" }, "Your choice. It goes to the gateways, which share it across the mesh: anyone can then look up your name and see the addresses, full names and fingerprints listed under it. A node off the internet sends it over the mesh when it reaches a gateway. Gateway administrators can also change your listing, for example if you cannot come back.")),
+      id.kept ? downloadForm() : "",
       id.kept ? passwordForm() : "",
       id.kept
         ? el("details", {}, el("summary", {}, "Replace the copy of my archive kept here"),
@@ -911,4 +933,26 @@ $("#p-go").addEventListener("click", async () => {
   } finally { $("#p-go").disabled = false; }
 });
 $("#p-pw").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#p-go").click(); });
+// A person who lost their archive rebuilds it from the recovery code. Their address stays;
+// every device of the old archive stops working.
+$("#r-go").addEventListener("click", async () => {
+  const pw = $("#r-pw").value;
+  if (pw !== $("#r-pw2").value) { showErr("The two passwords differ."); return; }
+  const body = { code: $("#r-code").value, password: pw, keep: $("#r-keep").checked, list_in_directory: $("#r-list").checked };
+  const address = $("#r-address").value.trim(); if (address) body.address = address;
+  if (!confirm("Recover with this code? Every phone, terminal and boarding pass of your old archive stops working, and the contacts and mail kept only in it are not recovered.")) return;
+  $("#r-go").disabled = true;
+  try {
+    const r = await fetch("/api/v1/persons/recover", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { showErr(d.error || r.statusText); return; }
+    $("#r-code").value = $("#r-pw").value = $("#r-pw2").value = "";
+    const save = () => download(d.file_name, d.archive);
+    save();
+    $("#r-out").replaceChildren(el("p", {}, "Recovered " + d.address + ". Your new archive, " + d.file_name + ", has downloaded ",
+      el("button", { class: "act", on: { click: save } }, "Download again"), ". Keep it safe, apart from your recovery code, which stays the same." +
+      ($("#r-keep").checked ? " This node keeps it too: sign in above with your name and new password." : "")));
+    $("#p-name").value = d.address.split("@")[0];
+  } finally { $("#r-go").disabled = false; }
+});
 if (token) start();

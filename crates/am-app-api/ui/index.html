@@ -62,6 +62,18 @@
       </details>
       <p><input id="p-card" size="24" placeholder="recovery code, if needed" autocomplete="off" aria-label="Recovery code"></p>
       <button class="act" id="p-go">Sign in</button>
+      <details id="r-more">
+        <summary>I lost my archive: recover it with my recovery code</summary>
+        <p class="muted">Your recovery code (the card you got with your archive) rebuilds your identity: same address, new archive, new password. Every phone, terminal and boarding pass of the old archive stops working. Contacts and mail that only the old archive held are not recovered.</p>
+        <p><input id="r-code" size="60" placeholder="recovery code" autocomplete="off" aria-label="Recovery code to recover with"></p>
+        <p><input id="r-address" size="40" placeholder="your address, if this node does not know you" autocomplete="username" aria-label="Your address"></p>
+        <p><input id="r-pw" type="password" size="30" placeholder="new password (8+ characters)" autocomplete="new-password" aria-label="New password">
+          <input id="r-pw2" type="password" size="20" placeholder="new password again" autocomplete="new-password" aria-label="New password again"></p>
+        <p><label><input id="r-keep" type="checkbox" checked> Keep the new archive on this node (locked by my password)</label></p>
+        <p><label><input id="r-list" type="checkbox" checked> List me in the directory</label></p>
+        <button class="act" id="r-go">Recover</button>
+        <div id="r-out" role="status"></div>
+      </details>
     </fieldset>
   </section>
   <section id="v-me" class="view hidden"></section>
