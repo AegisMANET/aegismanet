@@ -41,8 +41,11 @@
 //! beacon shows a different view of the backbone. Every hello lists 4-byte tags of the
 //! views its sender carries (a serving gateway lists only its own, so it keeps being
 //! fed the others), and a node hands a neighbour only beacons of views that neighbour
-//! does not list. While the backbone is one, every node carries the same one
-//! view and no beacons move at all; the cost is five bytes per hello. Besides that, a
+//! does not list. A view whose newest beacon is more than an hour old is stale
+//! (`am_catalog::beacon::STALE_VIEW`): it is no longer listed or handed on, except to
+//! serving gateways. While the backbone is one, every node carries the same one view
+//! and is fed a fresh copy now and then; the cost is five bytes per hello plus that.
+//! Besides that, a
 //! view goes to the same neighbour at most every [`BEACON_RESEND_MS`] while the node
 //! carries more than one view that is not stale (a split is in sight), and every
 //! [`BEACON_CALM_RESEND_MS`] otherwise, and never back to the neighbour it came from
@@ -977,7 +980,7 @@ impl Router {
         self.send(link, EVERYONE, body, None, out);
     }
 
-    fn hello_to_wire(&self, h: &dtn_core::Hello<BackboneGossip<()>>) -> WireHello {
+    fn hello_to_wire(&self, h: &dtn_core::Hello<BackboneGossip<()>>, now: u64) -> WireHello {
         let (p, gateway) = h.gossip.as_ref().map_or((0.0, false), |g| (g.p, g.gateway));
         WireHello {
             session: self.session,
@@ -998,7 +1001,7 @@ impl Router {
                 .iter()
                 .filter_map(|t| self.tomb_sigs.get(&t.id).copied())
                 .collect(),
-            views: self.view_tags(),
+            views: self.view_tags(now),
         }
     }
 
@@ -1050,7 +1053,7 @@ impl Router {
         c.hello_sent_ms = now;
         c.hello_rcvd_ms = None;
         c.last_refresh_ms = now;
-        let wh = self.hello_to_wire(&hello);
+        let wh = self.hello_to_wire(&hello, now);
         tracing::debug!(peer = %hex(peer), %link, "contact hello sent");
         self.send(link, peer.0, Body::Hello(wh), None, out);
         self.send_name(link, peer, out);
@@ -1122,7 +1125,7 @@ impl Router {
         let Some(h) = self.engine.refresh_hello(key.0, key.1, ts(now)) else {
             return;
         };
-        let wh = self.hello_to_wire(&h);
+        let wh = self.hello_to_wire(&h, now);
         let Some(c) = self.contacts.get_mut(&key) else {
             return;
         };
@@ -1783,8 +1786,7 @@ impl Router {
             self.settled.retain(|id| own.contains(id));
             self.gateways
                 .retain(|_, g| now.saturating_sub(g.last_heard_ms) < GATEWAY_FORGET_MS);
-            self.beacons
-                .expire(u32::try_from(now / 60_000).unwrap_or(u32::MAX));
+            self.beacons.expire(minute(now));
             self.beacon_sent
                 .retain(|_, t| now.saturating_sub(*t) < BEACON_CALM_RESEND_MS);
             let heard: HashSet<NodeId> = self.contacts.keys().map(|(p, _)| *p).collect();
@@ -1803,17 +1805,18 @@ impl Router {
         {
             return;
         }
+        let serving = self.gateways.get(&peer).is_some_and(|g| g.serving);
         let mut give: Vec<([u8; 16], Vec<u8>)> = Vec::new();
         if let Some(p) = peek_beacon(&self.own_beacon) {
             give.push((p.view, self.own_beacon.clone()));
         }
         give.extend(
             self.beacons
-                .for_peer(&peer.0, BEACONS_PER_MEETING)
+                .for_peer(&peer.0, BEACONS_PER_MEETING, minute(now), serving)
                 .into_iter()
                 .map(|c| (c.view, c.bytes.clone())),
         );
-        let resend = if self.beacons.views() > 1 {
+        let resend = if self.beacons.views(minute(now)) > 1 {
             BEACON_RESEND_MS
         } else {
             BEACON_CALM_RESEND_MS
@@ -1840,12 +1843,15 @@ impl Router {
     /// (at most every [`BEACON_RESEND_MS`]): it is their consumer, and a split it
     /// could not heal when it first heard of it (the internet was still cut) needs
     /// another beacon later.
-    fn view_tags(&self) -> Vec<ViewTag> {
+    fn view_tags(&self, now: u64) -> Vec<ViewTag> {
         if let Some(p) = peek_beacon(&self.own_beacon) {
             return vec![view_tag(&p.view)];
         }
         let mut v: Vec<ViewTag> = Vec::new();
-        for t in self.beacons.view_tags(crate::wire::HELLO_VIEWS) {
+        for t in self
+            .beacons
+            .view_tags(crate::wire::HELLO_VIEWS, minute(now))
+        {
             if v.len() < crate::wire::HELLO_VIEWS && !v.contains(&t) {
                 v.push(t);
             }
@@ -1864,7 +1870,7 @@ impl Router {
         if p.key[..16] == self.me.0 {
             return;
         }
-        let min = u32::try_from(now / 60_000).unwrap_or(u32::MAX);
+        let min = minute(now);
         if self.beacons.offer(b, min) {
             self.stats.beacons_kept += 1;
             if self.cfg.gateway && self.beacons_for_driver.len() < BEACONS_FOR_DRIVER {
@@ -2265,6 +2271,11 @@ impl Forwarder for Router {
             "lifetimes": lifetimes,
         })
     }
+}
+
+/// Minutes since the epoch, as beacons count time.
+fn minute(now_ms: u64) -> u32 {
+    u32::try_from(now_ms / 60_000).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

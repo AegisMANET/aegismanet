@@ -89,7 +89,7 @@ def summarise(args):
             bk, _ = mean_ci([x["beacon_bytes"] / 1000 for x in c])
             share, _ = mean_ci([x["beacon_bytes"] / max(1, x["control_bytes"]) for x in c])
             tags = [TAG_BYTES * x["hellos"] / max(1, x["control_bytes"]) for x in c
-                    if "hellos" in x and "beacon" in name]
+                    if "hellos" in x and "beacons=true" in CASES[name]]
             tm, _ = mean_ci(tags) if tags else (float("nan"), 0)
             cells = [
                 str(len(runs)),
