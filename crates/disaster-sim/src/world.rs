@@ -282,6 +282,8 @@ pub struct World<P: ForwardingPolicy> {
     by_group: Vec<Vec<u32>>,
     /// Backbone gateways and their catalogs, with `sc.backbone`.
     gw: Option<crate::backbone::Gateways>,
+    /// Split gateway knowledge and radio beacons, with `[backbone.split]`.
+    split: Option<crate::split::Split>,
     /// Index of the internet radio, if any.
     net_radio: Option<usize>,
     /// Region (H3 resolution 3) of each group's box centre, for region hints.
@@ -555,6 +557,7 @@ impl<P: ForwardingPolicy> World<P> {
         }
         let mut group_region = Vec::new();
         let mut gw = None;
+        let mut split = None;
         if let Some(b) = &sc.backbone {
             use am_geo::Cell;
             let mut regions: Vec<Cell> = Vec::new();
@@ -567,7 +570,7 @@ impl<P: ForwardingPolicy> World<P> {
                 }
             }
             let pos_ref = &pos;
-            gw = Some(crate::backbone::Gateways::new(
+            let g = crate::backbone::Gateways::new(
                 b.clone(),
                 seed,
                 &honest_gw,
@@ -575,7 +578,11 @@ impl<P: ForwardingPolicy> World<P> {
                 n,
                 regions,
                 |i| pos_ref[i as usize],
-            ));
+            );
+            split = b.split.clone().map(|s| {
+                crate::split::Split::new(s, &g.nodes, |i| pos_ref[i as usize], n, b.ttl_min)
+            });
+            gw = Some(g);
         }
         let responders: Vec<u32> = (0..sc.nodes)
             .filter(|&i| credentialed[i as usize] && role[i as usize].is_none())
@@ -661,6 +668,7 @@ impl<P: ForwardingPolicy> World<P> {
             rng_battery: Rng::new(seed, 15),
             by_group,
             gw,
+            split,
             net_radio,
             group_region,
             responders,
@@ -805,6 +813,13 @@ impl<P: ForwardingPolicy> World<P> {
         if let Some(g) = &self.gw {
             self.m.catalog_sync_bytes = g.sync_bytes;
             self.m.catalog_refused = g.refused;
+        }
+        if let Some(s) = &self.split {
+            self.m.backbone_heal_s = s.healed_ms.map(|t| t.saturating_sub(s.from_ms()) / 1000);
+            self.m.backbone_split_minutes = s.split_minutes;
+            self.m.beacons_sent = s.beacons_sent;
+            self.m.beacon_bytes = s.beacon_bytes;
+            self.m.beacon_splits_seen = s.splits_seen;
         }
         (self.sc, self.msgs, self.fan, self.m)
     }
@@ -998,6 +1013,7 @@ impl<P: ForwardingPolicy> World<P> {
             _ => link,
         };
         self.backbone_sync(a, b, link.carrier);
+        self.beacons_meet(a, b, link.carrier);
         let now_ts = am_types::Timestamp(self.now);
         let ha = self.engines[a as usize]
             .contact_up(id(b), seen, now_ts)
@@ -1141,6 +1157,7 @@ impl<P: ForwardingPolicy> World<P> {
         }
         let (link, seen) = (c.link, c.seen);
         self.backbone_sync(a, b, link.carrier);
+        self.beacons_meet(a, b, link.carrier);
         let t = am_types::Timestamp(self.now);
         let ha = self.engines[a as usize]
             .refresh_hello(id(b), seen, t)
@@ -2239,15 +2256,72 @@ impl<P: ForwardingPolicy> World<P> {
         if let Some(g) = &mut self.gw {
             g.expire(self.now);
         }
+        if let (Some(mut sp), Some(g)) = (self.split.take(), self.gw.as_ref()) {
+            let live: Vec<u32> = nodes
+                .iter()
+                .copied()
+                .filter(|&i| self.uplink_ok(i))
+                .collect();
+            sp.tick(self.now, &live, |i| g.holds(i));
+            for &i in &nodes {
+                if live.contains(&i) {
+                    sp.refresh_beacon(i, self.now, || g.beacon(i, self.now));
+                } else {
+                    sp.drop_beacon(i);
+                }
+            }
+            sp.gc(self.now);
+            self.split = Some(sp);
+        }
         for &i in &nodes {
             self.push_exits(i);
         }
         self.backbone_roles();
     }
 
+    /// A radio meeting: hand backbone beacons both ways, and let a gateway that a
+    /// beacon showed a split dial the gateway it came from.
+    fn beacons_meet(&mut self, a: u32, b: u32, carrier: CarrierClass) {
+        if carrier == CarrierClass::Internet {
+            return;
+        }
+        let Some(mut sp) = self.split.take() else {
+            return;
+        };
+        let mut dials = Vec::new();
+        if let Some(g) = self.gw.as_ref() {
+            let serving = |i: u32| g.is_gateway(i) && self.uplink_ok(i);
+            for (from, to) in [(a, b), (b, a)] {
+                for src in sp.meet(
+                    from,
+                    to,
+                    self.now,
+                    serving,
+                    |k| g.node_of(k),
+                    |i| g.summary(i),
+                ) {
+                    dials.push((to, src));
+                }
+            }
+        }
+        self.split = Some(sp);
+        for (to, src) in dials {
+            if self.uplink_ok(src) {
+                self.backbone_sync(to, src, CarrierClass::Internet);
+            }
+        }
+    }
+
     /// Reconcile two gateways' catalogs over an internet link.
     fn backbone_sync(&mut self, a: u32, b: u32, carrier: CarrierClass) {
         if carrier != CarrierClass::Internet {
+            return;
+        }
+        if self
+            .split
+            .as_ref()
+            .is_some_and(|s| !s.may_sync(a, b, self.now))
+        {
             return;
         }
         let both = self

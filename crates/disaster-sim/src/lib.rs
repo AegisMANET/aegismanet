@@ -12,6 +12,7 @@ pub mod backbone;
 pub mod config;
 pub mod metrics;
 pub mod rng;
+pub mod split;
 pub mod world;
 
 use std::time::Instant;

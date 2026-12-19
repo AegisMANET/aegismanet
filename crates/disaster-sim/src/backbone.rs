@@ -243,6 +243,48 @@ impl Gateways {
         self.catalogs.insert(b, cb);
     }
 
+    /// Gateways whose records gateway `i`'s catalog holds.
+    #[must_use]
+    pub fn holds(&self, i: u32) -> Vec<u32> {
+        self.catalogs.get(&i).map_or_else(Vec::new, |c| {
+            c.iter()
+                .filter_map(|e| self.by_key.get(&e.record.key).copied())
+                .collect()
+        })
+    }
+
+    /// The summary of gateway `i`'s catalog, as its beacons and sync carry it.
+    #[must_use]
+    pub fn summary(&self, i: u32) -> am_catalog::diversity::Summary {
+        am_catalog::diversity::Summary::of(
+            self.catalogs
+                .get(&i)
+                .into_iter()
+                .flat_map(|c| c.iter().map(|e| e.record.key)),
+        )
+    }
+
+    /// The node of a gateway key.
+    #[must_use]
+    pub fn node_of(&self, key: &[u8; 32]) -> Option<u32> {
+        self.by_key.get(key).copied()
+    }
+
+    /// Gateway `i`'s signed backbone beacon now.
+    #[must_use]
+    pub fn beacon(&self, i: u32, now_ms: u64) -> Option<Vec<u8>> {
+        let k = self.keys.get(&i)?;
+        am_catalog::beacon::BeaconBody {
+            key: k.verifying_key().to_bytes(),
+            issued: minutes(now_ms),
+            summary: self.summary(i),
+            endpoints: vec![format!("10.0.{}.{}:4717", i / 256, i % 256).into_bytes()],
+        }
+        .sign(|m| k.sign(m).to_bytes())
+        .ok()
+        .map(|b| b.encode())
+    }
+
     /// The exits gateway `i`'s catalog chooses for every region.
     #[must_use]
     pub fn exits(&self, i: u32, now_ms: u64) -> Vec<ExitRoute> {

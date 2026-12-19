@@ -68,7 +68,7 @@ const CARRIED: usize = 4;
 /// Carried beacons handed to a neighbour per meeting.
 const PER_MEETING: usize = 2;
 /// The same view to the same neighbour at most this often (ms), while the sender
-/// carries more than one view (a split is in sight)...
+/// carries more than one fresh view (a split is in sight)...
 const RESEND_MS: u64 = 30 * 60_000;
 /// ...and while it carries one.
 const RESEND_CALM_MS: u64 = 3 * 3_600_000;
@@ -112,7 +112,13 @@ impl Split {
     /// Set up for `gateways` at positions `pos` (x is used to form groups), on `n`
     /// nodes, with record lifetime `ttl_min`.
     #[must_use]
-    pub fn new(cfg: SplitCfg, gateways: &[u32], pos: impl Fn(u32) -> [f64; 2], n: usize, ttl_min: u32) -> Self {
+    pub fn new(
+        cfg: SplitCfg,
+        gateways: &[u32],
+        pos: impl Fn(u32) -> [f64; 2],
+        n: usize,
+        ttl_min: u32,
+    ) -> Self {
         let mut by_x: Vec<u32> = gateways.to_vec();
         by_x.sort_by(|a, b| pos(*a)[0].total_cmp(&pos(*b)[0]).then(a.cmp(b)));
         let groups = cfg.groups.max(1) as usize;
@@ -209,11 +215,6 @@ impl Split {
             book.retain(|_, seen| now_ms.saturating_sub(*seen) <= keep);
             held.insert(g, h);
         }
-        if std::env::var_os("SPLIT_DEBUG").is_some() && now_ms % 1_800_000 < 60_000 {
-            let mut v: Vec<(u32, u32, usize)> = live.iter().map(|g| (*g, self.group[g], held.get(g).map_or(0, BTreeSet::len))).collect();
-            v.sort_unstable();
-            eprintln!("t={}m live={} held={v:?}", now_ms / 60_000, live.len());
-        }
         if now_ms < self.from_ms {
             return;
         }
@@ -286,7 +287,7 @@ impl Split {
             );
         }
         let minute = crate::backbone::minutes(now_ms);
-        let resend = if self.caches[from as usize].len() > 1 {
+        let resend = if self.caches[from as usize].views() > 1 {
             RESEND_MS
         } else {
             RESEND_CALM_MS
@@ -314,12 +315,11 @@ impl Split {
             if !serving(to) || !self.book.contains_key(&to) {
                 continue;
             }
-            let Ok(beacon) = Beacon::decode(&b) else { continue };
+            let Ok(beacon) = Beacon::decode(&b) else {
+                continue;
+            };
             let in_step = beacon.summary == summary_of(to);
-            self.book
-                .get_mut(&to)
-                .expect("gateway")
-                .insert(src, now_ms);
+            self.book.get_mut(&to).expect("gateway").insert(src, now_ms);
             if !in_step && !self.cut(to, src, now_ms) {
                 self.splits_seen += 1;
                 dial.push(src);
