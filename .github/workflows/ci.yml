@@ -100,10 +100,10 @@ jobs:
           cargo build --target thumbv7em-none-eabihf
           -p am-types -p am-wire -p am-crypto -p am-platform
           -p dtn-core -p am-storage-flash -p am-transport-serial
-          -p am-identity -p am-trust -p am-geo -p am-catalog
+          -p am-identity -p am-trust -p am-geo -p am-catalog -p am-forms
       # STM32U5A5 (Cortex-M33), the reference node MCU.
       - run: >
           cargo build --target thumbv8m.main-none-eabihf
           -p am-types -p am-wire -p am-crypto -p am-platform
           -p dtn-core -p am-storage-flash -p am-transport-serial
-          -p am-identity -p am-trust -p am-geo -p am-catalog
+          -p am-identity -p am-trust -p am-geo -p am-catalog -p am-forms

@@ -1,0 +1,16 @@
+[package]
+name = "am-forms"
+description = "Typed emergency forms (ICS-213 general message, resource request, welfare report) as compact CBOR with public field tables, plus a readable text form. no_std, shared by the node, the firmware and the phone app."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Blue Oak Model License 1.0.0 (see deny.toml), as in am-leaf and am-identity.
+minicbor = { version = "2.3", default-features = false, features = ["alloc"] }
+
+[features]
+default = []
+std = ["minicbor/std"]
