@@ -298,6 +298,7 @@ impl Split {
         if !self.cfg.beacons {
             return Vec::new();
         }
+        let minute = crate::backbone::minutes(now_ms);
         let mut give: Vec<Vec<u8>> = Vec::new();
         if serving(from) {
             if let Some((b, _)) = self.own.get(&from) {
@@ -313,12 +314,11 @@ impl Split {
             }
             give.extend(
                 self.caches[from as usize]
-                    .for_peer(&id, PER_MEETING)
+                    .for_peer(&id, PER_MEETING, minute, serving(to))
                     .into_iter()
                     .map(|c| c.bytes.clone()),
             );
         }
-        let minute = crate::backbone::minutes(now_ms);
         // What `to`'s hellos list: a serving gateway only its own view, any other node
         // the views it carries.
         let own_view = serving(to)
@@ -326,9 +326,9 @@ impl Split {
             .flatten();
         let has: Vec<am_catalog::beacon::ViewTag> = match own_view {
             Some(p) => vec![am_catalog::beacon::tag(&p.view)],
-            None => self.caches[to as usize].view_tags(4),
+            None => self.caches[to as usize].view_tags(4, minute),
         };
-        let resend = if self.caches[from as usize].views() > 1 {
+        let resend = if self.caches[from as usize].views(minute) > 1 {
             RESEND_MS
         } else {
             RESEND_CALM_MS
