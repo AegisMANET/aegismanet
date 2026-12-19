@@ -39,8 +39,9 @@
 //! hop; a new one goes at once to every neighbour in contact. A gateway's router
 //! passes the beacons it receives to its backbone driver, which dials a gateway whose
 //! beacon shows a different view of the backbone. Every hello lists 4-byte tags of the
-//! views its sender carries, and a node hands a neighbour only beacons of views that
-//! neighbour does not list. While the backbone is one, every node carries the same one
+//! views its sender carries (a serving gateway lists only its own, so it keeps being
+//! fed the others), and a node hands a neighbour only beacons of views that neighbour
+//! does not list. While the backbone is one, every node carries the same one
 //! view and no beacons move at all; the cost is five bytes per hello. Besides that, a
 //! view goes to the same neighbour at most every [`BEACON_RESEND_MS`] while the node
 //! carries more than one view that is not stale (a split is in sight), and every
@@ -1834,12 +1835,16 @@ impl Router {
         }
     }
 
-    /// Tags of the views this node carries, its own first: what its hellos list.
+    /// What this node's hellos list: the views it carries. A serving gateway lists only
+    /// its own, so that neighbours keep handing it fresh beacons of every other view
+    /// (at most every [`BEACON_RESEND_MS`]): it is their consumer, and a split it
+    /// could not heal when it first heard of it (the internet was still cut) needs
+    /// another beacon later.
     fn view_tags(&self) -> Vec<ViewTag> {
-        let mut v: Vec<ViewTag> = peek_beacon(&self.own_beacon)
-            .map(|p| view_tag(&p.view))
-            .into_iter()
-            .collect();
+        if let Some(p) = peek_beacon(&self.own_beacon) {
+            return vec![view_tag(&p.view)];
+        }
+        let mut v: Vec<ViewTag> = Vec::new();
         for t in self.beacons.view_tags(crate::wire::HELLO_VIEWS) {
             if v.len() < crate::wire::HELLO_VIEWS && !v.contains(&t) {
                 v.push(t);
