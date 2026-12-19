@@ -33,14 +33,17 @@
 //!
 //! The radio mesh carries news of backbone splits across cuts in the internet (see
 //! `am_catalog::beacon`). A serving gateway hands its signed beacon to every neighbour
-//! it meets, and every node keeps the newest beacons of up to [`BEACONS_CARRIED`]
-//! gateways and hands up to [`BEACONS_PER_MEETING`] of them to each serving gateway it
-//! meets. A gateway's router passes the beacons it receives to its backbone driver,
-//! which dials a gateway whose beacon shows a different view of the backbone. The same
-//! beacon goes to the same neighbour at most every [`BEACON_RESEND_MS`], so on a slow
-//! channel this is a frame of about 200 bytes per neighbour per half hour. Beacons do
-//! not go on leaf links or over the backbone itself. They are signed, not encrypted, so
-//! they may use amateur links.
+//! it meets. Every node keeps the newest beacon of each of up to [`BEACONS_CARRIED`]
+//! views of the backbone (distinct catalog summaries) and hands up to
+//! [`BEACONS_PER_MEETING`] of them to each neighbour, so beacons cross the mesh hop by
+//! hop; a new one goes at once to serving gateways in contact. A gateway's router
+//! passes the beacons it receives to its backbone driver, which dials a gateway whose
+//! beacon shows a different view of the backbone. A view goes to the same neighbour at
+//! most every [`BEACON_RESEND_MS`], and never back to the neighbour it came from within
+//! that time. While the backbone is one there is one view, so on a slow channel this is
+//! at most one frame of about 200 bytes per neighbour per half hour. Beacons do not go
+//! on leaf links or over the backbone itself. They are signed, not encrypted, so they
+//! may use amateur links.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -96,11 +99,11 @@ pub const NAMES: usize = 4096;
 const GATEWAY_FORGET_MS: u64 = 24 * 3_600_000;
 /// Most gateways remembered.
 const GATEWAYS_KEPT: usize = 64;
-/// Gateways whose newest backbone beacon a node carries.
-pub const BEACONS_CARRIED: usize = 8;
-/// Carried beacons handed to one serving gateway at a meeting.
-pub const BEACONS_PER_MEETING: usize = 3;
-/// The same gateway's beacon goes to the same neighbour at most this often.
+/// Views of the backbone whose newest beacon a node carries.
+pub const BEACONS_CARRIED: usize = 4;
+/// Carried beacons handed to one neighbour at a meeting.
+pub const BEACONS_PER_MEETING: usize = 2;
+/// The same view goes to the same neighbour at most this often.
 pub const BEACON_RESEND_MS: u64 = 30 * 60_000;
 /// Beacons waiting for this node's backbone driver, at most.
 const BEACONS_FOR_DRIVER: usize = 64;
@@ -298,8 +301,8 @@ pub struct Router {
     beacons: BeaconCache,
     /// This gateway's own beacon, from the backbone driver, while serving.
     own_beacon: Vec<u8>,
-    /// When each gateway's beacon last went to each neighbour.
-    beacon_sent: HashMap<(NodeId, [u8; 32]), u64>,
+    /// When each view last went to, or came from, each neighbour.
+    beacon_sent: HashMap<(NodeId, [u8; 16]), u64>,
     /// Beacons received, for this node's backbone driver.
     beacons_for_driver: Vec<Vec<u8>>,
     stats: Counters,
@@ -1217,7 +1220,7 @@ impl Router {
             }
             Body::Hello(h) => self.on_hello(peer, carrier, link, h, now, out),
             Body::Name(n) => self.on_name(peer, &n, now),
-            Body::Beacon(b) => self.on_beacon(&b, now, out),
+            Body::Beacon(b) => self.on_beacon(peer, &b, now, out),
             Body::Bundle(b) => self.on_bundle(peer, carrier, link, *b, now, out),
             Body::Ack { src, seq, status } => {
                 self.on_ack(
@@ -1275,7 +1278,7 @@ impl Router {
         out: &mut Vec<Action>,
     ) {
         self.note_gateway(peer, carrier, wh.gateway, !wh.out_of_service, now);
-        self.hand_beacons(peer, link, wh.gateway && !wh.out_of_service, now, out);
+        self.hand_beacons(peer, link, now, out);
         let key = (peer, carrier);
         let reopen = match self.contacts.get(&key) {
             None => true,
@@ -1769,17 +1772,9 @@ impl Router {
         }
     }
 
-    /// Give `peer` this gateway's own beacon, and, if `peer` is a serving gateway, the
-    /// newest beacons carried from other gateways; each at most every
-    /// [`BEACON_RESEND_MS`].
-    fn hand_beacons(
-        &mut self,
-        peer: NodeId,
-        link: &LinkId,
-        peer_serves: bool,
-        now: u64,
-        out: &mut Vec<Action>,
-    ) {
+    /// Give `peer` this gateway's own beacon and the newest carried beacons of other
+    /// views; each view at most every [`BEACON_RESEND_MS`].
+    fn hand_beacons(&mut self, peer: NodeId, link: &LinkId, now: u64, out: &mut Vec<Action>) {
         if !self
             .links
             .get(link)
@@ -1787,40 +1782,40 @@ impl Router {
         {
             return;
         }
-        let mut give: Vec<([u8; 32], Vec<u8>)> = Vec::new();
-        if let Some((k, _)) = peek_beacon(&self.own_beacon) {
-            give.push((k, self.own_beacon.clone()));
+        let mut give: Vec<([u8; 16], Vec<u8>)> = Vec::new();
+        if let Some(p) = peek_beacon(&self.own_beacon) {
+            give.push((p.view, self.own_beacon.clone()));
         }
-        if peer_serves {
-            give.extend(
-                self.beacons
-                    .for_gateway(&peer.0, BEACONS_PER_MEETING)
-                    .into_iter()
-                    .map(|c| (c.key, c.bytes.clone())),
-            );
-        }
-        for (key, b) in give {
+        give.extend(
+            self.beacons
+                .for_peer(&peer.0, BEACONS_PER_MEETING)
+                .into_iter()
+                .map(|c| (c.view, c.bytes.clone())),
+        );
+        for (view, b) in give {
             if self
                 .beacon_sent
-                .get(&(peer, key))
+                .get(&(peer, view))
                 .is_some_and(|t| now.saturating_sub(*t) < BEACON_RESEND_MS)
             {
                 continue;
             }
             if self.send(link, peer.0, Body::Beacon(b), None, out) {
-                self.beacon_sent.insert((peer, key), now);
+                self.beacon_sent.insert((peer, view), now);
                 self.stats.beacons_sent += 1;
             }
         }
     }
 
-    /// A beacon heard: carry it, hand it on to serving gateways in contact now, and, on
-    /// a gateway, pass it to the backbone driver.
-    fn on_beacon(&mut self, b: &[u8], now: u64, out: &mut Vec<Action>) {
-        let Some((key, _)) = peek_beacon(b) else {
+    /// A beacon heard from `from`: carry it, hand it on to serving gateways in contact
+    /// now, and, on a gateway, pass it to the backbone driver.
+    fn on_beacon(&mut self, from: NodeId, b: &[u8], now: u64, out: &mut Vec<Action>) {
+        let Some(p) = peek_beacon(b) else {
             return;
         };
-        if key[..16] == self.me.0 {
+        // `from` has this view: do not hand it back.
+        self.beacon_sent.insert((from, p.view), now);
+        if p.key[..16] == self.me.0 {
             return;
         }
         let min = u32::try_from(now / 60_000).unwrap_or(u32::MAX);
@@ -1832,15 +1827,16 @@ impl Router {
             let serving: Vec<(NodeId, LinkId)> = self
                 .contacts
                 .iter()
-                .filter(|((p, _), c)| {
+                .filter(|((peer, _), c)| {
                     c.hello_rcvd_ms.is_some()
-                        && key[..16] != p.0
-                        && self.gateways.get(p).is_some_and(|g| g.serving)
+                        && *peer != from
+                        && p.key[..16] != peer.0
+                        && self.gateways.get(peer).is_some_and(|g| g.serving)
                 })
-                .map(|((p, _), c)| (*p, c.link.clone()))
+                .map(|((peer, _), c)| (*peer, c.link.clone()))
                 .collect();
             for (peer, link) in serving {
-                self.hand_beacons(peer, &link, true, now, out);
+                self.hand_beacons(peer, &link, now, out);
             }
         }
     }
