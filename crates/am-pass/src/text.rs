@@ -1,5 +1,5 @@
 //! Text in any script: fonts found on this computer (or given with `--font`), shaped
-//! with rustybuzz so Arabic joins and Indic scripts form their clusters, laid out in
+//! with HarfRust so Arabic joins and Indic scripts form their clusters, laid out in
 //! visual order with the Unicode bidirectional algorithm, and embedded in the PDF as a
 //! subset (see [`crate::pdf::Page::embed`]).
 //!
@@ -73,12 +73,12 @@ impl std::fmt::Debug for FontSet {
 }
 
 fn usable(data: &[u8], index: u32) -> bool {
-    let Ok(f) = ttf_parser::Face::parse(data, index) else {
+    let Ok(f) = skrifa::FontRef::from_index(data, index) else {
         return false;
     };
-    let t = f.tables();
+    let has = |t: &[u8; 4]| f.table_data(skrifa::Tag::new(t)).is_some();
     // Outlines we can embed; no colour-bitmap-only faces (emoji).
-    (t.glyf.is_some() || t.cff.is_some()) && t.cbdt.is_none() && t.sbix.is_none()
+    (has(b"glyf") || has(b"CFF ")) && !has(b"CBDT") && !has(b"sbix")
 }
 
 impl FontSet {
@@ -154,12 +154,14 @@ impl FontSet {
     fn covers(&self, id: fontdb::ID, text: &str) -> bool {
         self.db
             .with_face_data(id, |data, index| {
-                let Ok(f) = ttf_parser::Face::parse(data, index) else {
+                use skrifa::MetadataProvider as _;
+                let Ok(f) = skrifa::FontRef::from_index(data, index) else {
                     return false;
                 };
+                let map = f.charmap();
                 text.chars()
                     .filter(|c| !c.is_whitespace() && !is_mark_or_control(*c))
-                    .all(|c| f.glyph_index(c).is_some())
+                    .all(|c| map.map(c).is_some())
             })
             .unwrap_or(false)
     }
@@ -219,6 +221,8 @@ impl Run {
 pub struct Line {
     /// Runs, left to right.
     pub runs: Vec<Run>,
+    /// The text in reading order, for copying and searching the PDF.
+    pub text: String,
 }
 
 impl Line {
@@ -267,16 +271,18 @@ fn font_runs<'a>(fonts: &FontSet, text: &'a str) -> Option<Vec<(Face, &'a str)>>
 }
 
 fn shape_run(face: &Face, text: &str, rtl: bool) -> Option<Run> {
-    let f = rustybuzz::Face::from_slice(&face.data, face.index)?;
-    let mut buf = rustybuzz::UnicodeBuffer::new();
-    buf.push_str(text);
-    buf.guess_segment_properties();
-    buf.set_direction(if rtl {
-        rustybuzz::Direction::RightToLeft
+    let data: Arc<dyn AsRef<[u8]> + Send + Sync> = face.data.clone();
+    let f = harfrust::Font::new(data, face.index)?;
+    let shaper = harfrust::ShaperFont::new(&f);
+    let mut out = harfrust::Buffer::new();
+    out.push_str(text);
+    out.guess_segment_properties();
+    out.set_direction(if rtl {
+        harfrust::Direction::RightToLeft
     } else {
-        rustybuzz::Direction::LeftToRight
+        harfrust::Direction::LeftToRight
     });
-    let out = rustybuzz::shape(&f, &[], buf);
+    harfrust::shape(&shaper, &mut out, harfrust::ShapeOptions::new()).ok()?;
     let infos = out.glyph_infos();
     let pos = out.glyph_positions();
     // Cluster starts, in text order, to cut the text each glyph starts.
@@ -310,7 +316,7 @@ fn shape_run(face: &Face, text: &str, rtl: bool) -> Option<Run> {
         .collect();
     Some(Run {
         face: face.clone(),
-        upem: u16::try_from(f.units_per_em()).unwrap_or(1000),
+        upem: f.units_per_em().max(1),
         glyphs,
     })
 }
@@ -336,7 +342,10 @@ pub fn shape(fonts: &FontSet, text: &str) -> Option<Line> {
             }
         }
     }
-    Some(Line { runs })
+    Some(Line {
+        runs,
+        text: text.to_string(),
+    })
 }
 
 /// Whether the PDF standard fonts can print `text` (Latin-1 only).

@@ -99,6 +99,14 @@ impl Page {
     /// A shaped line (see [`crate::text`]) with its baseline starting at (`x`, `y`),
     /// in fonts embedded as subsets.
     pub fn line_of(&mut self, line: &crate::text::Line, size: f32, x: f32, y: f32) {
+        // Shaping can merge, split and reorder characters (Indic clusters, right to left),
+        // so a per-glyph ToUnicode map alone does not give the text back: the whole line
+        // carries its text in reading order (PDF 14.9.4).
+        let mut actual = String::from("FEFF");
+        for u in line.text.encode_utf16() {
+            let _ = write!(actual, "{u:04X}");
+        }
+        self.op(&format!("/Span << /ActualText <{actual}> >> BDC"));
         let mut pen = x;
         for run in &line.runs {
             let k = self
@@ -132,6 +140,7 @@ impl Page {
             ops.push_str("ET");
             self.op(&ops);
         }
+        self.op("EMC");
     }
 
     /// A filled rectangle.
@@ -267,15 +276,16 @@ fn subset_tag(e: &Embedded) -> String {
 /// The five objects of an embedded subset font, numbered from `first`: the Type 0
 /// font, its CID font, the font descriptor, the font file and the ToUnicode map.
 fn font_objects(e: &Embedded, first: usize) -> Option<Vec<Vec<u8>>> {
-    let face = ttf_parser::Face::parse(&e.face.data, e.face.index).ok()?;
+    use skrifa::instance::{LocationRef, Size};
+    use skrifa::MetadataProvider as _;
+    let face = skrifa::FontRef::from_index(&e.face.data, e.face.index).ok()?;
     let data = subsetter::subset(&e.face.data, e.face.index, &e.remap).ok()?;
-    let k = 1000.0 / f32::from(face.units_per_em());
+    let m = face.metrics(Size::unscaled(), LocationRef::default());
+    let k = 1000.0 / f32::from(m.units_per_em.max(1));
     let ps: String = face
-        .names()
-        .into_iter()
-        .find(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
-        .and_then(|n| n.to_string())
-        .unwrap_or_else(|| e.face.name.clone())
+        .localized_strings(skrifa::string::StringId::POSTSCRIPT_NAME)
+        .english_or_first()
+        .map_or_else(|| e.face.name.clone(), |n| n.to_string())
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .collect();
@@ -284,19 +294,20 @@ fn font_objects(e: &Embedded, first: usize) -> Option<Vec<Vec<u8>>> {
         subset_tag(e),
         if ps.is_empty() { "Font" } else { &ps }
     );
-    let cff = face.tables().cff.is_some();
+    let cff = face.table_data(skrifa::Tag::new(b"CFF ")).is_some();
+    let advances = face.glyph_metrics(Size::unscaled(), LocationRef::default());
     let widths: Vec<String> = e
         .remap
         .remapped_gids()
         .map(|old| {
-            let w = face
-                .glyph_hor_advance(ttf_parser::GlyphId(old))
-                .unwrap_or(0);
-            format!("{}", (f32::from(w) * k).round())
+            let w = advances
+                .advance_width(skrifa::GlyphId::new(u32::from(old)))
+                .unwrap_or(0.0);
+            format!("{}", (w * k).round())
         })
         .collect();
-    let bb = face.global_bounding_box();
-    let s = |v: i16| (f32::from(v) * k).round();
+    let bb = m.bounds.unwrap_or_default();
+    let s = |v: f32| (v * k).round();
     let (n0, n1, n2, n3, n4) = (first, first + 1, first + 2, first + 3, first + 4);
     let type0 = format!(
         "<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /Identity-H \
@@ -318,9 +329,9 @@ fn font_objects(e: &Embedded, first: usize) -> Option<Vec<Vec<u8>>> {
         s(bb.y_min),
         s(bb.x_max),
         s(bb.y_max),
-        s(face.ascender()),
-        s(face.descender()),
-        s(face.capital_height().unwrap_or(face.ascender())),
+        s(m.ascent),
+        s(m.descent),
+        s(m.cap_height.unwrap_or(m.ascent)),
         if cff { "FontFile3" } else { "FontFile2" }
     );
     let file = if cff {
