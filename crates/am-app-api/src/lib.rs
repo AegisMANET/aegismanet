@@ -182,6 +182,11 @@ pub fn router(st: AppState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route("/persons/sign-out", axum::routing::post(h::person_sign_out))
+        .route("/persons/recover", axum::routing::post(h::recover_person))
+        .route(
+            "/persons/me/archive/download",
+            axum::routing::post(h::download_own_archive),
+        )
         .route("/persons/me/identity", get(h::person_identity))
         .route("/persons/me/directory", put(h::person_listing))
         .route(

@@ -501,6 +501,77 @@ pub async fn keep_archive_for(
     Ok(r)
 }
 
+/// Body of `POST /persons/me/archive/download`.
+#[derive(Deserialize)]
+pub struct DownloadBody {
+    password: String,
+    #[serde(default)]
+    card: Option<String>,
+}
+
+/// The caller downloads the archive this node keeps for them, still sealed under their
+/// password (checked first).
+pub async fn download_own_archive(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<DownloadBody>,
+) -> R {
+    use base64::Engine as _;
+    let p = principal(&st, &h)?;
+    let node = st.node.clone();
+    let (file_name, bytes) =
+        tokio::task::spawn_blocking(move || node.kept_archive(&p, &b.password, b.card.as_deref()))
+            .await
+            .map_err(|e| am_host::HostError::Refused(format!("archive task: {e}")))??;
+    Ok(Json(json!({
+        "file_name": file_name,
+        "archive": base64::engine::general_purpose::STANDARD.encode(&bytes),
+    })))
+}
+
+/// Body of `POST /persons/recover`.
+#[derive(Deserialize)]
+pub struct RecoverBody {
+    /// The recovery card's code.
+    code: String,
+    /// Their address or handle, if this node may not know them.
+    #[serde(default)]
+    address: Option<String>,
+    /// The new archive's password.
+    password: String,
+    #[serde(default = "yes")]
+    list_in_directory: bool,
+    #[serde(default = "yes")]
+    keep: bool,
+}
+
+/// Rebuild a lost archive from the recovery card. Needs no token: the card is the
+/// credential. Returns the new archive file (base64) and the address.
+pub async fn recover_person(State(st): State<AppState>, Json(b): Json<RecoverBody>) -> R {
+    use base64::Engine as _;
+    let node = st.node.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        node.recover_person(&am_host::Recovery {
+            code: &b.code,
+            address: b.address.as_deref(),
+            password: &b.password,
+            list_in_directory: b.list_in_directory,
+            keep: b.keep,
+        })
+    })
+    .await
+    .map_err(|e| am_host::HostError::Refused(format!("recover task: {e}")))??;
+    let handle = r.address.split('@').next().unwrap_or_default().to_string();
+    Ok(Json(json!({
+        "address": r.address,
+        "fingerprint": r.fingerprint,
+        "identity_id": r.identity_id,
+        "version": r.version,
+        "file_name": format!("{handle}.aegis"),
+        "archive": base64::engine::general_purpose::STANDARD.encode(&r.archive),
+    })))
+}
+
 /// Body of `POST /persons/me/password`.
 #[derive(Deserialize)]
 pub struct PasswordChange {

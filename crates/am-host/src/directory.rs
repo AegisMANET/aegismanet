@@ -412,6 +412,23 @@ impl PersonDirectory {
             .is_some_and(|e| e.listed && !e.forgotten && live(e, now))
     }
 
+    /// What this node knows of a person by identity id, forgotten entries included:
+    /// their identity document (hex, empty if none) and address from this node's own
+    /// entry, or else the address a gateway shared, with no document.
+    #[must_use]
+    pub fn known(&self, identity_id: &str) -> Option<(String, String)> {
+        if let Some(e) = self.entries.read().expect("lock").get(identity_id) {
+            return Some((e.identity_doc.clone(), e.address.clone()));
+        }
+        let id = util::unhex::<16>(identity_id)?;
+        self.shared
+            .read()
+            .expect("lock")
+            .get(&id)
+            .filter(|s| !s.address.is_empty())
+            .map(|s| (String::new(), s.address.clone()))
+    }
+
     /// Every entry of this node, listed or not, most recently seen first (for admins).
     #[must_use]
     pub fn entries(&self) -> Vec<DirectoryEntry> {
