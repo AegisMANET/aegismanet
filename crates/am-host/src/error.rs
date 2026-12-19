@@ -2,6 +2,10 @@
 
 use std::fmt;
 
+/// The [`HostError::Refused`] message for an archive that opens only with its recovery
+/// code as well as its password. Clients match it to ask for the code.
+pub const CARD_REQUIRED: &str = "this archive also needs its recovery code";
+
 /// An error from the host runtime or one of its components.
 #[derive(Debug)]
 pub enum HostError {

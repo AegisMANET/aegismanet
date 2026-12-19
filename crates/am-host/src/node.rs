@@ -818,9 +818,12 @@ impl Node {
             &ReadPolicy::default(),
         )
         .map_err(|e| match e {
-            crate::am_identity::Error::ArchiveLocked => HostError::Unauthorized,
+            // Not Unauthorized: the session is fine, only this password is wrong.
+            crate::am_identity::Error::ArchiveLocked => {
+                HostError::Refused("wrong current password".into())
+            }
             crate::am_identity::Error::CardRequired => {
-                HostError::Refused("this archive also needs its recovery code".into())
+                HostError::Refused(crate::error::CARD_REQUIRED.into())
             }
             other => HostError::Refused(format!("archive: {other}")),
         })?;
@@ -1367,7 +1370,7 @@ impl Node {
             // Not Unauthorized: the session is fine, only this password is wrong.
             crate::am_identity::Error::ArchiveLocked => HostError::Refused("wrong password".into()),
             crate::am_identity::Error::CardRequired => {
-                HostError::Refused("this archive also needs its recovery code".into())
+                HostError::Refused(crate::error::CARD_REQUIRED.into())
             }
             other => HostError::Refused(format!("archive: {other}")),
         })?;
