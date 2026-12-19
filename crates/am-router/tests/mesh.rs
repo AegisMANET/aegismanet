@@ -433,8 +433,12 @@ async fn a_node_carries_a_gateway_beacon_to_another_gateway() {
         g.beacons_in.contains(&own).then_some(())
     })
     .await;
-    // The carrier keeps both gateways' beacons; gw1 also heard gw2's through it.
-    assert_eq!(status(&carrier)["beacons_carried"], 2);
+    // The carrier keeps both gateways' beacons; gw1 also heard gw2's through it. The
+    // carrier can hand gw1's beacon to gw2 before it has heard gw2's own, so wait.
+    until("both beacons at the carrier", || {
+        (status(&carrier)["beacons_carried"] == 2).then_some(())
+    })
+    .await;
     until("beacon at the first gateway", || {
         let d = gw1.gateway();
         let g = d.lock().unwrap();
