@@ -1930,6 +1930,17 @@ impl Node {
                         node_secret: self.inner.node_secret.clone(),
                         gateway: self.inner.gateway.clone(),
                         directory: self.inner.directory.clone(),
+                        state_dir: self.inner.state_dir.clone(),
+                        // A bad `[trust]` section is reported where persons sign in;
+                        // drivers then see no roots.
+                        trust: self
+                            .inner
+                            .cfg
+                            .read()
+                            .expect("lock")
+                            .trust
+                            .to_config()
+                            .unwrap_or_default(),
                     };
                     inst.status = match driver.start(ctx) {
                         Ok(()) => {

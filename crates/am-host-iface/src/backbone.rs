@@ -37,6 +37,20 @@
 //! **Reachability.** Once a gateway is connected, the driver asks it to dial back each
 //! of this node's addresses, and publishes only those that answered, with the
 //! resulting reach byte.
+//!
+//! **Address book.** Every gateway seen in the catalog or configured as a seed goes
+//! into an address book (`am_catalog::book`) that outlives its record by 14 days and
+//! is saved in the state directory. Gateways whose records have lapsed are dialed
+//! again with a backoff from 1 to 15 minutes, a few at a time, so that the two sides of
+//! a cut find each other again on their own once it heals. Seeds are pinned and never
+//! forgotten.
+//!
+//! **Credentials.** A gateway's own `gateway.operate` chain, if the operator put one in
+//! `<state_dir>/gateway-credential` (hex, as `am-cli trust issue` writes it), goes
+//! into its record. Records are checked against the node's `[trust]` roots. With
+//! `require_credential`, uncredentialed gateways are not used as exits, but their
+//! records are still stored and synced, so gateways with different settings keep one
+//! catalog.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -46,8 +60,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use am_backbone::{reach, Backbone, Config, Frame, Key, RendezvousRequest};
 use am_catalog::sync::Message;
 use am_catalog::{
-    Catalog, DirBody, DirRecord, Egress, Endpoint, Listing, Minutes, Policy, Reach, Record,
-    RecordBody,
+    AddressBook, BookEntry, Catalog, DirBody, DirRecord, Egress, Endpoint, Listing, Minutes,
+    Policy, Reach, Record, RecordBody,
 };
 use am_geo::Cell;
 use am_host::caps::{InterfaceKind, LinkCapabilities};
@@ -69,6 +83,10 @@ const fn default_port() -> u16 {
 
 const fn yes() -> bool {
     true
+}
+
+const fn default_book_size() -> usize {
+    4096
 }
 
 /// One seed gateway.
@@ -98,9 +116,13 @@ pub struct BackboneConfig {
     /// Bind to loopback only, and accept loopback endpoints (tests).
     #[serde(default)]
     pub loopback_only: bool,
-    /// Refuse catalog records without a `gateway.operate` credential.
+    /// Use only gateways with a valid `gateway.operate` credential as exits. Records
+    /// without one are still stored and synced.
     #[serde(default)]
     pub require_credential: bool,
+    /// Most gateways the address book keeps, besides seeds.
+    #[serde(default = "default_book_size")]
+    pub address_book: usize,
     /// Seed gateways.
     #[serde(default)]
     pub peers: Vec<PeerConfig>,
@@ -169,6 +191,16 @@ const RECHECK: Duration = Duration::from_secs(30 * 60);
 const SYNC_EVERY: Duration = Duration::from_secs(60);
 /// Gateways from the catalog kept connected for sync, besides seeds and exits.
 const SYNC_PEERS: usize = 3;
+/// Gateways from the address book dialed per round, at most.
+const REDIAL_PER_ROUND: usize = 4;
+/// How often the address book is saved.
+const SAVE_BOOK_EVERY: Duration = Duration::from_secs(5 * 60);
+/// The address book's file in the state directory.
+const BOOK_FILE: &str = "backbone-book.json";
+/// This gateway's `gateway.operate` credential chain, hex, in the state directory
+/// (as `am-cli trust issue` writes it). Read at every publish, so it can be added or
+/// renewed without a restart.
+const CREDENTIAL_FILE: &str = "gateway-credential";
 
 const SYNC_MESSAGE: u8 = 1;
 const SYNC_RECORD: u8 = 2;
@@ -251,20 +283,28 @@ struct State {
     last_report: Option<DriverStatus>,
     /// Directory entries published, by identity id (hex): the `changed_s` published.
     published: HashMap<String, u64>,
+    /// Every gateway known, kept long after its record lapses.
+    book: AddressBook,
+    book_path: std::path::PathBuf,
+    /// Where this gateway's own `gateway.operate` chain is read from.
+    credential_path: std::path::PathBuf,
+    book_saved_at: Option<tokio::time::Instant>,
 }
 
 impl State {
-    /// Where to reach `key`: its seed entry, else its catalog record.
+    /// Where to reach `key`: its catalog record, else its seed entry, else the last
+    /// endpoints the address book has for it.
     fn endpoints(&self, key: &Key) -> Vec<Endpoint> {
-        if let Some((_, e)) = self.seeds.iter().find(|(k, _)| k == key) {
+        let raw: &[Vec<u8>] = if let Some(entry) = self.catalog.get(key) {
+            &entry.record.endpoints
+        } else if let Some((_, e)) = self.seeds.iter().find(|(k, _)| k == key) {
             return e.clone();
-        }
-        let Some(entry) = self.catalog.get(key) else {
+        } else if let Some(b) = self.book.get(key) {
+            &b.endpoints
+        } else {
             return Vec::new();
         };
-        let mut v: Vec<Endpoint> = entry
-            .record
-            .endpoints
+        let mut v: Vec<Endpoint> = raw
             .iter()
             .filter_map(|e| {
                 core::str::from_utf8(e)
@@ -276,10 +316,23 @@ impl State {
         v
     }
 
-    /// A gateway we deal with: a seed or in the catalog.
+    /// A gateway we deal with: a seed, in the catalog, or in the address book.
     fn known(&self, key: &Key) -> bool {
         *key != self.me
-            && (self.seeds.iter().any(|(k, _)| k == key) || self.catalog.get(key).is_some())
+            && (self.seeds.iter().any(|(k, _)| k == key)
+                || self.catalog.get(key).is_some()
+                || self.book.get(key).is_some())
+    }
+
+    /// Take in a record from sync or from this node, and note its endpoints.
+    fn insert(&mut self, r: Record, now: Minutes) -> Result<(), am_catalog::Refused> {
+        let key = r.key;
+        let endpoints = r.endpoints.clone();
+        self.catalog.insert(r, now)?;
+        if key != self.me {
+            self.book.learn(key, endpoints, now);
+        }
+        Ok(())
     }
 
     /// Gateways to keep connected: seeds, chosen exits, and a few more for sync
@@ -340,8 +393,14 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
     }
     let policy = Policy {
         require_credential: cfg.require_credential,
+        trust: ctx.trust.clone(),
         ..Policy::default()
     };
+    let book_path = ctx.state_dir.join(BOOK_FILE);
+    let mut book = load_book(&book_path, cfg.address_book);
+    for (k, eps) in &seeds {
+        book.pin(*k, eps.iter().map(Endpoint::to_bytes).collect(), now_min());
+    }
     let mut st = State {
         me: bb.key(),
         bb,
@@ -362,6 +421,10 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         check_slot: Arc::default(),
         last_report: None,
         published: HashMap::new(),
+        book,
+        book_path,
+        credential_path: ctx.state_dir.join(CREDENTIAL_FILE),
+        book_saved_at: None,
     };
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     loop {
@@ -387,6 +450,7 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
     for (_, t) in st.trying.drain() {
         t.abort();
     }
+    save_book(&st.book, &st.book_path);
     sink.status(DriverState::Stopped, "").await;
     if let Ok(bb) = Arc::try_unwrap(st.bb) {
         bb.close().await;
@@ -474,7 +538,7 @@ async fn sync_in(st: &mut State, ctx: &DriverContext, from: Key, b: &[u8]) {
         SYNC_RECORD => {
             if let Ok(r) = Record::decode(body) {
                 if r.key != st.me {
-                    let _ = st.catalog.insert(r, now_min());
+                    let _ = st.insert(r, now_min());
                 }
             }
         }
@@ -650,6 +714,7 @@ fn start_rendezvous(st: &mut State, key: Key, now: bool) {
 async fn maintain(st: &mut State, ctx: &DriverContext) {
     let now = now_min();
     st.catalog.expire(now);
+    st.book.expire(now);
     ctx.directory.expire_shared(now);
     let exits = choose_exits(st, now);
     let wanted = st.wanted(&exits);
@@ -659,12 +724,16 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
         .iter()
         .map(|e| e.record.key)
         .chain(st.seeds.iter().map(|(k, _)| *k))
+        .chain(st.book.iter().map(|(k, _)| *k))
         .filter(|k| *k != st.me)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
     for key in &connected {
         let up = st.bb.connected(key);
+        if up {
+            st.book.reached(key, now);
+        }
         match (up, st.links.contains_key(key)) {
             (true, false) => {
                 link_up(st, ctx, *key).await;
@@ -697,11 +766,122 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
             send_request(st, &req).await;
         }
     }
+    redial(st, &wanted, now);
     check_reach(st);
     let serving = publish(st, ctx, now);
     publish_directory(st, ctx, serving.is_ok());
     share(st, ctx, now, exits, serving);
     report(st, ctx).await;
+}
+
+/// Dial a few gateways from the address book that are not otherwise wanted: mostly
+/// ones whose records lapsed, which may be on the far side of a cut. Each attempt
+/// counts as failed until a connection shows up, which pushes the next one back.
+fn redial(st: &mut State, wanted: &BTreeSet<Key>, now: Minutes) {
+    let due = st.book.due(now, usize::MAX);
+    let mut n = 0;
+    for key in due {
+        if n >= REDIAL_PER_ROUND {
+            break;
+        }
+        if key == st.me || wanted.contains(&key) || st.bb.connected(&key) {
+            continue;
+        }
+        start_rendezvous(st, key, false);
+        st.book.failed(&key, now);
+        n += 1;
+    }
+    if st
+        .book_saved_at
+        .is_none_or(|t| t.elapsed() > SAVE_BOOK_EVERY)
+    {
+        save_book(&st.book, &st.book_path);
+        st.book_saved_at = Some(tokio::time::Instant::now());
+    }
+}
+
+/// This gateway's credential chain, if the operator installed one. A chain that does
+/// not decode is left out (and logged); the catalog decides whether one that does is
+/// valid.
+fn own_credential(path: &std::path::Path) -> Vec<am_catalog::Credential> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let chain = am_host::util::unhex_vec(text.trim())
+        .and_then(|b| am_catalog::Credential::decode_chain(&b).ok());
+    match chain {
+        Some(c) if c.len() <= am_catalog::MAX_CHAIN => c,
+        _ => {
+            tracing::warn!(path = %path.display(), "gateway credential unreadable; publishing without it");
+            Vec::new()
+        }
+    }
+}
+
+/// One saved address book entry.
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedEntry {
+    key: String,
+    endpoints: Vec<String>,
+    seen: Minutes,
+    #[serde(default)]
+    reached: Option<Minutes>,
+}
+
+fn load_book(path: &std::path::Path, cap: usize) -> AddressBook {
+    let mut book = AddressBook::new(cap);
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return book;
+    };
+    let Ok(saved) = serde_json::from_str::<Vec<SavedEntry>>(&text) else {
+        tracing::warn!(path = %path.display(), "backbone address book unreadable; starting empty");
+        return book;
+    };
+    let now = now_min();
+    for e in saved {
+        let Some(key) = am_host::util::unhex::<32>(&e.key) else {
+            continue;
+        };
+        book.restore(
+            key,
+            BookEntry {
+                endpoints: e.endpoints.into_iter().map(String::into_bytes).collect(),
+                seen: e.seen,
+                reached: e.reached,
+                fails: 0,
+                next_try: now,
+                pinned: false,
+            },
+        );
+    }
+    book.expire(now);
+    book
+}
+
+fn save_book(book: &AddressBook, path: &std::path::Path) {
+    let saved: Vec<SavedEntry> = book
+        .iter()
+        .map(|(k, e)| SavedEntry {
+            key: hex(k),
+            endpoints: e
+                .endpoints
+                .iter()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .collect(),
+            seen: e.seen,
+            reached: e.reached,
+        })
+        .collect();
+    let Ok(text) = serde_json::to_string(&saved) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .is_err()
+    {
+        tracing::debug!(path = %path.display(), "could not save the backbone address book");
+    }
 }
 
 async fn send_request(st: &State, req: &RendezvousRequest) {
@@ -803,14 +983,13 @@ fn publish(st: &mut State, ctx: &DriverContext, now: Minutes) -> Result<(), Stri
         egress: Egress(egress),
         reach: checked.reach,
         endpoints,
-        credential: Vec::new(),
+        credential: own_credential(&st.credential_path),
     };
     let sk = SigningKey::from_bytes(&st.secret);
     let rec = body
         .sign(|m| sk.sign(m).to_bytes())
         .map_err(|e| format!("record refused: {e:?}"))?;
-    st.catalog
-        .insert(rec, now)
+    st.insert(rec, now)
         .map_err(|e| format!("own record refused: {e:?}"))?;
     st.published_at = Some(tokio::time::Instant::now());
     // Tell connected gateways at once.
@@ -988,6 +1167,44 @@ mod tests {
         assert_eq!(p.endpoints, eps);
         let (_, parsed) = parse_peer(&p, false).unwrap();
         assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn own_credential_is_read_from_the_state_directory() {
+        use am_trust::{CredentialBody, Role, RoleSet};
+        let dir = std::env::temp_dir().join(format!(
+            "am-bb-cred-{}",
+            hex(&am_host::util::random_bytes::<8>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CREDENTIAL_FILE);
+        assert!(own_credential(&path).is_empty());
+        std::fs::write(&path, "not hex").unwrap();
+        assert!(own_credential(&path).is_empty());
+        let issuer = SigningKey::from_bytes(&[7; 32]);
+        let cred = CredentialBody {
+            serial: [1; 8],
+            issuer: issuer.verifying_key().to_bytes(),
+            subject: [9; 32],
+            subject_x25519: None,
+            roles: RoleSet::of(&[Role::GatewayOperate]),
+            incident: None,
+            cells: Vec::new(),
+            not_before: 0,
+            not_after: u32::MAX,
+            depth: 0,
+            org: *b"TEST",
+        }
+        .sign(|m| issuer.sign(m).to_bytes())
+        .unwrap();
+        let text = format!(
+            "{}\n",
+            hex(&am_catalog::Credential::encode_chain(std::slice::from_ref(
+                &cred
+            )))
+        );
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(own_credential(&path), vec![cred]);
     }
 
     #[test]

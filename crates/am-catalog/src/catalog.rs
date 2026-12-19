@@ -13,9 +13,12 @@ use crate::{Minutes, PublicKey};
 /// How a replica admits records.
 #[derive(Debug, Clone, Default)]
 pub struct Policy {
-    /// Refuse records without a valid `gateway.operate` chain. When false, they are
-    /// kept but ranked after credentialed records, and never chosen as the only exit
-    /// for SOS and Responder traffic.
+    /// Never choose a gateway without a valid `gateway.operate` chain as an exit.
+    /// Such records are still stored and synced either way, so that replicas with
+    /// different policies hold the same catalog (a policy that refused to store them
+    /// would split the backbone into one catalog per policy). When false, they are
+    /// ranked after credentialed records, and never chosen as the only exit for SOS
+    /// and Responder traffic.
     pub require_credential: bool,
     /// Roots for credential chains.
     pub trust: TrustConfig,
@@ -40,9 +43,6 @@ pub enum Refused {
     Regions,
     /// `home` is not an area cell.
     Home,
-    /// A credential is required and the chain does not grant `gateway.operate` to the
-    /// record's key in a cell containing `home`.
-    Credential,
 }
 
 /// What a replica holds for one gateway.
@@ -153,9 +153,6 @@ impl Catalog {
             .filter(|v| v.subject == record.key)
             .map(|v| v.org)
         };
-        if org.is_none() && self.policy.require_credential {
-            return Err(Refused::Credential);
-        }
         self.entries.insert(record.key, Entry { record, org });
         Ok(())
     }
@@ -180,7 +177,8 @@ impl Catalog {
     /// take an amateur hop), others any radio. Ranking: credentialed before not, then
     /// gateways serving the region before ones in nearer regions (by H3 grid distance
     /// to the record's home region), then how it can be reached ([`crate::Reach::rank`]), then newer
-    /// records. The second exit comes from
+    /// records. Under [`Policy::require_credential`] only credentialed gateways are
+    /// eligible. The second exit comes from
     /// another organisation than the first when an equally ranked one exists. When `responder` is set (SOS and Responder
     /// tiers), an uncredentialed gateway is used only alongside a credentialed one.
     #[must_use]
@@ -203,6 +201,7 @@ impl Catalog {
             .filter(|e| e.record.key != *me && e.record.expires > now)
             .filter(|e| need.0 == 0 || e.record.egress.has(need))
             .filter(|e| e.record.egress.0 != 0)
+            .filter(|e| !self.policy.require_credential || e.org.is_some())
             .filter_map(|e| {
                 let d = if e.record.regions.contains(&region) {
                     0

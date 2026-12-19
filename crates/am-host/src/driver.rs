@@ -228,6 +228,12 @@ pub struct DriverContext {
     /// The person directory, which a gateway's backbone driver shares with other
     /// gateways.
     pub directory: std::sync::Arc<crate::directory::PersonDirectory>,
+    /// The node's state directory, for drivers that keep something across restarts
+    /// (the backbone driver's address book).
+    pub state_dir: std::path::PathBuf,
+    /// The configured `[trust]` roots (trust model level 2), for drivers that check
+    /// credentials (the backbone driver's `gateway.operate` chains).
+    pub trust: am_trust::TrustConfig,
 }
 
 /// The node key's 32-byte Ed25519 seed. `Debug` does not show it.

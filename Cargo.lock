@@ -167,6 +167,7 @@ dependencies = [
  "am-host",
  "am-leaf",
  "am-router",
+ "am-trust",
  "am-types",
  "ed25519-dalek",
  "if-addrs",

@@ -146,21 +146,36 @@ fn admission_rules() {
     b.regions = region(VLC).disk(1);
     assert_eq!(c.insert(sign(b, 3), NOW), Ok(()));
 
-    // Credentials.
+    // Credentials. A strict replica stores what a lax one stores (so both hold one
+    // catalog), and differs only in which gateways it uses as exits.
     let mut strict = Catalog::new(policy(true));
-    assert_eq!(strict.insert(rec(4, VLC, 1), NOW), Err(Refused::Credential));
-    let mut b = body(4, VLC, 1);
-    b.credential = credential(4, region(VLC), *b"ORG1");
-    assert_eq!(strict.insert(sign(b, 4), NOW), Ok(()));
-    assert_eq!(strict.get(&pk(4)).unwrap().org, Some(*b"ORG1"));
-    // A credential for another place does not cover this home.
+    assert_eq!(strict.insert(rec(4, VLC, 1), NOW), Ok(()));
+    assert_eq!(strict.get(&pk(4)).unwrap().org, None);
     let mut b = body(5, VLC, 1);
-    b.credential = credential(5, region(ZGZ), *b"ORG1");
-    assert_eq!(strict.insert(sign(b, 5), NOW), Err(Refused::Credential));
-    // Someone else's credential does not help.
+    b.credential = credential(5, region(VLC), *b"ORG1");
+    assert_eq!(strict.insert(sign(b, 5), NOW), Ok(()));
+    assert_eq!(strict.get(&pk(5)).unwrap().org, Some(*b"ORG1"));
+    // A credential for another place does not cover this home.
     let mut b = body(6, VLC, 1);
-    b.credential = credential(4, region(VLC), *b"ORG1");
-    assert_eq!(strict.insert(sign(b, 6), NOW), Err(Refused::Credential));
+    b.credential = credential(6, region(ZGZ), *b"ORG1");
+    assert_eq!(strict.insert(sign(b, 6), NOW), Ok(()));
+    assert_eq!(strict.get(&pk(6)).unwrap().org, None);
+    // Someone else's credential does not help.
+    let mut b = body(7, VLC, 1);
+    b.credential = credential(5, region(VLC), *b"ORG1");
+    assert_eq!(strict.insert(sign(b, 7), NOW), Ok(()));
+    assert_eq!(strict.get(&pk(7)).unwrap().org, None);
+    let me = pk(99);
+    let used: Vec<PublicKey> = strict
+        .exits(region(VLC), Protection::SignedOnly, false, 6, &me, NOW)
+        .iter()
+        .map(|e| e.record.key)
+        .collect();
+    assert_eq!(used, vec![pk(5)]);
+    // A replica with a strict policy still passes uncredentialed records on in sync.
+    let mut lax = Catalog::new(policy(false));
+    reconcile(&mut strict, &mut lax);
+    assert_eq!(lax.len(), strict.len());
 
     // Once the held record lapses, a lower sequence number is accepted again.
     let mut b = body(1, VLC, 1);
