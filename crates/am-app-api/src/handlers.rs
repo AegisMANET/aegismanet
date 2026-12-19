@@ -612,6 +612,9 @@ pub struct SignInBody {
     /// Who signs in, when the node keeps their archive: `admin`, a handle or an address.
     #[serde(default)]
     name: Option<String>,
+    /// A boarding pass, as scanned (`AMPASS:…`), instead of an archive or a name.
+    #[serde(default)]
+    pass: Option<String>,
     password: String,
     /// Recovery card code, if the archive needs it.
     #[serde(default)]
@@ -630,9 +633,10 @@ fn yes() -> bool {
     true
 }
 
-/// Sign a person in, by name and password from the archive this node keeps, or from
-/// their archive file. Needs no token: these are the credentials. Returns the principal
-/// and the session token.
+/// Sign a person in, by name and password from the archive this node keeps, from their
+/// archive file, or with a boarding pass and its password. A pass scanned into the name
+/// field counts as a pass. Needs no token: these are the credentials. Returns the
+/// principal and the session token.
 pub async fn person_sign_in(
     State(st): State<AppState>,
     Json(b): Json<SignInBody>,
@@ -648,17 +652,24 @@ pub async fn person_sign_in(
         })
         .transpose()?;
     let node = st.node.clone();
-    let signed = tokio::task::spawn_blocking(move || match (&archive, &b.name) {
-        (Some(archive), _) => node.sign_in(&am_host::SignIn {
+    let pass = b.pass.clone().or_else(|| {
+        b.name
+            .as_deref()
+            .filter(|n| am_host::am_identity::pass::Pass::is_pass_text(n))
+            .map(str::to_string)
+    });
+    let signed = tokio::task::spawn_blocking(move || match (&pass, &archive, &b.name) {
+        (Some(pass), _, _) => node.sign_in_pass(pass, &b.password),
+        (None, Some(archive), _) => node.sign_in(&am_host::SignIn {
             archive,
             password: b.password.as_bytes(),
             card: b.card.as_deref(),
             list_in_directory: b.list_in_directory,
             keep: b.keep,
         }),
-        (None, Some(name)) => node.sign_in_name(name, &b.password, b.card.as_deref()),
-        (None, None) => Err(am_host::HostError::Refused(
-            "give your name, or your archive file".into(),
+        (None, None, Some(name)) => node.sign_in_name(name, &b.password, b.card.as_deref()),
+        (None, None, None) => Err(am_host::HostError::Refused(
+            "give your name, your archive file or your boarding pass".into(),
         )),
     })
     .await

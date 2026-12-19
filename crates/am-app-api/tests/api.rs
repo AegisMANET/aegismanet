@@ -756,6 +756,86 @@ async fn everyone_is_a_person_and_admin_rights_are_local() {
 }
 
 #[tokio::test]
+async fn person_signs_in_with_a_boarding_pass() {
+    use am_host::am_identity::archive::{self, Contents, KdfParams};
+    use am_host::am_identity::pass;
+    use base64::Engine as _;
+    let t = start().await;
+    let p = t.port;
+    let h = format!("127.0.0.1:{p}");
+    let now = u32::try_from(am_host::util::now_ms() / 60_000).unwrap();
+    let (mut c, _) = Contents::create("pia", now - 10).unwrap();
+    let ps = pass::issue(
+        &mut c,
+        b"tulip-ferry-orbit",
+        now - 5,
+        60,
+        KdfParams::LOW_MEMORY,
+    )
+    .unwrap();
+    let text = ps.to_text();
+    let sign_in = |body: String| {
+        let h = h.clone();
+        async move { req(p, "POST", "/api/v1/persons/sign-in", &h, None, Some(&body)).await }
+    };
+
+    // Wrong password; then right, by the pass field and by the name field (a USB
+    // scanner types into whichever field has focus).
+    let (code, _) = sign_in(format!(r#"{{"pass":"{text}","password":"nope"}}"#)).await;
+    assert_eq!(code, 401);
+    let (code, out) = sign_in(format!(
+        r#"{{"pass":"{text}","password":"tulip-ferry-orbit"}}"#
+    ))
+    .await;
+    assert_eq!(code, 200, "{out}");
+    let (code, out) = sign_in(format!(
+        r#"{{"name":"{}","password":"tulip-ferry-orbit"}}"#,
+        text.to_lowercase()
+    ))
+    .await;
+    assert_eq!(code, 200, "{out}");
+    let json: serde_json::Value =
+        serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let token = json["token"].as_str().unwrap().to_string();
+    assert_eq!(json["principal"]["name"], c.identity.handle().as_str());
+    assert_eq!(json["principal"]["responder"], false);
+    // A pass session lasts hours, not the pass's lifetime.
+    let expires = json["principal"]["person"]["expires_min"].as_u64().unwrap();
+    assert!(expires <= u64::from(now) + 8 * 60, "{expires}");
+    let (code, doc) = req(
+        p,
+        "GET",
+        "/api/v1/persons/me/identity",
+        &h,
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "{doc}");
+    assert!(doc.contains(&am_host::am_identity::fingerprint(
+        &c.identity.identity_id()
+    )));
+
+    // The person revokes the pass and signs in with their archive: the node now holds
+    // the newer document, and the pass no longer works here.
+    assert_eq!(pass::revoke(&mut c, now - 4, None).unwrap(), 1);
+    let a = archive::seal(&c, b"archive pw", false, KdfParams::LOW_MEMORY).unwrap();
+    let a = base64::engine::general_purpose::STANDARD.encode(a);
+    let (code, out) = sign_in(format!(r#"{{"archive":"{a}","password":"archive pw"}}"#)).await;
+    assert_eq!(code, 200, "{out}");
+    let (code, out) = sign_in(format!(
+        r#"{{"pass":"{text}","password":"tulip-ferry-orbit"}}"#
+    ))
+    .await;
+    assert!((400..500).contains(&code) && code != 401, "{code} {out}");
+    assert!(out.contains("revoked"), "{out}");
+
+    // Not a pass at all.
+    let (code, _) = sign_in(r#"{"pass":"AMPASS:XYZ","password":"x"}"#.to_string()).await;
+    assert!((400..500).contains(&code));
+}
+
+#[tokio::test]
 async fn kept_archive_downloads_and_lost_archive_recovers() {
     use am_host::am_identity::archive::{self, Contents};
     use base64::Engine as _;

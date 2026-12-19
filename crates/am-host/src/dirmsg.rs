@@ -496,6 +496,12 @@ impl Joiner {
             .filter(|d| d.identity_id().0 == identity && d.version() == version)
     }
 
+    /// The document held for an identity, if any.
+    #[must_use]
+    pub fn doc(&self, identity: &[u8; 16]) -> Option<IdentityDoc> {
+        self.docs.get(identity).map(|(d, _)| d.clone())
+    }
+
     /// Registrations waiting for their document.
     #[must_use]
     pub fn waiting(&self) -> usize {
