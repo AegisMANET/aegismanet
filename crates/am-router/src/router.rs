@@ -29,6 +29,25 @@
 //! neighbour heard only by radio is shown by its name if this node ever met it on
 //! another link, and by its node id otherwise.
 //!
+//! ## Idents on radio channels
+//!
+//! On wired, internet and proximity links, and any link of [`NAME_MIN_BPS`] or more, a
+//! router sends `Ident` every 5 s while it has no open contact there, and every minute
+//! while it has. On slower radio channels it sends far less often: the interval is set
+//! so that idents use 5 % of the link's airtime allowance (its duty-cycle cap, or 1 %
+//! of a channel without one), between 10 s and 15 min. With today's ident of about
+//! 80 bytes, that is about 4 min on 868 MHz LoRa at 5.5 kbit/s and a 1 % cap, and the
+//! 15 min ceiling on 1200 bd packet. A router skips
+//! an ident if it sent any other frame on that link within the interval, since
+//! every frame names its sender, and a router that overhears a frame addressed to
+//! another node learns of the sender as if it had heard an `Ident`.
+//!
+//! Simulation backs these choices (aegis-docs `docs/testing/discovery-beacons.md`):
+//! with this budget and suppression, discovery uses under 0.1 % of airtime, misses
+//! under 1 % of contacts, and delivers within 1 to 2 points of instant discovery.
+//! Faster idents cost delivery on duty-cycled radios, so there is no emergency
+//! speed-up.
+//!
 //! ## Backbone beacons
 //!
 //! The radio mesh carries news of backbone splits across cuts in the internet (see
@@ -94,6 +113,15 @@ pub const NEIGHBOURHOOD: u32 = 0;
 
 const IDENT_IDLE_MS: u64 = 5_000;
 const IDENT_BUSY_MS: u64 = 60_000;
+/// On radio channels, the share of the link's airtime allowance that idents may use
+/// (see "Idents on radio channels" above).
+const IDENT_BUDGET: f64 = 0.05;
+/// The allowance assumed on a radio channel with no duty-cycle cap: a polite share of
+/// a channel others use too.
+const IDENT_OPEN_SHARE: f64 = 0.01;
+/// Bounds of the ident interval on radio channels.
+const IDENT_MIN_MS: u64 = 10_000;
+const IDENT_MAX_MS: u64 = 900_000;
 const HELLO_RETRY_MS: u64 = 3_000;
 const HELLO_GUARD_MS: u64 = 2_000;
 const ACK_TIMEOUT_MS: u64 = 4_000;
@@ -188,6 +216,11 @@ struct LinkInfo {
     /// Peers heard on this link, with when.
     peers: BTreeMap<NodeId, u64>,
     last_ident_ms: u64,
+    /// When this router last sent any frame here.
+    last_tx_ms: u64,
+    /// On radio channels: the ident interval from the airtime budget; `None` on links
+    /// that use the fixed idle and busy intervals.
+    ident_every_ms: Option<u64>,
     reasm: crate::wire::Reassembly,
     /// The far end is a leaf that does not run the contact protocol (a phone on the BLE
     /// leaf service): no idents or hellos go out here, and a peer heard here gets a
@@ -204,6 +237,27 @@ fn carries_names(caps: &am_host::caps::LinkCapabilities) -> bool {
         caps.carrier,
         HostCarrier::Internet | HostCarrier::Wired | HostCarrier::Proximity
     ) || caps.bitrate_bps.is_some_and(|b| b >= NAME_MIN_BPS)
+}
+
+/// The ident interval on a radio channel from its airtime budget (see "Idents on radio
+/// channels"), or `None` on links that use the fixed intervals.
+fn ident_interval_ms(
+    caps: &am_host::caps::LinkCapabilities,
+    duty_cycle_cap_permille: u16,
+    ident_bytes: usize,
+) -> Option<u64> {
+    if carries_names(caps) {
+        return None;
+    }
+    let bps = caps.bitrate_bps.filter(|&b| b > 0)?;
+    let air_ms = ident_bytes as f64 * 8_000.0 / bps as f64;
+    let allowance = if duty_cycle_cap_permille > 0 && duty_cycle_cap_permille < 1000 {
+        f64::from(duty_cycle_cap_permille) / 1000.0
+    } else {
+        IDENT_OPEN_SHARE
+    };
+    let ms = (air_ms / (IDENT_BUDGET * allowance)) as u64;
+    Some(ms.clamp(IDENT_MIN_MS, IDENT_MAX_MS))
 }
 
 /// A neighbour's name, and when it was last heard.
@@ -270,6 +324,10 @@ struct Counters {
     beacons_kept: u64,
     frames_in: u64,
     frames_out: u64,
+    /// Idents skipped on radio channels because another frame went out recently.
+    idents_suppressed: u64,
+    /// Neighbours found by overhearing frames addressed to other nodes.
+    overheard_peers: u64,
     bytes_in: u64,
     bytes_out: u64,
 }
@@ -319,6 +377,8 @@ pub struct Router {
     /// The view tags each neighbour's last hello listed.
     peer_views: HashMap<NodeId, Vec<ViewTag>>,
     stats: Counters,
+    /// Time of the input being handled, for frame bookkeeping.
+    now_ms: u64,
     frag_msg: u32,
     started_ms: u64,
     last_gc_ms: u64,
@@ -604,6 +664,7 @@ impl Router {
             beacons_for_driver: Vec::new(),
             peer_views: HashMap::new(),
             stats: Counters::default(),
+            now_ms: 0,
             frag_msg: 0,
             started_ms: now,
             last_gc_ms: now,
@@ -908,6 +969,20 @@ impl Router {
 
     fn ensure_link(&mut self, l: &LinkView) {
         let may_transmit = l.envelope.may_transmit && l.caps.direction.can_tx();
+        let ident_len: usize = Frame {
+            from: self.me.0,
+            to: EVERYONE,
+            body: Body::Ident {
+                public: self.public,
+                session: self.session,
+            },
+        }
+        .encode_for(l.caps.mtu.max(1), 0)
+        .iter()
+        .map(Vec::len)
+        .sum();
+        let ident_every_ms =
+            ident_interval_ms(&l.caps, l.envelope.duty_cycle_cap_permille, ident_len);
         let info = self.links.entry(l.id.clone()).or_insert_with(|| LinkInfo {
             carrier: core_carrier(l.caps.carrier),
             interface: l.caps.interface,
@@ -915,6 +990,8 @@ impl Router {
             may_transmit,
             peers: BTreeMap::new(),
             last_ident_ms: 0,
+            last_tx_ms: 0,
+            ident_every_ms,
             reasm: crate::wire::Reassembly::default(),
             leaf: l.caps.leaf,
             names: carries_names(&l.caps),
@@ -925,6 +1002,7 @@ impl Router {
         info.interface = l.caps.interface;
         info.mtu = l.caps.mtu;
         info.may_transmit = may_transmit;
+        info.ident_every_ms = ident_every_ms;
     }
 
     /// Send a frame on a link, in pieces if needed. False if it could not be sent at all.
@@ -942,6 +1020,7 @@ impl Router {
         if !info.may_transmit {
             return false;
         }
+        let is_ident = matches!(body, Body::Ident { .. });
         self.frag_msg = self.frag_msg.wrapping_add(1);
         let frame = Frame {
             from: self.me.0,
@@ -954,6 +1033,11 @@ impl Router {
             return false;
         }
         let admit = admit.map(Box::new);
+        if !is_ident {
+            if let Some(info) = self.links.get_mut(link) {
+                info.last_tx_ms = self.now_ms;
+            }
+        }
         for p in pieces {
             self.stats.frames_out += 1;
             self.stats.bytes_out += p.len() as u64;
@@ -1165,6 +1249,24 @@ impl Router {
         }
     }
 
+    /// A frame from `peer` to another node was heard on `link`. On a radio channel with
+    /// budgeted idents, a sender without a contact here gets one, as on an `Ident`.
+    fn overheard(&mut self, peer: NodeId, link: &LinkId, now: u64, out: &mut Vec<Action>) {
+        let Some(info) = self.links.get(link) else {
+            return;
+        };
+        if info.leaf || info.ident_every_ms.is_none() {
+            return;
+        }
+        let Some(carrier) = self.heard(peer, link, now) else {
+            return;
+        };
+        if !self.contacts.contains_key(&(peer, carrier)) {
+            self.stats.overheard_peers += 1;
+            self.open_contact(peer, carrier, link, now, out);
+        }
+    }
+
     /// Note that `peer` was heard on `link`; switch its contact to this link if better.
     fn heard(&mut self, peer: NodeId, link: &LinkId, now: u64) -> Option<CarrierClass> {
         let info = self.links.get_mut(link)?;
@@ -1195,7 +1297,12 @@ impl Router {
         let Some(f) = Frame::decode(data) else {
             return;
         };
-        if f.from == self.me.0 || (f.to != EVERYONE && f.to != self.me.0) {
+        if f.from == self.me.0 {
+            return;
+        }
+        if f.to != EVERYONE && f.to != self.me.0 {
+            // Overheard: the sender is a neighbour on this link, as good as an ident.
+            self.overheard(NodeId(f.from), link, now, out);
             return;
         }
         let peer = NodeId(f.from);
@@ -1762,9 +1869,22 @@ impl Router {
                 .contacts
                 .values()
                 .any(|c| c.link == id && c.hello_rcvd_ms.is_some());
-            let every = if busy { IDENT_BUSY_MS } else { IDENT_IDLE_MS };
+            let (every, suppress) = match l.ident_every_ms {
+                Some(ms) => (
+                    ms,
+                    now.saturating_sub(l.last_tx_ms) < ms && l.last_tx_ms > 0,
+                ),
+                None if busy => (IDENT_BUSY_MS, false),
+                None => (IDENT_IDLE_MS, false),
+            };
             if now.saturating_sub(l.last_ident_ms) >= every {
-                self.ident(&id, now, out);
+                if suppress {
+                    // A recent frame already told neighbours we are here.
+                    l.last_ident_ms = now;
+                    self.stats.idents_suppressed += 1;
+                } else {
+                    self.ident(&id, now, out);
+                }
             }
         }
         if now.saturating_sub(self.last_gc_ms) >= GC_MS {
@@ -2029,6 +2149,7 @@ impl Forwarder for Router {
 
     fn handle(&mut self, ctx: &ForwarderCtx<'_>, input: ForwarderInput<'_>) -> Vec<Action> {
         let now = ctx.now_ms;
+        self.now_ms = now;
         let mut out = Vec::new();
         self.sync(ctx, now, &mut out);
         match input {
@@ -2287,6 +2408,35 @@ mod tests {
         assert_eq!(channel_id("Village"), channel_id(" village "));
         assert_ne!(channel_id("village"), channel_id("town"));
         assert_ne!(channel_id(""), NEIGHBOURHOOD);
+    }
+
+    fn radio(carrier: HostCarrier, bps: Option<u64>) -> am_host::caps::LinkCapabilities {
+        am_host::caps::LinkCapabilities {
+            carrier,
+            bitrate_bps: bps,
+            ..am_host::caps::LinkCapabilities::ip_lan(InterfaceKind::Ethernet)
+        }
+    }
+
+    #[test]
+    fn idents_on_radio_channels_follow_the_airtime_budget() {
+        // LAN links keep the fixed intervals.
+        let lan = am_host::caps::LinkCapabilities::ip_lan(InterfaceKind::Ethernet);
+        assert_eq!(ident_interval_ms(&lan, 1000, 80), None);
+        // 868 MHz LoRa at 5,470 bit/s and a 1 % cap: 80 B = 117 ms, / (5 % of 1 %).
+        let lora = radio(HostCarrier::LicenceFree, Some(5470));
+        let ms = ident_interval_ms(&lora, 10, 80).unwrap();
+        assert!((233_000..=235_000).contains(&ms), "{ms}");
+        // 1200 bd packet with no cap: 1 % share of the channel, clamped to 15 min.
+        let vhf = radio(HostCarrier::Amateur, Some(1200));
+        assert_eq!(ident_interval_ms(&vhf, 1000, 80), Some(IDENT_MAX_MS));
+        // Fast radios clamp to the floor; unknown bit rate keeps the fixed intervals.
+        let fast = radio(HostCarrier::Amateur, Some(200_000));
+        assert_eq!(ident_interval_ms(&fast, 1000, 80), Some(IDENT_MIN_MS));
+        assert_eq!(
+            ident_interval_ms(&radio(HostCarrier::Amateur, None), 1000, 80),
+            None
+        );
     }
 
     #[test]
