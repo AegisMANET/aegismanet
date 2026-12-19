@@ -16,6 +16,10 @@
 //!   ends hear free, after a short QSY request on the calling channel (`qsy_bytes`). It
 //!   stays on that slot while the slot remains free. Both ends miss calling-channel
 //!   traffic while they are on a slot.
+//! - **Sticky slots** (`sticky`): a pair keeps its slot for the whole contact.
+//! - **Hellos on the slot** (`hello_on_slot`): a new contact starts with a QSY request
+//!   on the calling channel; both hellos and their refreshes then go on the pair's slot
+//!   as directed frames.
 //!
 //! Hellos are taken to get through (as if retried by the link layer). They occupy the
 //! channel and can cause other frames to collide.
@@ -41,6 +45,19 @@ pub struct ChannelCfg {
     /// Size of a QSY request on the calling channel, in bytes.
     #[serde(default = "twenty")]
     pub qsy_bytes: u32,
+    /// Use slots on duty-cycled radios too. When false, radios with a duty-cycle limit
+    /// keep one shared channel and only the others get slots.
+    #[serde(default = "yes")]
+    pub slots_on_duty_cycled: bool,
+    /// A pair keeps its working slot for the whole contact, waiting for it when busy,
+    /// rather than choosing again for every frame.
+    #[serde(default)]
+    pub sticky: bool,
+    /// When a contact comes up, the pair calls on the calling channel (a QSY request),
+    /// picks a slot and sends its hellos there as directed frames, instead of
+    /// broadcasting them on the calling channel. Needs `slots` > 0.
+    #[serde(default)]
+    pub hello_on_slot: bool,
     /// Largest random back-off after the channel was busy, in milliseconds.
     #[serde(default = "backoff")]
     pub backoff_ms: f64,

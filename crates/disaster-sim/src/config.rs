@@ -355,6 +355,10 @@ pub struct Radio {
     /// Whether handsets have this radio (they have no others).
     #[serde(default)]
     pub handsets: bool,
+    /// Amateur radios only: the share of licensed nodes fitted with this radio (operators
+    /// favour bands by their equipment and antennas). Absent: every licensed node.
+    #[serde(default)]
+    pub licensed_fraction: Option<f64>,
     /// Airtime budget on handsets, standing in for their battery budget; defaults to
     /// `duty_cycle_permille`.
     #[serde(default)]

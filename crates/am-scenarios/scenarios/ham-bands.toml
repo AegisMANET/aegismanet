@@ -1,0 +1,58 @@
+# Two towns 12 km apart, as in two-towns-ham, with the licensed amateurs on one band
+# that only some of them use, by the gear they have. The simulator allows one radio
+# per carrier class, so each band runs on its own; tools/experiments/hamnet.py swaps
+# in the other bands:
+#   2 m   1200 bd AFSK packet, handhelds and mobiles, 25 km  (70 % of licensed nodes)
+#   70 cm 9600 bd packet, mobiles and base stations, 12 km   (35 %)
+#   HF NVIS, OFDM data at about 600 bit/s net, 200 km        (20 %)
+# Vary `amateur_fraction` to sweep the density of the ham net on the band. Shares and
+# ranges are illustrative, not measured.
+name = "ham-bands"
+duration_s = 21600
+step_s = 2.0
+area_m = [20000.0, 4000.0]
+nodes = 600
+store_bundles = 128
+control_airtime = true
+hello_interval_s = 300.0
+mesh_mode = "emergency"
+amateur_fraction = 0.10
+bridge_fraction = 0.0
+law = "filtered"
+
+[mobility]
+static_fraction = 0.1
+speed_mps = [0.5, 1.5]
+pause_s = [0.0, 600.0]
+groups = [
+  { fraction = 0.49, area_m = [0.0, 0.0, 4000.0, 4000.0] },
+  { fraction = 0.49, area_m = [16000.0, 0.0, 20000.0, 4000.0] },
+]  # the remaining 2 % roam the whole area
+
+[[radios]]                  # LoRa-class, EU 868 MHz SRD, 1 % duty cycle
+carrier = "licence-free"
+range_m = 500.0
+bitrate_bps = 5470
+duty_cycle_permille = 10
+
+[[radios]]                  # 2 m AFSK packet
+carrier = "amateur"
+range_m = 25000.0
+bitrate_bps = 1200
+licensed_fraction = 0.70
+
+[traffic]
+msgs_per_hour = 300
+start_s = 0
+end_s = 14400
+mix = [
+  { class = "sos",           protection = "signed-only",      size = 200,  weight = 0.05 },
+  { class = "responder-ops", protection = "bridge-encrypted", size = 1024, weight = 0.15 },
+  { class = "triage",        protection = "end-to-end",       size = 1024, weight = 0.05 },
+  { class = "reunification", protection = "end-to-end",       size = 512,  weight = 0.25 },
+  { class = "chat",          protection = "end-to-end",       size = 256,  weight = 0.40 },
+  { class = "bulletin",      protection = "signed-only",      size = 1024, weight = 0.10 },
+]
+
+[routing]
+kind = "prophet"

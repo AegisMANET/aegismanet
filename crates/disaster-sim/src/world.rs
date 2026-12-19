@@ -196,6 +196,14 @@ impl Bucket {
     }
 }
 
+/// Add one to `v[i]`, growing `v` as needed.
+fn bump(v: &mut Vec<u64>, i: usize) {
+    if v.len() <= i {
+        v.resize(i + 1, 0);
+    }
+    v[i] += 1;
+}
+
 fn airtime_ms(bytes: usize, bitrate_bps: u32) -> f64 {
     bytes as f64 * 8.0 * 1000.0 / f64::from(bitrate_bps.max(1))
 }
@@ -249,7 +257,7 @@ pub struct World<P: ForwardingPolicy> {
     fitted: Vec<Vec<bool>>,
     buckets: Vec<[Bucket; CarrierClass::COUNT]>,
     /// Per node and carrier: (time of the pending or last hello broadcast, its start).
-    hello_at: Vec<[(u64, Option<u64>); CarrierClass::COUNT]>,
+    hello_at: Vec<Vec<(u64, Option<u64>)>>,
     conns: BTreeMap<(u32, u32, usize), Conn<P::Gossip>>,
     adj: Vec<Vec<(u32, usize)>>,
     queue: BinaryHeap<Reverse<(u64, u64, Ev)>>,
@@ -396,7 +404,10 @@ impl<P: ForwardingPolicy> World<P> {
                 sc.radios
                     .iter()
                     .map(|r| match r.carrier {
-                        CarrierClass::Amateur => reg.amateur_licensed,
+                        CarrierClass::Amateur => {
+                            reg.amateur_licensed
+                                && r.licensed_fraction.is_none_or(|f| setup.chance(f))
+                        }
                         _ => setup.chance(r.fraction),
                     })
                     .collect(),
@@ -667,7 +678,7 @@ impl<P: ForwardingPolicy> World<P> {
             group,
             fitted,
             buckets,
-            hello_at: vec![[(0, None); CarrierClass::COUNT]; n],
+            hello_at: vec![vec![(0, None); sc.radios.len()]; n],
             conns: BTreeMap::new(),
             adj: vec![Vec::new(); n],
             queue: BinaryHeap::new(),
@@ -1154,8 +1165,15 @@ impl<P: ForwardingPolicy> World<P> {
             (Ok(ha), Ok(hb)) => {
                 let la = self.engines[a as usize].hello_wire_len(&ha);
                 let lb = self.engines[b as usize].hello_wire_len(&hb);
-                let ta = self.hello_time(a, radio, &link, la, true);
-                let tb = self.hello_time(b, radio, &link, lb, true);
+                let slot = self.call_slot(a, b, radio);
+                conn.slot = slot;
+                let (sa, sb) = if slot > 0 {
+                    (Some((b, slot)), Some((a, slot)))
+                } else {
+                    (None, None)
+                };
+                let ta = self.hello_time(a, radio, &link, la, true, sa);
+                let tb = self.hello_time(b, radio, &link, lb, true, sb);
                 conn.hello_a = Some(ha);
                 conn.hello_b = Some(hb);
                 self.at(
@@ -1200,14 +1218,27 @@ impl<P: ForwardingPolicy> World<P> {
     ///
     /// With `[discovery]` on that radio the neighbour is already known, so the first
     /// hello is a directed reply sent at once rather than a shared broadcast.
-    fn hello_time(&mut self, x: u32, r: usize, link: &LinkProfile, len: usize, first: bool) -> u64 {
+    ///
+    /// With `slot`, the hello is a directed frame to the peer on that working slot
+    /// (`hello_on_slot`), sent at once.
+    fn hello_time(
+        &mut self,
+        x: u32,
+        r: usize,
+        link: &LinkProfile,
+        len: usize,
+        first: bool,
+        slot: Option<(u32, u8)>,
+    ) -> u64 {
         if !self.sc.control_airtime {
             return self.now;
         }
         let ci = link.carrier.index();
-        let (pending, last_start) = self.hello_at[x as usize][ci];
-        let direct =
-            first && self.beaconed(r) && self.sc.discovery.as_ref().is_some_and(|d| d.direct_hello);
+        let (pending, last_start) = self.hello_at[x as usize][r];
+        let direct = slot.is_some()
+            || first
+                && self.beaconed(r)
+                && self.sc.discovery.as_ref().is_some_and(|d| d.direct_hello);
         if !direct && last_start.is_some() && pending >= self.now {
             return pending;
         }
@@ -1222,14 +1253,19 @@ impl<P: ForwardingPolicy> World<P> {
         let _ = self.buckets[x as usize][ci].take(start, air, true);
         let done = start + air.ceil() as u64;
         if self.shared(r) {
-            self.m.ch_calling_airtime_ms += air.ceil() as u64;
+            let (receiver, ch) = slot.map_or((None, 0), |(y, s)| (Some(y), s));
+            if ch == 0 {
+                self.m.ch_calling_airtime_ms += air.ceil() as u64;
+            } else {
+                self.m.ch_slot_airtime_ms += air.ceil() as u64;
+            }
             if let Some(a) = self.air.as_mut() {
                 a.push(
                     r,
                     crate::channel::Tx {
                         sender: x,
-                        receiver: None,
-                        ch: 0,
+                        receiver,
+                        ch,
                         start,
                         end: done,
                     },
@@ -1238,7 +1274,7 @@ impl<P: ForwardingPolicy> World<P> {
         }
         self.m.control_bytes += len as u64;
         self.m.hellos += 1;
-        self.hello_at[x as usize][ci] = (done, Some(start));
+        self.hello_at[x as usize][r] = (done, Some(start));
         done
     }
 
@@ -1345,6 +1381,57 @@ impl<P: ForwardingPolicy> World<P> {
     /// Whether radio `r` shares channels (`[air]`).
     fn shared(&self, r: usize) -> bool {
         self.sc.air.is_some() && crate::channel::ChannelCfg::applies(&self.sc.radios[r])
+    }
+
+    /// Whether hellos on radio `r` go on the pair's working slot.
+    fn hellos_on_slot(&self, r: usize) -> bool {
+        self.shared(r)
+            && self.sc.air.as_ref().is_some_and(|c| c.hello_on_slot)
+            && self.slots_for(r) > 0
+    }
+
+    /// Working slots on radio `r`.
+    fn slots_for(&self, r: usize) -> u8 {
+        match self.sc.air.as_ref() {
+            Some(c) if c.slots_on_duty_cycled || self.sc.radios[r].duty_cycle_permille >= 1000 => {
+                c.slots
+            }
+            _ => 0,
+        }
+    }
+
+    /// With `hello_on_slot`: `a` calls `b` on the calling channel and they pick the
+    /// first slot both hear free (slot 1 if none is). Returns the slot, or 0.
+    fn call_slot(&mut self, a: u32, b: u32, r: usize) -> u8 {
+        if !self.hellos_on_slot(r) {
+            return 0;
+        }
+        let slots = self.slots_for(r);
+        let slot = (1..=slots)
+            .find(|&s| self.busy_for(r, s, &[a, b]).is_none())
+            .unwrap_or(1);
+        let qb = self.sc.air.as_ref().map_or(0, |c| c.qsy_bytes);
+        let radio = &self.sc.radios[r];
+        let qair = airtime_ms(qb as usize, radio.bitrate_bps);
+        let ci = radio.carrier.index();
+        let _ = self.buckets[a as usize][ci].take(self.now, qair, true);
+        self.m.ch_qsy += 1;
+        self.m.control_bytes += u64::from(qb);
+        self.m.ch_calling_airtime_ms += qair.ceil() as u64;
+        let now = self.now;
+        if let Some(x) = self.air.as_mut() {
+            x.push(
+                r,
+                crate::channel::Tx {
+                    sender: a,
+                    receiver: Some(b),
+                    ch: 0,
+                    start: now,
+                    end: now + qair.ceil() as u64,
+                },
+            );
+        }
+        slot
     }
 
     /// Whether `p` and `q` are in range of each other on radio `r` now.
@@ -1587,8 +1674,14 @@ impl<P: ForwardingPolicy> World<P> {
         };
         let la = self.engines[a as usize].hello_wire_len(&ha);
         let lb = self.engines[b as usize].hello_wire_len(&hb);
-        let ta = self.hello_time(a, r, &link, la, false);
-        let tb = self.hello_time(b, r, &link, lb, false);
+        let slot = self.conns.get(&(a, b, r)).map_or(0, |c| c.slot);
+        let (sa, sb) = if slot > 0 && self.hellos_on_slot(r) {
+            (Some((b, slot)), Some((a, slot)))
+        } else {
+            (None, None)
+        };
+        let ta = self.hello_time(a, r, &link, la, false, sa);
+        let tb = self.hello_time(b, r, &link, lb, false, sb);
         if let Some(c) = self.conns.get_mut(&(a, b, r)) {
             c.hello_a = Some(ha);
             c.hello_b = Some(hb);
@@ -1645,14 +1738,15 @@ impl<P: ForwardingPolicy> World<P> {
             let mut ch = 0u8;
             let mut qsy = false;
             if self.shared(r) {
-                let slots = self.sc.air.as_ref().map_or(0, |c| c.slots);
+                let slots = self.slots_for(r);
                 let pick = if slots == 0 {
                     self.busy_for(r, 0, &[from, to]).map_or(Ok(0), Err)
                 } else {
                     let cur = self.conns.get(&(a, b, r)).map_or(0, |c| c.slot);
+                    let sticky = cur > 0 && self.sc.air.as_ref().is_some_and(|c| c.sticky);
                     let order = std::iter::once(cur)
                         .filter(|&s| s > 0)
-                        .chain((1..=slots).filter(|&s| s != cur));
+                        .chain((1..=slots).filter(|&s| s != cur && !sticky));
                     let mut soonest: Option<u64> = None;
                     let mut found = None;
                     for s in order {
@@ -1784,6 +1878,7 @@ impl<P: ForwardingPolicy> World<P> {
                     crate::channel::Lost::Collision => self.m.ch_collisions += 1,
                     crate::channel::Lost::Deaf => self.m.ch_deaf += 1,
                 }
+                bump(&mut self.m.ch_lost_by_radio, r);
                 self.engines[from as usize].tx_done(id(to), seen, false, t);
                 self.pump((a, b, r));
                 return;
@@ -1797,6 +1892,7 @@ impl<P: ForwardingPolicy> World<P> {
             return;
         }
         self.m.transmissions += 1;
+        bump(&mut self.m.frames_by_radio, r);
         self.m.data_bytes += u64::from(meta.size + FRAME_HEADER);
         if meta.dst.channel().is_some() {
             self.m.channel_transmissions += 1;

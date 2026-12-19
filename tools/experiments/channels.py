@@ -9,6 +9,9 @@ the default the discovery runs pointed to). Cases (see `disaster_sim::channel`):
 - `shared`: one shared channel, collisions, carrier sense.
 - `slots-<n>`: a calling channel for beacons, hellos and QSY requests, plus <n> working
   slots for data, with carrier sense.
+- `ham-slots-2...`: 2 slots on radios without a duty-cycle limit only (LoRa keeps one
+  channel); `-sticky` keeps a pair on its slot for the whole contact; `-sticky-hello`
+  also moves the pair's hellos to the slot, after one call.
 
 Each case runs at the scenario's traffic (`x1`) and at four times it (`x4`).
 Scenarios: `smoke` (smoke-200, epidemic, LoRa plus 1200 bit/s VHF, 6 h) and `ham`
@@ -48,6 +51,9 @@ CASES = {
     "slots-1": "{slots=1}",
     "slots-2": "{slots=2}",
     "slots-4": "{slots=4}",
+    "ham-slots-2": "{slots=2,slots_on_duty_cycled=false}",
+    "ham-slots-2-sticky": "{slots=2,slots_on_duty_cycled=false,sticky=true}",
+    "ham-slots-2-sticky-hello": "{slots=2,slots_on_duty_cycled=false,sticky=true,hello_on_slot=true}",
 }
 LOADS = {"x1": 1, "x4": 4}
 

@@ -114,3 +114,27 @@ fn slots_move_data_off_the_calling_channel() {
     assert!(c.ch_qsy > 0);
     assert!(c.ch_slot_airtime_ms > c.ch_calling_airtime_ms);
 }
+
+#[test]
+fn sticky_pairs_move_their_hellos_to_the_slot() {
+    let plain = run(&with_air("slots = 2"), 1);
+    let sticky = run(
+        &with_air("slots = 2\nsticky = true\nhello_on_slot = true"),
+        1,
+    );
+    assert!(sticky.counters.ch_qsy > 0);
+    assert!(
+        sticky.counters.ch_calling_airtime_ms < plain.counters.ch_calling_airtime_ms,
+        "hellos left the calling channel"
+    );
+}
+
+#[test]
+fn duty_cycled_radios_can_stay_on_the_calling_channel() {
+    // The smoke scenario has a duty-cycled LoRa radio and a VHF amateur radio; with
+    // the option off only the amateur radio moves to slots.
+    let all = run(&with_air("slots = 2"), 1);
+    let ham_only = run(&with_air("slots = 2\nslots_on_duty_cycled = false"), 1);
+    assert!(ham_only.counters.ch_qsy > 0);
+    assert!(ham_only.counters.ch_qsy < all.counters.ch_qsy);
+}
