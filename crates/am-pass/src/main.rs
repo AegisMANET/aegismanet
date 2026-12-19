@@ -43,6 +43,10 @@ enum Cmd {
         /// Choose a separate password for the pass instead of the archive's.
         #[arg(long)]
         new_password: bool,
+        /// A font file (TrueType or OpenType) for a full name outside Latin-1, tried
+        /// before the fonts installed on this computer. May be given more than once.
+        #[arg(long = "font")]
+        fonts: Vec<PathBuf>,
     },
     /// List the passes an archive's identity document holds.
     List {
@@ -111,6 +115,7 @@ fn run(cli: Cli) -> Result<(), String> {
             name,
             days,
             new_password,
+            fonts,
         } => {
             let mut o = open_archive(&archive)?;
             let pw = if new_password {
@@ -124,6 +129,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 String::from_utf8(o.password.clone())
                     .map_err(|_| "the archive password is not text; use --new-password")?
             };
+            // Fonts are looked up only for a name the standard fonts cannot print.
+            let font_set = name
+                .as_deref()
+                .filter(|n| !am_pass::text::standard_fonts_suffice(n.trim()))
+                .map(|_| am_pass::text::FontSet::new(&fonts, true));
             let printed = am_pass::print(
                 &mut o,
                 &pw,
@@ -132,6 +142,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 days * 24 * 60,
                 KdfParams::default(),
                 paper,
+                font_set.as_ref(),
             )
             .map_err(|e| match e {
                 PassError::Identity(am_identity::Error::TooManyDevices) => format!(
@@ -149,6 +160,12 @@ fn run(cli: Cli) -> Result<(), String> {
             });
             std::fs::write(&out, &printed.pdf).map_err(|e| format!("{}: {e}", out.display()))?;
             println!("Pass {} written to {}", printed.pass.id(), out.display());
+            if printed.name_incomplete {
+                eprintln!(
+                    "am-pass: no installed font has every character of the name, so it \
+                     prints with '?' for those; give one that does with --font"
+                );
+            }
             println!(
                 "Valid until {}. The archive now lists it; it reaches others at the next sign-in.",
                 am_pass::sheet::date(printed.pass.cert().not_after())

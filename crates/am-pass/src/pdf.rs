@@ -41,10 +41,19 @@ impl Font {
     }
 }
 
+/// A font embedded as a subset: the glyphs drawn with it so far.
+struct Embedded {
+    face: crate::text::Face,
+    remap: subsetter::GlyphRemapper,
+    // New glyph id to the text it starts, for copy and search.
+    unicode: std::collections::BTreeMap<u16, String>,
+}
+
 /// Page content, in PDF points (1/72 inch), origin at the bottom left.
 #[derive(Default)]
 pub struct Page {
     ops: Vec<u8>,
+    embedded: Vec<Embedded>,
 }
 
 fn esc(text: &str) -> Vec<u8> {
@@ -85,6 +94,44 @@ impl Page {
         ));
         self.ops.extend_from_slice(&esc(text));
         self.op(" Tj ET");
+    }
+
+    /// A shaped line (see [`crate::text`]) with its baseline starting at (`x`, `y`),
+    /// in fonts embedded as subsets.
+    pub fn line_of(&mut self, line: &crate::text::Line, size: f32, x: f32, y: f32) {
+        let mut pen = x;
+        for run in &line.runs {
+            let k = self
+                .embedded
+                .iter()
+                .position(|e| {
+                    std::sync::Arc::ptr_eq(&e.face.data, &run.face.data)
+                        && e.face.index == run.face.index
+                })
+                .unwrap_or_else(|| {
+                    self.embedded.push(Embedded {
+                        face: run.face.clone(),
+                        remap: subsetter::GlyphRemapper::new(),
+                        unicode: std::collections::BTreeMap::new(),
+                    });
+                    self.embedded.len() - 1
+                });
+            let scale = size / f32::from(run.upem);
+            let mut ops = format!("BT /E{k} {size:.1} Tf\n");
+            for g in &run.glyphs {
+                let e = &mut self.embedded[k];
+                let id = e.remap.remap(g.id);
+                if !g.text.is_empty() {
+                    e.unicode.entry(id).or_insert_with(|| g.text.clone());
+                }
+                let gx = pen + g.dx as f32 * scale;
+                let gy = y + g.dy as f32 * scale;
+                let _ = writeln!(ops, "1 0 0 1 {gx:.3} {gy:.3} Tm <{id:04X}> Tj");
+                pen += g.advance as f32 * scale;
+            }
+            ops.push_str("ET");
+            self.op(&ops);
+        }
     }
 
     /// A filled rectangle.
@@ -146,13 +193,23 @@ impl Page {
             )
             .into_bytes()
         };
+        // Embedded fonts take five objects each, from 9 on.
+        let fonts: Vec<Vec<Vec<u8>>> = self
+            .embedded
+            .iter()
+            .enumerate()
+            .filter_map(|(k, e)| font_objects(e, 9 + 5 * k))
+            .collect();
+        let mut res = String::from("/F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R");
+        for k in 0..fonts.len() {
+            let _ = write!(res, " /E{k} {} 0 R", 9 + 5 * k);
+        }
         let mut objs: Vec<Vec<u8>> = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
             format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width:.2} {height:.2}] \
-                 /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R >> >> \
-                 /Contents 4 0 R >>"
+                 /Resources << /Font << {res} >> >> /Contents 4 0 R >>"
             )
             .into_bytes(),
         ];
@@ -163,6 +220,7 @@ impl Page {
         for base in ["Helvetica", "Helvetica-Bold", "Courier", "Courier-Bold"] {
             objs.push(font(base));
         }
+        objs.extend(fonts.into_iter().flatten());
 
         let mut out = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
         let mut offsets = Vec::with_capacity(objs.len());
@@ -185,6 +243,114 @@ impl Page {
         out.extend_from_slice(x.as_bytes());
         out
     }
+}
+
+fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+    let mut v = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+    v.extend_from_slice(data);
+    v.extend_from_slice(b"\nendstream");
+    v
+}
+
+/// A subset tag for the font name: six capital letters from the glyph set, so two
+/// different subsets of one font get different names (PDF 9.6.4).
+fn subset_tag(e: &Embedded) -> String {
+    let mut h: u32 = 2_166_136_261;
+    for g in e.remap.remapped_gids() {
+        h = (h ^ u32::from(g)).wrapping_mul(16_777_619);
+    }
+    (0..6)
+        .map(|i| char::from(b'A' + ((h >> (i * 5)) % 26) as u8))
+        .collect()
+}
+
+/// The five objects of an embedded subset font, numbered from `first`: the Type 0
+/// font, its CID font, the font descriptor, the font file and the ToUnicode map.
+fn font_objects(e: &Embedded, first: usize) -> Option<Vec<Vec<u8>>> {
+    let face = ttf_parser::Face::parse(&e.face.data, e.face.index).ok()?;
+    let data = subsetter::subset(&e.face.data, e.face.index, &e.remap).ok()?;
+    let k = 1000.0 / f32::from(face.units_per_em());
+    let ps: String = face
+        .names()
+        .into_iter()
+        .find(|n| n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME)
+        .and_then(|n| n.to_string())
+        .unwrap_or_else(|| e.face.name.clone())
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let name = format!(
+        "{}+{}",
+        subset_tag(e),
+        if ps.is_empty() { "Font" } else { &ps }
+    );
+    let cff = face.tables().cff.is_some();
+    let widths: Vec<String> = e
+        .remap
+        .remapped_gids()
+        .map(|old| {
+            let w = face
+                .glyph_hor_advance(ttf_parser::GlyphId(old))
+                .unwrap_or(0);
+            format!("{}", (f32::from(w) * k).round())
+        })
+        .collect();
+    let bb = face.global_bounding_box();
+    let s = |v: i16| (f32::from(v) * k).round();
+    let (n0, n1, n2, n3, n4) = (first, first + 1, first + 2, first + 3, first + 4);
+    let type0 = format!(
+        "<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /Identity-H \
+         /DescendantFonts [{n1} 0 R] /ToUnicode {n4} 0 R >>"
+    );
+    let cid = format!(
+        "<< /Type /Font /Subtype /{} /BaseFont /{name} \
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+         /FontDescriptor {n2} 0 R /W [0 [{}]]{} >>",
+        if cff { "CIDFontType0" } else { "CIDFontType2" },
+        widths.join(" "),
+        if cff { "" } else { " /CIDToGIDMap /Identity" }
+    );
+    let desc = format!(
+        "<< /Type /FontDescriptor /FontName /{name} /Flags 4 \
+         /FontBBox [{} {} {} {}] /ItalicAngle 0 /Ascent {} /Descent {} /CapHeight {} \
+         /StemV 80 /{} {n3} 0 R >>",
+        s(bb.x_min),
+        s(bb.y_min),
+        s(bb.x_max),
+        s(bb.y_max),
+        s(face.ascender()),
+        s(face.descender()),
+        s(face.capital_height().unwrap_or(face.ascender())),
+        if cff { "FontFile3" } else { "FontFile2" }
+    );
+    let file = if cff {
+        stream("/Subtype /OpenType", &data)
+    } else {
+        stream(&format!("/Length1 {}", data.len()), &data)
+    };
+    let mut cmap = String::from(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+         /CMapName /Adobe-Identity-UCS def /CMapType 2 def\n\
+         1 begincodespacerange <0000> <FFFF> endcodespacerange\n",
+    );
+    for chunk in e.unicode.iter().collect::<Vec<_>>().chunks(100) {
+        let _ = writeln!(cmap, "{} beginbfchar", chunk.len());
+        for (gid, text) in chunk {
+            let hex: String = text.encode_utf16().map(|u| format!("{u:04X}")).collect();
+            let _ = writeln!(cmap, "<{gid:04X}> <{hex}>");
+        }
+        cmap.push_str("endbfchar\n");
+    }
+    cmap.push_str("endcmap CMapName currentdict /CMap defineresource pop end end");
+    let _ = n0;
+    Some(vec![
+        type0.into_bytes(),
+        cid.into_bytes(),
+        desc.into_bytes(),
+        file,
+        stream("", cmap.as_bytes()),
+    ])
 }
 
 #[cfg(test)]
