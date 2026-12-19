@@ -60,6 +60,10 @@ pub struct Scenario {
     /// Phones taking part over Bluetooth LE / Wi-Fi, on top of `nodes`; none if absent.
     #[serde(default)]
     pub handsets: Option<Handsets>,
+    /// Neighbour discovery by beacons; absent: contacts come up when in range
+    /// (see [`crate::discovery`]).
+    #[serde(default)]
+    pub discovery: Option<crate::discovery::DiscoveryCfg>,
     /// Threshold emergency declarations and the local SOS switch; none if absent.
     #[serde(default)]
     pub emergency: Option<Emergency>,
