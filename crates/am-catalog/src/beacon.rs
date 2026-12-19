@@ -36,9 +36,14 @@ pub const MAX_BEACON_LEN: usize =
     1 + 32 + 4 + Summary::LEN + 1 + MAX_BEACON_ENDPOINTS * (1 + MAX_ENDPOINT_LEN) + 64;
 /// A beacon older than this is dropped by carriers and ignored by gateways (minutes).
 pub const MAX_BEACON_AGE: Minutes = 6 * 60;
-/// A view whose newest beacon is this much older than the newest beacon carried is
-/// stale: no gateway seems to hold it any more (gateways sign every ten minutes), so it
-/// is not handed on (minutes).
+/// A view whose newest beacon carried was signed longer ago than this is stale (minutes).
+/// Gateways sign every ten minutes, so either no gateway holds it any more or this
+/// node has not been fed a newer copy. A stale view is not listed in hellos, not
+/// counted as a split in sight, and handed on only to serving gateways, which still
+/// take beacons up to [`MAX_BEACON_AGE`] old. Staleness is measured against the clock,
+/// not against the newest beacon carried: once the backbone is one again, nodes are not
+/// fed newer copies of the view they already list, so a relative rule kept dead views
+/// circulating until they expired.
 pub const STALE_VIEW: Minutes = 60;
 
 const VERSION: u8 = 1;
@@ -330,40 +335,46 @@ impl BeaconCache {
             .retain(|c| now.saturating_sub(c.issued) <= MAX_BEACON_AGE);
     }
 
-    fn fresh(&self) -> impl Iterator<Item = &Carried> {
-        let newest = self
-            .items
-            .iter()
-            .map(|c| c.issued)
-            .max()
-            .unwrap_or_default();
+    fn fresh(&self, now: Minutes) -> impl Iterator<Item = &Carried> {
         self.items
             .iter()
-            .filter(move |c| newest.saturating_sub(c.issued) <= STALE_VIEW)
+            .filter(move |c| now.saturating_sub(c.issued) <= STALE_VIEW)
     }
 
     /// Views carried that are not stale (see [`STALE_VIEW`]). More than one means a
     /// split is in sight.
     #[must_use]
-    pub fn views(&self) -> usize {
-        self.fresh().count()
+    pub fn views(&self, now: Minutes) -> usize {
+        self.fresh(now).count()
     }
 
     /// Short tags of the views carried that are not stale, newest first, at most `n`:
     /// what a node tells its neighbours it already has, so that they hand it only
     /// views it lacks.
     #[must_use]
-    pub fn view_tags(&self, n: usize) -> Vec<ViewTag> {
-        let mut v: Vec<&Carried> = self.fresh().collect();
+    pub fn view_tags(&self, n: usize, now: Minutes) -> Vec<ViewTag> {
+        let mut v: Vec<&Carried> = self.fresh(now).collect();
         v.sort_by_key(|c| core::cmp::Reverse(c.issued));
         v.into_iter().take(n).map(|c| tag(&c.view)).collect()
     }
 
-    /// Up to `n` beacons of views that are not stale, to hand to the node `node` (its
-    /// 16-byte node id, the start of its key), newest first, leaving out its own.
+    /// Up to `n` beacons to hand to the node `node` (its 16-byte node id, the start of
+    /// its key), newest first, leaving out its own: views that are not stale, or, for a
+    /// serving `gateway`, any view carried (a beacon may take hours to reach one).
     #[must_use]
-    pub fn for_peer(&self, node: &[u8; 16], n: usize) -> Vec<&Carried> {
-        let mut v: Vec<&Carried> = self.fresh().filter(|c| c.key[..16] != node[..]).collect();
+    pub fn for_peer(
+        &self,
+        node: &[u8; 16],
+        n: usize,
+        now: Minutes,
+        gateway: bool,
+    ) -> Vec<&Carried> {
+        let mut v: Vec<&Carried> = self
+            .items
+            .iter()
+            .filter(|c| gateway || now.saturating_sub(c.issued) <= STALE_VIEW)
+            .filter(|c| c.key[..16] != node[..])
+            .collect();
         v.sort_by_key(|c| core::cmp::Reverse(c.issued));
         v.truncate(n);
         v
@@ -493,7 +504,7 @@ mod tests {
         );
         let mut node = [0u8; 16];
         node.copy_from_slice(&a.verifying_key().to_bytes()[..16]);
-        let give = cache.for_peer(&node, 5);
+        let give = cache.for_peer(&node, 5, now, false);
         assert_eq!(give.len(), 1, "a's own beacon is not handed back to a");
         assert_eq!(give[0].key, b.verifying_key().to_bytes());
         assert!(
@@ -504,9 +515,9 @@ mod tests {
             !cache.offer(&beacon(&c, 2100, &[[8; 32]]).encode(), now),
             "from the future"
         );
-        assert_eq!(cache.views(), 2);
+        assert_eq!(cache.views(now), 2);
         assert_eq!(
-            cache.view_tags(4),
+            cache.view_tags(4, now),
             [
                 tag(&Summary::of([[9; 32]]).fingerprint),
                 tag(&Summary::of(one).fingerprint)
@@ -514,8 +525,18 @@ mod tests {
         );
         let later = 1999 + STALE_VIEW + 1;
         assert!(cache.offer(&beacon(&c, later, &other).encode(), later));
-        assert_eq!(cache.views(), 1, "the other view is stale now");
-        assert_eq!(cache.for_peer(&[0; 16], 5).len(), 1);
+        assert_eq!(cache.views(later), 1, "the other view is stale now");
+        assert_eq!(cache.for_peer(&[0; 16], 5, later, false).len(), 1);
+        assert_eq!(
+            cache.for_peer(&[0; 16], 5, later, true).len(),
+            2,
+            "a serving gateway still gets it"
+        );
+        assert_eq!(
+            cache.views(later + STALE_VIEW + 1),
+            0,
+            "unfed, every view goes stale"
+        );
         cache.expire(1995 + MAX_BEACON_AGE);
         assert_eq!(cache.len(), 2);
         cache.expire(later + MAX_BEACON_AGE + 1);

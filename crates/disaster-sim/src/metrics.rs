@@ -166,6 +166,9 @@ pub struct Counters {
     pub data_bytes: u64,
     /// Hello bytes sent.
     pub control_bytes: u64,
+    /// Hello broadcasts sent.
+    #[serde(default)]
+    pub hellos: u64,
     /// Bundle transmissions over internet (backbone) links.
     pub backbone_transmissions: u64,
     /// Bundle bytes over internet links, including frame headers.
@@ -174,6 +177,22 @@ pub struct Counters {
     pub catalog_sync_bytes: u64,
     /// Gateway records a catalog replica refused.
     pub catalog_refused: u64,
+    /// With `[backbone.split]`: seconds from the end of the cut (or the start) until
+    /// every gateway with an uplink held a record of every other; `None`: never.
+    #[serde(default)]
+    pub backbone_heal_s: Option<u64>,
+    /// With `[backbone.split]`: minutes after that point with the backbone not one.
+    #[serde(default)]
+    pub backbone_split_minutes: u64,
+    /// Backbone beacon frames sent over radio.
+    #[serde(default)]
+    pub beacons_sent: u64,
+    /// Bytes of those frames, including the router frame header.
+    #[serde(default)]
+    pub beacon_bytes: u64,
+    /// Beacons that showed a gateway a split and made it dial.
+    #[serde(default)]
+    pub beacon_splits_seen: u64,
     /// Transient nodes that arrived.
     pub arrivals: u64,
     /// Nodes that left for good (transients and evacuees).
