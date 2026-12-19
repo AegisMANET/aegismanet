@@ -928,7 +928,7 @@ $("#p-go").addEventListener("click", async () => {
   try {
     const r = await fetch("/api/v1/persons/sign-in", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) { showErr(r.status === 401 ? (f ? "Wrong password or recovery code." : "Unknown name or wrong password. If this node does not have your archive yet, sign in with the file.") : d.error || r.statusText); return; }
+    if (!r.ok) { showErr(r.status === 401 ? (f ? "Wrong password or recovery code." : "Unknown name or wrong password. If this node does not have your archive yet, sign in with the file. If you changed your password elsewhere (in the app or at another node), this node still has the older copy: use the password it had when you left it here, or sign in once with your current archive file to replace it.") : d.error || r.statusText); return; }
     $("#p-pw").value = ""; token = d.token; start();
   } finally { $("#p-go").disabled = false; }
 });
