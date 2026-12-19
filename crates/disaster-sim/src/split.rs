@@ -19,10 +19,11 @@
 //! With `beacons`, every gateway with an uplink signs a backbone beacon every ten
 //! minutes (`am_catalog::beacon`), radio nodes carry them in a real
 //! `am_catalog::beacon::BeaconCache` with the router's rules (newest beacon of each of
-//! 4 views; own beacon and up to 2 carried ones to every neighbour; the same view to
-//! the same neighbour at most every 30 minutes and never straight back), and a gateway
-//! that receives one from a gateway it is not in step with learns it and dials it at
-//! once.
+//! 4 views; own beacon and up to 2 carried ones to every neighbour, leaving out views
+//! the neighbour's hello lists, where a serving gateway lists only its own; the same
+//! view to the same neighbour at most every 30 minutes, or 3 hours while only one view
+//! is in sight, and never straight back), and a gateway that receives one from a
+//! gateway it is not in step with learns it and dials it at once.
 //!
 //! The backbone counts as one when every gateway with an uplink holds a record of every
 //! other gateway with an uplink. Heal time is measured from the end of the cut, or from
@@ -68,7 +69,7 @@ const CARRIED: usize = 4;
 /// Carried beacons handed to a neighbour per meeting.
 const PER_MEETING: usize = 2;
 /// The same view to the same neighbour at most this often (ms), while the sender
-/// carries more than one view (a split is in sight)...
+/// carries more than one fresh view (a split is in sight)...
 const RESEND_MS: u64 = 30 * 60_000;
 /// ...and while it carries one.
 const RESEND_CALM_MS: u64 = 3 * 3_600_000;
@@ -106,13 +107,27 @@ pub struct Split {
     pub beacon_bytes: u64,
     /// Beacons that showed a gateway a split, and made it dial.
     pub splits_seen: u64,
+    /// Per gateway: gateways a beacon showed on another part, with when that beacon
+    /// was made and when they were last dialed (ms), as the backbone driver keeps them.
+    healing: HashMap<(u32, u32), (u64, u64)>,
 }
+
+/// A split-off gateway is dialed again this often (ms), as `HEAL_RETRY` in the driver.
+const HEAL_RETRY_MS: u64 = 5 * 60_000;
+/// ...until its beacon is this old (ms), as `MAX_BEACON_AGE`.
+const HEAL_FOR_MS: u64 = 6 * 3_600_000;
 
 impl Split {
     /// Set up for `gateways` at positions `pos` (x is used to form groups), on `n`
     /// nodes, with record lifetime `ttl_min`.
     #[must_use]
-    pub fn new(cfg: SplitCfg, gateways: &[u32], pos: impl Fn(u32) -> [f64; 2], n: usize, ttl_min: u32) -> Self {
+    pub fn new(
+        cfg: SplitCfg,
+        gateways: &[u32],
+        pos: impl Fn(u32) -> [f64; 2],
+        n: usize,
+        ttl_min: u32,
+    ) -> Self {
         let mut by_x: Vec<u32> = gateways.to_vec();
         by_x.sort_by(|a, b| pos(*a)[0].total_cmp(&pos(*b)[0]).then(a.cmp(b)));
         let groups = cfg.groups.max(1) as usize;
@@ -170,6 +185,7 @@ impl Split {
             beacons_sent: 0,
             beacon_bytes: 0,
             splits_seen: 0,
+            healing: HashMap::new(),
         }
     }
 
@@ -184,6 +200,7 @@ impl Split {
     fn knows(&self, a: u32, b: u32) -> bool {
         self.seeds.get(&a).is_some_and(|s| s.contains(&b))
             || self.book.get(&a).is_some_and(|k| k.contains_key(&b))
+            || self.healing.contains_key(&(a, b))
     }
 
     /// Whether gateways `a` and `b` can reconcile now: the internet joins them and at
@@ -195,8 +212,14 @@ impl Split {
 
     /// Every minute: note what each gateway's catalog holds, forget what is too old,
     /// and check whether the backbone is one. `holds(i)` is the gateways in `i`'s
-    /// catalog; `live` the gateways with an uplink now.
-    pub fn tick(&mut self, now_ms: u64, live: &[u32], holds: impl Fn(u32) -> Vec<u32>) {
+    /// catalog; `live` the gateways with an uplink now. Returns the (gateway, gateway)
+    /// pairs to dial again because a beacon showed a split that has not healed.
+    pub fn tick(
+        &mut self,
+        now_ms: u64,
+        live: &[u32],
+        holds: impl Fn(u32) -> Vec<u32>,
+    ) -> Vec<(u32, u32)> {
         let keep = self.keep_ms;
         let mut held: HashMap<u32, BTreeSet<u32>> = HashMap::new();
         for (&g, book) in &mut self.book {
@@ -209,13 +232,22 @@ impl Split {
             book.retain(|_, seen| now_ms.saturating_sub(*seen) <= keep);
             held.insert(g, h);
         }
-        if std::env::var_os("SPLIT_DEBUG").is_some() && now_ms % 1_800_000 < 60_000 {
-            let mut v: Vec<(u32, u32, usize)> = live.iter().map(|g| (*g, self.group[g], held.get(g).map_or(0, BTreeSet::len))).collect();
-            v.sort_unstable();
-            eprintln!("t={}m live={} held={v:?}", now_ms / 60_000, live.len());
-        }
+        let mut redial = Vec::new();
+        self.healing.retain(|(g, src), (made, tried)| {
+            if held.get(g).is_some_and(|h| h.contains(src))
+                || now_ms.saturating_sub(*made) > HEAL_FOR_MS
+            {
+                return false;
+            }
+            if now_ms.saturating_sub(*tried) >= HEAL_RETRY_MS {
+                *tried = now_ms;
+                redial.push((*g, *src));
+            }
+            true
+        });
+        redial.retain(|(g, src)| !self.cut(*g, *src, now_ms));
         if now_ms < self.from_ms {
-            return;
+            return redial;
         }
         let one = live.iter().all(|g| {
             held.get(g)
@@ -226,6 +258,7 @@ impl Split {
         } else {
             self.split_minutes += 1;
         }
+        redial
     }
 
     /// Gateway `g`'s beacon, made again every ten minutes with `make`.
@@ -286,7 +319,16 @@ impl Split {
             );
         }
         let minute = crate::backbone::minutes(now_ms);
-        let resend = if self.caches[from as usize].len() > 1 {
+        // What `to`'s hellos list: a serving gateway only its own view, any other node
+        // the views it carries.
+        let own_view = serving(to)
+            .then(|| self.own.get(&to).and_then(|(b, _)| peek(b)))
+            .flatten();
+        let has: Vec<am_catalog::beacon::ViewTag> = match own_view {
+            Some(p) => vec![am_catalog::beacon::tag(&p.view)],
+            None => self.caches[to as usize].view_tags(4),
+        };
+        let resend = if self.caches[from as usize].views() > 1 {
             RESEND_MS
         } else {
             RESEND_CALM_MS
@@ -294,6 +336,9 @@ impl Split {
         let mut dial = Vec::new();
         for b in give {
             let Some(p) = peek(&b) else { continue };
+            if has.contains(&am_catalog::beacon::tag(&p.view)) {
+                continue;
+            }
             let k = (from, to, p.view);
             if self
                 .sent
@@ -314,15 +359,23 @@ impl Split {
             if !serving(to) || !self.book.contains_key(&to) {
                 continue;
             }
-            let Ok(beacon) = Beacon::decode(&b) else { continue };
+            let Ok(beacon) = Beacon::decode(&b) else {
+                continue;
+            };
             let in_step = beacon.summary == summary_of(to);
-            self.book
-                .get_mut(&to)
-                .expect("gateway")
-                .insert(src, now_ms);
-            if !in_step && !self.cut(to, src, now_ms) {
-                self.splits_seen += 1;
-                dial.push(src);
+            self.book.get_mut(&to).expect("gateway").insert(src, now_ms);
+            if !in_step {
+                let made = u64::from(p.issued.saturating_sub(crate::backbone::minutes(0))) * 60_000;
+                match self.healing.get_mut(&(to, src)) {
+                    Some(h) => h.0 = h.0.max(made),
+                    None => {
+                        self.splits_seen += 1;
+                        self.healing.insert((to, src), (made, now_ms));
+                        if !self.cut(to, src, now_ms) {
+                            dial.push(src);
+                        }
+                    }
+                }
             }
         }
         dial

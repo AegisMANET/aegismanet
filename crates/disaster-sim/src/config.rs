@@ -252,6 +252,10 @@ pub struct BackboneCfg {
     /// Seconds after creation before a bundle may use the backbone.
     #[serde(default)]
     pub patience_s: u64,
+    /// Split the gateways' knowledge of each other, and measure healing
+    /// (see [`crate::split`]).
+    #[serde(default)]
+    pub split: Option<crate::split::SplitCfg>,
 }
 
 fn one_ring() -> u32 {
