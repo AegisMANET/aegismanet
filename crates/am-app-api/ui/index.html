@@ -68,7 +68,8 @@
         <p><label><input id="p-keep" type="checkbox" checked> Keep my archive on this node (it stays locked by my password)</label></p>
         <p><label><input id="p-list" type="checkbox" checked> List me in the directory, so people who know my name can find my address</label></p>
       </details>
-      <p><input id="p-card" size="24" placeholder="recovery code, if needed" autocomplete="off" aria-label="Recovery code"></p>
+      <p id="p-card-row" class="hidden"><input id="p-card" size="30" placeholder="recovery code" autocomplete="off" aria-label="Recovery code">
+        <span class="muted">Your archive also needs the code from your recovery card.</span></p>
       <button class="act" id="p-go">Sign in</button>
       <details id="r-more">
         <summary>I lost my archive: recover it with my recovery code</summary>

@@ -151,7 +151,11 @@ async function api(method, path, body, raw) {
   // back to sign-in rather than an error over pages that still show the old data. Only for
   // the token sent, so a late answer to a request from before a fresh sign-in is ignored.
   if (r.status === 401 && sent) { if (sent === token) signedOut(); throw new Error("signed out"); }
-  if (!r.ok) { const m = (data && data.error) || r.statusText; showErr(m); throw new Error(m); }
+  if (!r.ok) {
+    const m = (data && data.error) || r.statusText;
+    if (data && data.needs_card) showErr(CARD_NEEDED); else showErr(m);
+    throw Object.assign(new Error(m), { needsCard: !!(data && data.needs_card) });
+  }
   return data;
 }
 
@@ -440,28 +444,41 @@ function addPersonForm(after) {
       el("label", {}, keep, " Keep the locked archive on this node")),
     go, out);
 }
+// Most archives open with their password alone. One made with "Also require the recovery
+// code" needs the code too; the field for it shows only once the node says so.
+const CARD_NEEDED = "This archive was made to open only with its recovery code as well as its password. Type the code from the recovery card.";
+function cardField(label) {
+  const input = el("input", { size: 30, placeholder: "recovery code", autocomplete: "off", "aria-label": label });
+  const row = el("p", { class: "hidden" }, input, " ", el("span", { class: "muted" }, "This archive also needs its recovery code."));
+  return {
+    row,
+    value: () => (row.classList.contains("hidden") ? "" : input.value.trim()),
+    clear: () => { input.value = ""; },
+    failed: (e) => { if (e && e.needsCard) { row.classList.remove("hidden"); input.focus(); } },
+  };
+}
 // Hand the node an archive file to keep: `path` is /persons/me/archive (your own) or
 // /people/archive (an admin, for someone at the desk who types their password).
 function archiveForm(legend, help, path, label, done) {
   const file = el("input", { type: "file", "aria-label": legend + ": archive file" });
   const pw = el("input", { type: "password", size: 24, placeholder: "the archive's password", autocomplete: "off", "aria-label": legend + ": password" });
-  const card = el("input", { size: 22, placeholder: "recovery code, if needed", autocomplete: "off", "aria-label": legend + ": recovery code" });
+  const card = cardField(legend + ": recovery code");
   const go = el("button", { class: "act", on: { click: async () => {
     const f = file.files[0];
     if (!f) { showErr("Choose the archive file."); return; }
     const bytes = new Uint8Array(await f.arrayBuffer());
     let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     const body = { archive: btoa(bin), password: pw.value };
-    if (card.value.trim()) body.card = card.value.trim();
+    if (card.value()) body.card = card.value();
     go.disabled = true;
     let r;
-    try { r = await api("POST", path, body); } catch { return; } finally { go.disabled = false; }
-    file.value = ""; pw.value = ""; card.value = "";
+    try { r = await api("POST", path, body); } catch (e) { card.failed(e); return; } finally { go.disabled = false; }
+    file.value = ""; pw.value = ""; card.clear();
     showOk("This node keeps the archive of " + r.address + ": sign in here with that name and password");
     done(r);
   } } }, label);
   return el("fieldset", {}, el("legend", {}, legend), el("p", { class: "muted" }, help),
-    el("p", {}, file), el("p", {}, pw, " ", card), go);
+    el("p", {}, file), el("p", {}, pw), card.row, go);
 }
 
 // Change the password of the archive this node keeps for the signed-in person.
@@ -469,17 +486,17 @@ function passwordForm() {
   const old = el("input", { type: "password", size: 24, placeholder: "current password", autocomplete: "current-password", "aria-label": "Current password" });
   const pw = el("input", { type: "password", size: 24, placeholder: "new password (8+ characters)", autocomplete: "new-password", "aria-label": "New password" });
   const pw2 = el("input", { type: "password", size: 20, placeholder: "new password again", autocomplete: "new-password", "aria-label": "New password again" });
-  const card = el("input", { size: 22, placeholder: "recovery code, if needed", autocomplete: "off", "aria-label": "Recovery code for the password change" });
+  const card = cardField("Recovery code for the password change");
   const out = el("div", { role: "status" });
   const go = el("button", { class: "act", on: { click: async () => {
     if (pw.value !== pw2.value) { showErr("The two new passwords differ."); return; }
     const body = { old: old.value, new: pw.value };
-    if (card.value.trim()) body.card = card.value.trim();
+    if (card.value()) body.card = card.value();
     go.disabled = true;
     let r;
     try { r = await api("POST", "/persons/me/password", body); }
-    catch { return; } finally { go.disabled = false; }
-    old.value = pw.value = pw2.value = card.value = "";
+    catch (e) { card.failed(e); return; } finally { go.disabled = false; }
+    old.value = pw.value = pw2.value = ""; card.clear();
     const save = () => download(r.file_name, r.archive);
     save();
     showOk("Password changed for the archive kept here");
@@ -491,28 +508,28 @@ function passwordForm() {
   } } }, "Change password and download");
   return el("fieldset", {}, el("legend", {}, "Password"),
     el("p", { class: "muted" }, "Changes the password of the copy of your archive kept on this node, then downloads it with the new password, so you can replace the file you carry."),
-    el("p", {}, old, " ", pw, " ", pw2), el("p", {}, card), go, out);
+    el("p", {}, old, " ", pw, " ", pw2), card.row, go, out);
 }
 
 // Download the archive this node keeps for the signed-in person (still locked by their
 // password), to carry or to keep somewhere safe.
 function downloadForm() {
   const pw = el("input", { type: "password", size: 24, placeholder: "your password", autocomplete: "current-password", "aria-label": "Password for the download" });
-  const card = el("input", { size: 22, placeholder: "recovery code, if needed", autocomplete: "off", "aria-label": "Recovery code for the download" });
+  const card = cardField("Recovery code for the download");
   const go = el("button", { class: "act", on: { click: async () => {
     const body = { password: pw.value };
-    if (card.value.trim()) body.card = card.value.trim();
+    if (card.value()) body.card = card.value();
     go.disabled = true;
     let r;
-    try { r = await api("POST", "/persons/me/archive/download", body); } catch { return; } finally { go.disabled = false; }
-    pw.value = ""; card.value = "";
+    try { r = await api("POST", "/persons/me/archive/download", body); } catch (e) { card.failed(e); return; } finally { go.disabled = false; }
+    pw.value = ""; card.clear();
     download(r.file_name, r.archive);
     showOk("Downloaded " + r.file_name + ": keep it somewhere safe, apart from your recovery code");
   } } }, "Download my archive");
   pw.addEventListener("keydown", (e) => { if (e.key === "Enter") go.click(); });
   return el("fieldset", {}, el("legend", {}, "Download my archive"),
     el("p", { class: "muted" }, "Get a copy of the archive this node keeps for you, as an .aegis file. It stays locked by your password. Keep it on a USB stick or another device: with it you can sign in at any node, or print a boarding pass."),
-    el("p", {}, pw, " ", card), go);
+    el("p", {}, pw), card.row, go);
 }
 
 // Everyone this node knows: its admin, and people who signed in or were created here.
@@ -1017,13 +1034,16 @@ $("#p-go").addEventListener("click", async () => {
     body.name = $("#p-name").value.trim();
     if (!body.name) { showErr("Type your name, or open \"This node does not have my archive yet\" and choose your archive file."); return; }
   }
-  const card = $("#p-card").value.trim(); if (card) body.card = card;
+  const card = $("#p-card-row").classList.contains("hidden") ? "" : $("#p-card").value.trim();
+  if (card) body.card = card;
   $("#p-go").disabled = true;
   try {
     const r = await fetch("/api/v1/persons/sign-in", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) { showErr(r.status === 401 ? (scannedPass ? "Wrong password for this boarding pass." : f ? "Wrong password or recovery code." : "Unknown name or wrong password. If this node does not have your archive yet, sign in with the file. If you changed your password elsewhere (in the app or at another node), this node still has the older copy: use the password it had when you left it here, or sign in once with your current archive file to replace it.") : d.error || r.statusText); return; }
-    $("#p-pw").value = ""; if (scannedPass) clearPass(); token = d.token; start();
+    if (!r.ok && d.needs_card) { $("#p-card-row").classList.remove("hidden"); $("#p-card").focus(); showErr(CARD_NEEDED); return; }
+    if (!r.ok) { showErr(r.status === 401 ? (scannedPass ? "Wrong password for this boarding pass." : f ? (card ? "Wrong password or recovery code." : "Wrong password.") : "Unknown name or wrong password. If this node does not have your archive yet, sign in with the file. If you changed your password elsewhere (in the app or at another node), this node still has the older copy: use the password it had when you left it here, or sign in once with your current archive file to replace it.") : d.error || r.statusText); return; }
+    $("#p-pw").value = ""; $("#p-card").value = ""; $("#p-card-row").classList.add("hidden");
+    if (scannedPass) clearPass(); token = d.token; start();
   } finally { $("#p-go").disabled = false; }
 });
 $("#p-pw").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#p-go").click(); });

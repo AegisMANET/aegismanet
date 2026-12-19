@@ -77,6 +77,10 @@ impl From<am_host::HostError> for ApiError {
     }
 }
 
+fn needs_card(message: &str) -> bool {
+    message.ends_with(am_host::CARD_REQUIRED)
+}
+
 impl ApiError {
     fn forbidden() -> Self {
         Self(
@@ -91,7 +95,12 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut r = (self.0, Json(serde_json::json!({ "error": self.1 }))).into_response();
+        let mut body = serde_json::json!({ "error": self.1 });
+        // Clients show the recovery-code field only when it is needed.
+        if needs_card(&self.1) {
+            body["needs_card"] = true.into();
+        }
+        let mut r = (self.0, Json(body)).into_response();
         if self.0 == StatusCode::UNAUTHORIZED {
             r.headers_mut().insert(
                 header::WWW_AUTHENTICATE,

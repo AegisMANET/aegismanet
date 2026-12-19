@@ -52,7 +52,7 @@ pub use caps::{CarrierClass, Direction, InterfaceKind, LinkCapabilities};
 pub use config::NodeConfig;
 pub use directory::{DirectoryEntry, PersonDirectory};
 pub use driver::{Driver, LinkEvent, LinkId, LinkSink};
-pub use error::HostError;
+pub use error::{HostError, CARD_REQUIRED};
 pub use forwarder::{Action, Forwarder, ForwarderInput};
 pub use message::{Destination, Lifecycle, MessageClass, MessageId, MessageRecord, Submission};
 pub use node::{CreatedPerson, NewPerson, Node, NodeEvent, Recovered, Recovery, ReloadReport};

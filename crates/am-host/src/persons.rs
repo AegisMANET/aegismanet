@@ -200,7 +200,7 @@ impl PersonSessions {
         archive::open(archive, password, card.as_ref(), policy).map_err(|e| match e {
             am_identity::Error::ArchiveLocked => HostError::Unauthorized,
             am_identity::Error::CardRequired => {
-                HostError::Refused("this archive also needs its recovery card".into())
+                HostError::Refused(crate::error::CARD_REQUIRED.into())
             }
             other => HostError::Refused(format!("archive: {other}")),
         })

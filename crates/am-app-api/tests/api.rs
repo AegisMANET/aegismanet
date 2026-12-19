@@ -998,3 +998,97 @@ async fn kept_archive_downloads_and_lost_archive_recovers() {
     assert_eq!(code, 200, "{out}");
     assert_eq!(body(&out)["address"], zoe.as_str());
 }
+
+#[tokio::test]
+async fn an_archive_that_needs_its_card_says_so() {
+    let t = start().await;
+    let p = t.port;
+    let h = format!("127.0.0.1:{p}");
+    let body = |s: &str| -> serde_json::Value {
+        serde_json::from_str(s.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    let (code, out) = req(
+        p,
+        "POST",
+        "/api/v1/persons",
+        &h,
+        Some(&t.admin),
+        Some(r#"{"name":"cara","password":"long enough","card_factor":true}"#),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+    let made = body(&out);
+    let handle = made["address"]
+        .as_str()
+        .unwrap()
+        .split('@')
+        .next()
+        .unwrap()
+        .to_string();
+    let card = made["recovery_code"].as_str().unwrap().to_string();
+    let sign_in = |extra: String| {
+        let h = h.clone();
+        let handle = handle.clone();
+        async move {
+            req(
+                p,
+                "POST",
+                "/api/v1/persons/sign-in",
+                &h,
+                None,
+                Some(&format!(
+                    r#"{{"name":"{handle}","password":"long enough"{extra}}}"#
+                )),
+            )
+            .await
+        }
+    };
+    // Without the code: refused, and the answer says the code is what is missing.
+    let (code, out) = sign_in(String::new()).await;
+    assert_eq!(code, 422, "{out}");
+    assert_eq!(body(&out)["needs_card"], true);
+    // With it: in. Ana's archive needs no code, so her errors never ask for one.
+    let (code, out) = sign_in(format!(r#","card":"{card}""#)).await;
+    assert_eq!(code, 200, "{out}");
+    let token = body(&out)["token"].as_str().unwrap().to_string();
+    let dl = "/api/v1/persons/me/archive/download";
+    let (code, out) = req(
+        p,
+        "POST",
+        dl,
+        &h,
+        Some(&token),
+        Some(r#"{"password":"long enough"}"#),
+    )
+    .await;
+    assert_eq!(code, 422);
+    assert_eq!(body(&out)["needs_card"], true);
+    let (code, out) = req(
+        p,
+        "POST",
+        dl,
+        &h,
+        Some(&t.user),
+        Some(r#"{"password":"nope"}"#),
+    )
+    .await;
+    assert_eq!(code, 422);
+    assert!(body(&out).get("needs_card").is_none());
+    // A wrong current password in a password change keeps the session.
+    let (code, _) = req(
+        p,
+        "POST",
+        "/api/v1/persons/me/password",
+        &h,
+        Some(&t.user),
+        Some(r#"{"old":"nope","new":"a new password"}"#),
+    )
+    .await;
+    assert_eq!(code, 422);
+    assert_eq!(
+        req(p, "GET", "/api/v1/whoami", &h, Some(&t.user), None)
+            .await
+            .0,
+        200
+    );
+}
