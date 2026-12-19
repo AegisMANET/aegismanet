@@ -36,6 +36,10 @@ pub const MAX_BEACON_LEN: usize =
     1 + 32 + 4 + Summary::LEN + 1 + MAX_BEACON_ENDPOINTS * (1 + MAX_ENDPOINT_LEN) + 64;
 /// A beacon older than this is dropped by carriers and ignored by gateways (minutes).
 pub const MAX_BEACON_AGE: Minutes = 6 * 60;
+/// A view whose newest beacon is this much older than the newest beacon carried is
+/// stale: no gateway seems to hold it any more (gateways sign every ten minutes), so it
+/// is not handed on (minutes).
+pub const STALE_VIEW: Minutes = 60;
 
 const VERSION: u8 = 1;
 const LABEL: &[u8] = b"aegis-backbone-beacon-v1";
@@ -317,15 +321,30 @@ impl BeaconCache {
             .retain(|c| now.saturating_sub(c.issued) <= MAX_BEACON_AGE);
     }
 
-    /// Up to `n` beacons to hand to the node `node` (its 16-byte node id, the start of
-    /// its key), newest first, leaving out its own.
-    #[must_use]
-    pub fn for_peer(&self, node: &[u8; 16], n: usize) -> Vec<&Carried> {
-        let mut v: Vec<&Carried> = self
+    fn fresh(&self) -> impl Iterator<Item = &Carried> {
+        let newest = self
             .items
             .iter()
-            .filter(|c| c.key[..16] != node[..])
-            .collect();
+            .map(|c| c.issued)
+            .max()
+            .unwrap_or_default();
+        self.items
+            .iter()
+            .filter(move |c| newest.saturating_sub(c.issued) <= STALE_VIEW)
+    }
+
+    /// Views carried that are not stale (see [`STALE_VIEW`]). More than one means a
+    /// split is in sight.
+    #[must_use]
+    pub fn views(&self) -> usize {
+        self.fresh().count()
+    }
+
+    /// Up to `n` beacons of views that are not stale, to hand to the node `node` (its
+    /// 16-byte node id, the start of its key), newest first, leaving out its own.
+    #[must_use]
+    pub fn for_peer(&self, node: &[u8; 16], n: usize) -> Vec<&Carried> {
+        let mut v: Vec<&Carried> = self.fresh().filter(|c| c.key[..16] != node[..]).collect();
         v.sort_by_key(|c| core::cmp::Reverse(c.issued));
         v.truncate(n);
         v
@@ -466,9 +485,14 @@ mod tests {
             !cache.offer(&beacon(&c, 2100, &[[8; 32]]).encode(), now),
             "from the future"
         );
+        assert_eq!(cache.views(), 2);
+        let later = 1999 + STALE_VIEW + 1;
+        assert!(cache.offer(&beacon(&c, later, &other).encode(), later));
+        assert_eq!(cache.views(), 1, "the other view is stale now");
+        assert_eq!(cache.for_peer(&[0; 16], 5).len(), 1);
         cache.expire(1995 + MAX_BEACON_AGE);
         assert_eq!(cache.len(), 2);
-        cache.expire(1999 + MAX_BEACON_AGE + 1);
+        cache.expire(later + MAX_BEACON_AGE + 1);
         assert!(cache.is_empty());
     }
 }

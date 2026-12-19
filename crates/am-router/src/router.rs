@@ -39,9 +39,11 @@
 //! hop; a new one goes at once to serving gateways in contact. A gateway's router
 //! passes the beacons it receives to its backbone driver, which dials a gateway whose
 //! beacon shows a different view of the backbone. A view goes to the same neighbour at
-//! most every [`BEACON_RESEND_MS`], and never back to the neighbour it came from within
-//! that time. While the backbone is one there is one view, so on a slow channel this is
-//! at most one frame of about 200 bytes per neighbour per half hour. Beacons do not go
+//! most every [`BEACON_RESEND_MS`] while the node carries more than one view that is not
+//! stale (a split is in sight), and every [`BEACON_CALM_RESEND_MS`] otherwise, and never
+//! back to the neighbour it came from within that time. While the backbone is one there
+//! is one view, so on a slow channel this is at most one frame of about 200 bytes per
+//! neighbour every three hours. Beacons do not go
 //! on leaf links or over the backbone itself. They are signed, not encrypted, so they
 //! may use amateur links.
 
@@ -103,8 +105,11 @@ const GATEWAYS_KEPT: usize = 64;
 pub const BEACONS_CARRIED: usize = 4;
 /// Carried beacons handed to one neighbour at a meeting.
 pub const BEACONS_PER_MEETING: usize = 2;
-/// The same view goes to the same neighbour at most this often.
+/// The same view goes to the same neighbour at most this often while a split is in
+/// sight...
 pub const BEACON_RESEND_MS: u64 = 30 * 60_000;
+/// ...and at most this often otherwise.
+pub const BEACON_CALM_RESEND_MS: u64 = 3 * 3_600_000;
 /// Beacons waiting for this node's backbone driver, at most.
 const BEACONS_FOR_DRIVER: usize = 64;
 const FRAG_TTL_MS: u64 = 30_000;
@@ -1768,12 +1773,13 @@ impl Router {
             self.beacons
                 .expire(u32::try_from(now / 60_000).unwrap_or(u32::MAX));
             self.beacon_sent
-                .retain(|_, t| now.saturating_sub(*t) < BEACON_RESEND_MS);
+                .retain(|_, t| now.saturating_sub(*t) < BEACON_CALM_RESEND_MS);
         }
     }
 
     /// Give `peer` this gateway's own beacon and the newest carried beacons of other
-    /// views; each view at most every [`BEACON_RESEND_MS`].
+    /// views; each view at most every [`BEACON_RESEND_MS`] or
+    /// [`BEACON_CALM_RESEND_MS`].
     fn hand_beacons(&mut self, peer: NodeId, link: &LinkId, now: u64, out: &mut Vec<Action>) {
         if !self
             .links
@@ -1792,11 +1798,16 @@ impl Router {
                 .into_iter()
                 .map(|c| (c.view, c.bytes.clone())),
         );
+        let resend = if self.beacons.views() > 1 {
+            BEACON_RESEND_MS
+        } else {
+            BEACON_CALM_RESEND_MS
+        };
         for (view, b) in give {
             if self
                 .beacon_sent
                 .get(&(peer, view))
-                .is_some_and(|t| now.saturating_sub(*t) < BEACON_RESEND_MS)
+                .is_some_and(|t| now.saturating_sub(*t) < resend)
             {
                 continue;
             }
