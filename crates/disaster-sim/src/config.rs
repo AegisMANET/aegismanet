@@ -60,6 +60,11 @@ pub struct Scenario {
     /// Phones taking part over Bluetooth LE / Wi-Fi, on top of `nodes`; none if absent.
     #[serde(default)]
     pub handsets: Option<Handsets>,
+    /// Shared radio channels (`[air]`): collisions, carrier sense, calling channel and
+    /// slots; absent:
+    /// links never interfere (see [`crate::channel`]).
+    #[serde(default)]
+    pub air: Option<crate::channel::ChannelCfg>,
     /// Neighbour discovery by beacons; absent: contacts come up when in range
     /// (see [`crate::discovery`]).
     #[serde(default)]

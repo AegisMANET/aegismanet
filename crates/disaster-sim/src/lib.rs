@@ -9,6 +9,7 @@
 use am_platform as _;
 
 pub mod backbone;
+pub mod channel;
 pub mod config;
 pub mod discovery;
 pub mod metrics;
