@@ -110,6 +110,17 @@ enum Ev {
         node: u32,
         r: usize,
     },
+    /// A beacon that found the channel busy tries again.
+    BeaconRetry {
+        node: u32,
+        r: usize,
+    },
+    /// A beacon has been on the air from `start` to now: who heard it.
+    BeaconEnd {
+        node: u32,
+        r: usize,
+        start: u64,
+    },
     /// A node sent a frame on a radio; nodes in range may now know it.
     Heard {
         node: u32,
@@ -138,6 +149,10 @@ struct Conn<G> {
     in_flight: Option<(bool, Offer)>,
     a_next: bool,
     retry_pending: bool,
+    /// With `[air]`: the working slot the pair is on (0: none) and the frame in
+    /// flight as (start, end, channel).
+    slot: u8,
+    tx: Option<(u64, u64, u8)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -316,6 +331,9 @@ pub struct World<P: ForwardingPolicy> {
     /// Beacon discovery state, with `[discovery]`.
     disc: Option<crate::discovery::Discovery>,
     rng_disc: Rng,
+    /// Frames on the air, with `[air]`.
+    air: Option<crate::channel::Air>,
+    rng_ch: Rng,
     pub(crate) m: Counters,
 }
 
@@ -702,6 +720,11 @@ impl<P: ForwardingPolicy> World<P> {
                 .as_ref()
                 .map(|_| crate::discovery::Discovery::new(n, sc.radios.len())),
             rng_disc: Rng::new(seed, 21),
+            air: sc
+                .air
+                .as_ref()
+                .map(|_| crate::channel::Air::new(sc.radios.len())),
+            rng_ch: Rng::new(seed, 22),
             m: Counters::default(),
             sc,
         }
@@ -827,8 +850,12 @@ impl<P: ForwardingPolicy> World<P> {
                 } => self.hello((a, b, r), gen, from_a),
                 Ev::TxDone { a, b, r, gen } => self.tx_done((a, b, r), gen),
                 Ev::Refresh { a, b, r, gen } => self.refresh((a, b, r), gen),
-                Ev::Beacon { node, r } => self.beacon(node, r),
-                Ev::Heard { node, r } => self.discover(node, r, false),
+                Ev::Beacon { node, r } => self.beacon(node, r, true),
+                Ev::BeaconRetry { node, r } => self.beacon(node, r, false),
+                Ev::BeaconEnd { node, r, start } => {
+                    self.discover(node, r, true, Some((start, self.now)));
+                }
+                Ev::Heard { node, r } => self.discover(node, r, false, None),
                 Ev::Close { a, b, r, gen } => self.close((a, b, r), gen),
                 Ev::Retry { a, b, r, gen } => {
                     if let Some(c) = self.conns.get_mut(&(a, b, r)) {
@@ -1120,6 +1147,8 @@ impl<P: ForwardingPolicy> World<P> {
             in_flight: None,
             a_next: true,
             retry_pending: false,
+            slot: 0,
+            tx: None,
         };
         match (ha, hb) {
             (Ok(ha), Ok(hb)) => {
@@ -1192,6 +1221,21 @@ impl<P: ForwardingPolicy> World<P> {
         let air = airtime_ms(len, link.bitrate_bps);
         let _ = self.buckets[x as usize][ci].take(start, air, true);
         let done = start + air.ceil() as u64;
+        if self.shared(r) {
+            self.m.ch_calling_airtime_ms += air.ceil() as u64;
+            if let Some(a) = self.air.as_mut() {
+                a.push(
+                    r,
+                    crate::channel::Tx {
+                        sender: x,
+                        receiver: None,
+                        ch: 0,
+                        start,
+                        end: done,
+                    },
+                );
+            }
+        }
         self.m.control_bytes += len as u64;
         self.m.hellos += 1;
         self.hello_at[x as usize][ci] = (done, Some(start));
@@ -1228,7 +1272,7 @@ impl<P: ForwardingPolicy> World<P> {
         }
     }
 
-    fn beacon(&mut self, node: u32, r: usize) {
+    fn beacon(&mut self, node: u32, r: usize, regular: bool) {
         let Some(cfg) = self.sc.discovery.as_ref() else {
             return;
         };
@@ -1242,10 +1286,12 @@ impl<P: ForwardingPolicy> World<P> {
             (cfg.jitter, cfg.suppress, cfg.bytes(), radio.bitrate_bps);
         let ci = radio.carrier.index();
         let spread = 1.0 + jitter * (2.0 * self.rng_disc.f64() - 1.0);
-        self.at(
-            self.now + (iv * spread).max(1.0) as u64,
-            Ev::Beacon { node, r },
-        );
+        if regular {
+            self.at(
+                self.now + (iv * spread).max(1.0) as u64,
+                Ev::Beacon { node, r },
+            );
+        }
         if !self.present[node as usize] || !self.up[node as usize][r] {
             return;
         }
@@ -1255,6 +1301,14 @@ impl<P: ForwardingPolicy> World<P> {
             return;
         }
         let air = airtime_ms(bytes as usize, bps);
+        if self.shared(r) {
+            if let Some(until) = self.busy_for(r, 0, &[node]) {
+                self.m.ch_waits += 1;
+                let t = until + self.backoff();
+                self.at(t, Ev::BeaconRetry { node, r });
+                return;
+            }
+        }
         if self.buckets[node as usize][ci]
             .take(self.now, air, false)
             .is_err()
@@ -1265,7 +1319,78 @@ impl<P: ForwardingPolicy> World<P> {
         self.m.disc_beacons += 1;
         self.m.disc_beacon_bytes += u64::from(bytes);
         self.m.disc_beacon_airtime_ms += air.ceil() as u64;
-        self.discover(node, r, true);
+        if self.shared(r) {
+            let (start, end) = (self.now, self.now + air.ceil() as u64);
+            self.m.ch_calling_airtime_ms += air.ceil() as u64;
+            if let Some(a) = self.air.as_mut() {
+                a.push(
+                    r,
+                    crate::channel::Tx {
+                        sender: node,
+                        receiver: None,
+                        ch: 0,
+                        start,
+                        end,
+                    },
+                );
+            }
+            self.at(end, Ev::BeaconEnd { node, r, start });
+        } else {
+            self.discover(node, r, true, None);
+        }
+    }
+
+    // ---- shared channels ------------------------------------------------------------
+
+    /// Whether radio `r` shares channels (`[air]`).
+    fn shared(&self, r: usize) -> bool {
+        self.sc.air.is_some() && crate::channel::ChannelCfg::applies(&self.sc.radios[r])
+    }
+
+    /// Whether `p` and `q` are in range of each other on radio `r` now.
+    fn in_range(&self, r: usize, p: u32, q: u32) -> bool {
+        let (a, b) = (self.pos[p as usize], self.pos[q as usize]);
+        let range = self.sc.radios[r].range_m;
+        (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) <= range * range
+    }
+
+    /// Random back-off after a busy channel, ms.
+    fn backoff(&mut self) -> u64 {
+        let max = self.sc.air.as_ref().map_or(0.0, |c| c.backoff_ms);
+        (self.rng_ch.f64() * max) as u64
+    }
+
+    /// Until when `nodes` can't use channel `ch` on radio `r`: one of them is sending
+    /// or receiving, or (with carrier sense) hears the channel busy. `None`: free now.
+    fn busy_for(&self, r: usize, ch: u8, nodes: &[u32]) -> Option<u64> {
+        let air = self.air.as_ref()?;
+        let cs = self.sc.air.as_ref().is_some_and(|c| c.carrier_sense);
+        let mut until: Option<u64> = None;
+        for &x in nodes {
+            let mut b = air.node_busy_until(r, x, self.now);
+            if cs {
+                let heard = air.busy_until(r, ch, self.now, |z| z != x && self.in_range(r, z, x));
+                b = b.max(heard);
+            }
+            until = until.max(b);
+        }
+        until
+    }
+
+    /// Whether `y` received `(sender, ch, start, end)` on radio `r`.
+    fn received(
+        &self,
+        r: usize,
+        frame: (u32, u8, u64, u64),
+        y: u32,
+    ) -> Result<(), crate::channel::Lost> {
+        let Some(air) = self.air.as_ref() else {
+            return Ok(());
+        };
+        if !self.sc.air.as_ref().is_some_and(|c| c.collisions) {
+            return Ok(());
+        }
+        air.heard(r, frame, y, |z| self.in_range(r, z, y))
     }
 
     /// Up to `slots` nodes `x` holds bundles addressed to, SOS first ("mail waiting").
@@ -1320,7 +1445,7 @@ impl<P: ForwardingPolicy> World<P> {
     }
 
     /// Nodes in range of `x` on radio `r` hear it: waiting pairs become contacts.
-    fn discover(&mut self, x: u32, r: usize, beacon: bool) {
+    fn discover(&mut self, x: u32, r: usize, beacon: bool, window: Option<(u64, u64)>) {
         if !self.present[x as usize] || !self.up[x as usize][r] {
             return;
         }
@@ -1330,6 +1455,19 @@ impl<P: ForwardingPolicy> World<P> {
         let lazy = self.lazy(r);
         for k in keys {
             let y = if k.0 == x { k.1 } else { k.0 };
+            if let Some((s, e)) = window {
+                match self.received(r, (x, 0, s, e), y) {
+                    Ok(()) => {}
+                    Err(crate::channel::Lost::Collision) => {
+                        self.m.ch_beacon_collisions += 1;
+                        continue;
+                    }
+                    Err(crate::channel::Lost::Deaf) => {
+                        self.m.ch_beacon_deaf += 1;
+                        continue;
+                    }
+                }
+            }
             let open = if lazy {
                 self.should_open(x, y, k, beacon)
             } else {
@@ -1503,15 +1641,99 @@ impl<P: ForwardingPolicy> World<P> {
                 continue;
             };
             let air = airtime_ms((offer.meta.size + FRAME_HEADER) as usize, link.bitrate_bps);
+            // With shared channels: pick a channel both ends can use now, or wait.
+            let mut ch = 0u8;
+            let mut qsy = false;
+            if self.shared(r) {
+                let slots = self.sc.air.as_ref().map_or(0, |c| c.slots);
+                let pick = if slots == 0 {
+                    self.busy_for(r, 0, &[from, to]).map_or(Ok(0), Err)
+                } else {
+                    let cur = self.conns.get(&(a, b, r)).map_or(0, |c| c.slot);
+                    let order = std::iter::once(cur)
+                        .filter(|&s| s > 0)
+                        .chain((1..=slots).filter(|&s| s != cur));
+                    let mut soonest: Option<u64> = None;
+                    let mut found = None;
+                    for s in order {
+                        match self.busy_for(r, s, &[from, to]) {
+                            None => {
+                                found = Some(s);
+                                break;
+                            }
+                            Some(u) => soonest = Some(soonest.map_or(u, |x| x.min(u))),
+                        }
+                    }
+                    found.ok_or(soonest.unwrap_or(now + 1))
+                };
+                match pick {
+                    Ok(s) => {
+                        ch = s;
+                        qsy = slots > 0 && self.conns.get(&(a, b, r)).is_some_and(|c| c.slot != s);
+                    }
+                    Err(until) => {
+                        self.m.ch_waits += 1;
+                        self.engines[from as usize].tx_done(id(to), seen, false, t);
+                        let w = until.saturating_sub(now).max(1) + self.backoff();
+                        wait = Some(wait.map_or(w, |x| x.min(w)));
+                        continue;
+                    }
+                }
+            }
             match self.buckets[from as usize][ci].take(now, air, false) {
                 Ok(()) => {
+                    let mut start = now;
+                    if qsy {
+                        // Ask the peer on the calling channel to move to the slot.
+                        let qb = self.sc.air.as_ref().map_or(0, |c| c.qsy_bytes);
+                        let qair = airtime_ms(qb as usize, link.bitrate_bps);
+                        let _ = self.buckets[from as usize][ci].take(now, qair, true);
+                        start = now + qair.ceil() as u64;
+                        self.m.ch_qsy += 1;
+                        self.m.control_bytes += u64::from(qb);
+                        self.m.ch_calling_airtime_ms += qair.ceil() as u64;
+                        if let Some(x) = self.air.as_mut() {
+                            x.push(
+                                r,
+                                crate::channel::Tx {
+                                    sender: from,
+                                    receiver: Some(to),
+                                    ch: 0,
+                                    start: now,
+                                    end: start,
+                                },
+                            );
+                        }
+                    }
+                    let end = start + air.ceil() as u64;
+                    if self.shared(r) {
+                        if ch == 0 {
+                            self.m.ch_calling_airtime_ms += air.ceil() as u64;
+                        } else {
+                            self.m.ch_slot_airtime_ms += air.ceil() as u64;
+                        }
+                        if let Some(x) = self.air.as_mut() {
+                            x.push(
+                                r,
+                                crate::channel::Tx {
+                                    sender: from,
+                                    receiver: Some(to),
+                                    ch,
+                                    start,
+                                    end,
+                                },
+                            );
+                        }
+                    }
                     if let Some(c) = self.conns.get_mut(&(a, b, r)) {
                         c.busy = true;
                         c.in_flight = Some((fa, offer));
                         c.a_next = !fa;
+                        c.slot = ch;
+                        c.tx = Some((start, end, ch));
                     }
-                    self.at(now + air.ceil() as u64, Ev::TxDone { a, b, r, gen });
-                    self.sent_frame(from, r, now);
+                    self.at(end, Ev::TxDone { a, b, r, gen });
+                    self.sent_frame(from, r, start);
                     return;
                 }
                 Err(w) => {
@@ -1552,10 +1774,21 @@ impl<P: ForwardingPolicy> World<P> {
             return;
         };
         c.busy = false;
-        let (link, seen) = (c.link, c.seen);
+        let (link, seen, frame) = (c.link, c.seen, c.tx.take());
         let (from, to) = if fa { (a, b) } else { (b, a) };
         let t = am_types::Timestamp(self.now);
         let meta = offer.meta;
+        if let Some((s, e, ch)) = frame {
+            if let Err(lost) = self.received(r, (from, ch, s, e), to) {
+                match lost {
+                    crate::channel::Lost::Collision => self.m.ch_collisions += 1,
+                    crate::channel::Lost::Deaf => self.m.ch_deaf += 1,
+                }
+                self.engines[from as usize].tx_done(id(to), seen, false, t);
+                self.pump((a, b, r));
+                return;
+            }
+        }
         let loss = self.loss_on(link.carrier, a, b);
         if loss > 0.0 && self.rng_loss.chance(loss) {
             self.m.frames_lost += 1;

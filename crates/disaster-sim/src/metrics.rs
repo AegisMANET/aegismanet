@@ -235,6 +235,30 @@ pub struct Counters {
     /// Lazy radios: exchanges closed once both sides had nothing more to send.
     #[serde(default)]
     pub disc_closes: u64,
+    /// With `[air]`: data frames lost to another sender near the receiver.
+    #[serde(default)]
+    pub ch_collisions: u64,
+    /// Data frames lost because the receiver was sending or on another channel.
+    #[serde(default)]
+    pub ch_deaf: u64,
+    /// Beacon receptions lost to collisions.
+    #[serde(default)]
+    pub ch_beacon_collisions: u64,
+    /// Beacon receptions missed by listeners that were sending or on a slot.
+    #[serde(default)]
+    pub ch_beacon_deaf: u64,
+    /// Frames (data and beacons) that waited for a busy channel or node.
+    #[serde(default)]
+    pub ch_waits: u64,
+    /// QSY requests sent on the calling channel.
+    #[serde(default)]
+    pub ch_qsy: u64,
+    /// Airtime on calling channels (beacons, hellos, QSY, and data with no slots), ms.
+    #[serde(default)]
+    pub ch_calling_airtime_ms: u64,
+    /// Airtime on working slots, ms.
+    #[serde(default)]
+    pub ch_slot_airtime_ms: u64,
     /// Transient nodes that arrived.
     pub arrivals: u64,
     /// Nodes that left for good (transients and evacuees).

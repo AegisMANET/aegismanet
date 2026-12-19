@@ -1,5 +1,6 @@
 //! Neighbour discovery by beacons (`[discovery]`): contacts come up only once a node
 //! is heard, beacons cost airtime, and lazy exchanges on costly radios open on need.
+//! Also shared channels (`[air]`): collisions, carrier sense and working slots.
 
 use disaster_sim::discovery::DiscoveryCfg;
 use disaster_sim::{Scenario, Summary};
@@ -83,4 +84,33 @@ fn same_seed_same_result() {
     assert_eq!(a.counters.disc_beacons, b.counters.disc_beacons);
     assert_eq!(a.counters.disc_found, b.counters.disc_found);
     assert_eq!(a.all.delivered, b.all.delivered);
+}
+
+fn with_air(air: &str) -> Scenario {
+    let mut sc = smoke(Some("budget = 0.05\nsuppress = true"));
+    sc.air = Some(toml::from_str(air).expect("air"));
+    sc
+}
+
+#[test]
+fn shared_channel_loses_frames_to_collisions() {
+    let ideal = run(&smoke(Some("budget = 0.05\nsuppress = true")), 1);
+    assert_eq!(ideal.counters.ch_collisions, 0);
+    let aloha = run(&with_air("carrier_sense = false"), 1);
+    assert!(aloha.counters.ch_collisions > 0);
+    let shared = run(&with_air(""), 1);
+    assert!(shared.counters.ch_waits > 0, "carrier sense defers");
+    assert!(
+        shared.counters.ch_collisions < aloha.counters.ch_collisions,
+        "carrier sense avoids some collisions"
+    );
+    assert_eq!(shared.counters.ch_slot_airtime_ms, 0);
+}
+
+#[test]
+fn slots_move_data_off_the_calling_channel() {
+    let s = run(&with_air("slots = 2"), 1);
+    let c = &s.counters;
+    assert!(c.ch_qsy > 0);
+    assert!(c.ch_slot_airtime_ms > c.ch_calling_airtime_ms);
 }
