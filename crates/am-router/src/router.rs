@@ -38,18 +38,20 @@
 //! [`BEACONS_PER_MEETING`] of them to each neighbour, so beacons cross the mesh hop by
 //! hop; a new one goes at once to serving gateways in contact. A gateway's router
 //! passes the beacons it receives to its backbone driver, which dials a gateway whose
-//! beacon shows a different view of the backbone. A view goes to the same neighbour at
-//! most every [`BEACON_RESEND_MS`] while the node carries more than one view that is not
-//! stale (a split is in sight), and every [`BEACON_CALM_RESEND_MS`] otherwise, and never
-//! back to the neighbour it came from within that time. While the backbone is one there
-//! is one view, so on a slow channel this is at most one frame of about 200 bytes per
-//! neighbour every three hours. Beacons do not go
+//! beacon shows a different view of the backbone. Every hello lists 4-byte tags of the
+//! views its sender carries, and a node hands a neighbour only beacons of views that
+//! neighbour does not list. While the backbone is one, every node carries the same one
+//! view and no beacons move at all; the cost is five bytes per hello. Besides that, a
+//! view goes to the same neighbour at most every [`BEACON_RESEND_MS`] while the node
+//! carries more than one view that is not stale (a split is in sight), and every
+//! [`BEACON_CALM_RESEND_MS`] otherwise, and never back to the neighbour it came from
+//! within that time. Beacons do not go
 //! on leaf links or over the backbone itself. They are signed, not encrypted, so they
 //! may use amateur links.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use am_catalog::beacon::{peek as peek_beacon, BeaconCache};
+use am_catalog::beacon::{peek as peek_beacon, tag as view_tag, BeaconCache, ViewTag};
 use std::path::{Path, PathBuf};
 
 use am_crypto::NodeKey;
@@ -310,6 +312,8 @@ pub struct Router {
     beacon_sent: HashMap<(NodeId, [u8; 16]), u64>,
     /// Beacons received, for this node's backbone driver.
     beacons_for_driver: Vec<Vec<u8>>,
+    /// The view tags each neighbour's last hello listed.
+    peer_views: HashMap<NodeId, Vec<ViewTag>>,
     stats: Counters,
     frag_msg: u32,
     started_ms: u64,
@@ -594,6 +598,7 @@ impl Router {
             own_beacon: Vec::new(),
             beacon_sent: HashMap::new(),
             beacons_for_driver: Vec::new(),
+            peer_views: HashMap::new(),
             stats: Counters::default(),
             frag_msg: 0,
             started_ms: now,
@@ -991,6 +996,7 @@ impl Router {
                 .iter()
                 .filter_map(|t| self.tomb_sigs.get(&t.id).copied())
                 .collect(),
+            views: self.view_tags(),
         }
     }
 
@@ -1283,6 +1289,11 @@ impl Router {
         out: &mut Vec<Action>,
     ) {
         self.note_gateway(peer, carrier, wh.gateway, !wh.out_of_service, now);
+        if wh.views.is_empty() {
+            self.peer_views.remove(&peer);
+        } else {
+            self.peer_views.insert(peer, wh.views.clone());
+        }
         self.hand_beacons(peer, link, now, out);
         let key = (peer, carrier);
         let reopen = match self.contacts.get(&key) {
@@ -1774,6 +1785,8 @@ impl Router {
                 .expire(u32::try_from(now / 60_000).unwrap_or(u32::MAX));
             self.beacon_sent
                 .retain(|_, t| now.saturating_sub(*t) < BEACON_CALM_RESEND_MS);
+            let heard: HashSet<NodeId> = self.contacts.keys().map(|(p, _)| *p).collect();
+            self.peer_views.retain(|p, _| heard.contains(p));
         }
     }
 
@@ -1803,11 +1816,13 @@ impl Router {
         } else {
             BEACON_CALM_RESEND_MS
         };
+        let has = self.peer_views.get(&peer).cloned().unwrap_or_default();
         for (view, b) in give {
-            if self
-                .beacon_sent
-                .get(&(peer, view))
-                .is_some_and(|t| now.saturating_sub(*t) < resend)
+            if has.contains(&view_tag(&view))
+                || self
+                    .beacon_sent
+                    .get(&(peer, view))
+                    .is_some_and(|t| now.saturating_sub(*t) < resend)
             {
                 continue;
             }
@@ -1816,6 +1831,20 @@ impl Router {
                 self.stats.beacons_sent += 1;
             }
         }
+    }
+
+    /// Tags of the views this node carries, its own first: what its hellos list.
+    fn view_tags(&self) -> Vec<ViewTag> {
+        let mut v: Vec<ViewTag> = peek_beacon(&self.own_beacon)
+            .map(|p| view_tag(&p.view))
+            .into_iter()
+            .collect();
+        for t in self.beacons.view_tags(crate::wire::HELLO_VIEWS) {
+            if v.len() < crate::wire::HELLO_VIEWS && !v.contains(&t) {
+                v.push(t);
+            }
+        }
+        v
     }
 
     /// A beacon heard from `from`: carry it, hand it on to serving gateways in contact

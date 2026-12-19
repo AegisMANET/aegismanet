@@ -192,7 +192,13 @@ pub struct WireHello {
     pub channels: Vec<u32>,
     /// Cancels the sender knows of.
     pub tombstones: Vec<WireTombstone>,
+    /// Tags of the backbone views whose beacons the sender carries (at most
+    /// [`HELLO_VIEWS`]), so that neighbours hand it only beacons of other views.
+    pub views: Vec<[u8; 4]>,
 }
+
+/// Most view tags in a hello.
+pub const HELLO_VIEWS: usize = 4;
 
 /// A node's signed display name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,6 +555,13 @@ impl Frame {
                     w.extend_from_slice(&t.sig);
                 }
                 w.push(h.backbone_p);
+                if !h.views.is_empty() {
+                    let n = h.views.len().min(HELLO_VIEWS);
+                    w.push(u8::try_from(n).unwrap_or(0));
+                    for v in &h.views[..n] {
+                        w.extend_from_slice(v);
+                    }
+                }
             }
             Body::Bundle(b) => w.extend_from_slice(&b.encode()),
             Body::Ack { src, seq, status } => {
@@ -613,6 +626,16 @@ impl Frame {
                     })
                     .collect::<Option<Vec<_>>>()?;
                 let backbone_p = if r.0.is_empty() { 0 } else { r.u8()? };
+                let mut views = Vec::new();
+                if !r.0.is_empty() {
+                    let n = usize::from(r.u8()?);
+                    if n > HELLO_VIEWS {
+                        return None;
+                    }
+                    for _ in 0..n {
+                        views.push(r.arr()?);
+                    }
+                }
                 Body::Hello(WireHello {
                     session,
                     refresh: flags & 1 != 0,
@@ -623,6 +646,7 @@ impl Frame {
                     gateway: flags & 32 != 0,
                     out_of_service: flags & 64 != 0,
                     backbone_p,
+                    views,
                     summary,
                     channels,
                     tombstones,
@@ -892,6 +916,7 @@ mod tests {
                 gateway: true,
                 out_of_service: true,
                 backbone_p: 200,
+                views: vec![[1, 2, 3, 4], [5, 6, 7, 8]],
                 summary: vec![0xa5; 64],
                 channels: vec![1, 2, 3],
                 tombstones: vec![t],

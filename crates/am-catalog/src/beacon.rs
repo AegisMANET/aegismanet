@@ -217,6 +217,15 @@ impl Beacon {
     }
 }
 
+/// The first four bytes of a view: enough to tell a neighbour's few views apart.
+pub type ViewTag = [u8; 4];
+
+/// The tag of a view.
+#[must_use]
+pub fn tag(view: &[u8; 16]) -> ViewTag {
+    [view[0], view[1], view[2], view[3]]
+}
+
 /// What a carrying node reads from an encoded beacon, without checking the signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Peeked {
@@ -338,6 +347,16 @@ impl BeaconCache {
     #[must_use]
     pub fn views(&self) -> usize {
         self.fresh().count()
+    }
+
+    /// Short tags of the views carried that are not stale, newest first, at most `n`:
+    /// what a node tells its neighbours it already has, so that they hand it only
+    /// views it lacks.
+    #[must_use]
+    pub fn view_tags(&self, n: usize) -> Vec<ViewTag> {
+        let mut v: Vec<&Carried> = self.fresh().collect();
+        v.sort_by_key(|c| core::cmp::Reverse(c.issued));
+        v.into_iter().take(n).map(|c| tag(&c.view)).collect()
     }
 
     /// Up to `n` beacons of views that are not stale, to hand to the node `node` (its
@@ -486,6 +505,13 @@ mod tests {
             "from the future"
         );
         assert_eq!(cache.views(), 2);
+        assert_eq!(
+            cache.view_tags(4),
+            [
+                tag(&Summary::of([[9; 32]]).fingerprint),
+                tag(&Summary::of(one).fingerprint)
+            ]
+        );
         let later = 1999 + STALE_VIEW + 1;
         assert!(cache.offer(&beacon(&c, later, &other).encode(), later));
         assert_eq!(cache.views(), 1, "the other view is stale now");
