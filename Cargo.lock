@@ -138,6 +138,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "am-forms"
+version = "0.1.0"
+dependencies = [
+ "minicbor",
+]
+
+[[package]]
 name = "am-geo"
 version = "0.1.0"
 dependencies = [
