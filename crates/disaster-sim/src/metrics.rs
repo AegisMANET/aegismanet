@@ -193,6 +193,48 @@ pub struct Counters {
     /// Beacons that showed a gateway a split and made it dial.
     #[serde(default)]
     pub beacon_splits_seen: u64,
+    /// With `[discovery]`: discovery beacons sent.
+    #[serde(default)]
+    pub disc_beacons: u64,
+    /// Their bytes.
+    #[serde(default)]
+    pub disc_beacon_bytes: u64,
+    /// Their airtime in milliseconds.
+    #[serde(default)]
+    pub disc_beacon_airtime_ms: u64,
+    /// Beacons skipped because the node had sent another frame within the interval.
+    #[serde(default)]
+    pub disc_suppressed: u64,
+    /// Beacons that had to wait for the duty-cycle budget.
+    #[serde(default)]
+    pub disc_waits: u64,
+    /// Beacon airtime as a share of fitted radio time (nodes x radios x duration).
+    #[serde(default)]
+    pub disc_airtime_share: f64,
+    /// Pairs in range that found each other.
+    #[serde(default)]
+    pub disc_found: u64,
+    /// Of those, found by overhearing a frame other than a beacon.
+    #[serde(default)]
+    pub disc_found_overheard: u64,
+    /// Pairs that were in range but parted before either heard the other.
+    #[serde(default)]
+    pub disc_missed: u64,
+    /// Seconds those pairs spent in range.
+    #[serde(default)]
+    pub disc_missed_s: u64,
+    /// Discovery latency in seconds: mean, median, 90th percentile.
+    #[serde(default)]
+    pub disc_latency_s: Option<[f64; 3]>,
+    /// Lazy radios: heard neighbours with no exchange opened (nothing to say).
+    #[serde(default)]
+    pub disc_declined: u64,
+    /// Lazy radios: exchanges opened because a hint or own store named the peer.
+    #[serde(default)]
+    pub disc_hint_opens: u64,
+    /// Lazy radios: exchanges closed once both sides had nothing more to send.
+    #[serde(default)]
+    pub disc_closes: u64,
     /// Transient nodes that arrived.
     pub arrivals: u64,
     /// Nodes that left for good (transients and evacuees).

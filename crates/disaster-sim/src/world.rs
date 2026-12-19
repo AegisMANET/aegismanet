@@ -105,6 +105,23 @@ enum Ev {
         r: usize,
         gen: u64,
     },
+    /// A node's discovery beacon on a radio is due (`[discovery]`).
+    Beacon {
+        node: u32,
+        r: usize,
+    },
+    /// A node sent a frame on a radio; nodes in range may now know it.
+    Heard {
+        node: u32,
+        r: usize,
+    },
+    /// A lazy exchange has nothing more to send: close it.
+    Close {
+        a: u32,
+        b: u32,
+        r: usize,
+        gen: u64,
+    },
 }
 
 struct Conn<G> {
@@ -296,6 +313,9 @@ pub struct World<P: ForwardingPolicy> {
     /// Declarer nodes, honest ones first; the last `compromised` are attacker-held.
     declarers: Vec<u32>,
     seed: u64,
+    /// Beacon discovery state, with `[discovery]`.
+    disc: Option<crate::discovery::Discovery>,
+    rng_disc: Rng,
     pub(crate) m: Counters,
 }
 
@@ -677,6 +697,11 @@ impl<P: ForwardingPolicy> World<P> {
             attack_seq: 0,
             declarers,
             seed,
+            disc: sc
+                .discovery
+                .as_ref()
+                .map(|_| crate::discovery::Discovery::new(n, sc.radios.len())),
+            rng_disc: Rng::new(seed, 21),
             m: Counters::default(),
             sc,
         }
@@ -711,6 +736,26 @@ impl<P: ForwardingPolicy> World<P> {
                             r: ri,
                         },
                     );
+                }
+            }
+        }
+        if let Some(d) = self.sc.discovery.clone() {
+            for (ri, r) in self.sc.radios.clone().iter().enumerate() {
+                if !crate::discovery::DiscoveryCfg::applies(r) {
+                    continue;
+                }
+                let iv = d.interval_ms(r);
+                for i in 0..self.fitted.len() {
+                    if self.fitted[i][ri] {
+                        let t = (self.rng_disc.f64() * iv) as u64;
+                        self.at(
+                            t,
+                            Ev::Beacon {
+                                node: i as u32,
+                                r: ri,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -782,6 +827,9 @@ impl<P: ForwardingPolicy> World<P> {
                 } => self.hello((a, b, r), gen, from_a),
                 Ev::TxDone { a, b, r, gen } => self.tx_done((a, b, r), gen),
                 Ev::Refresh { a, b, r, gen } => self.refresh((a, b, r), gen),
+                Ev::Beacon { node, r } => self.beacon(node, r),
+                Ev::Heard { node, r } => self.discover(node, r, false),
+                Ev::Close { a, b, r, gen } => self.close((a, b, r), gen),
                 Ev::Retry { a, b, r, gen } => {
                     if let Some(c) = self.conns.get_mut(&(a, b, r)) {
                         if c.gen == gen {
@@ -813,6 +861,19 @@ impl<P: ForwardingPolicy> World<P> {
         if let Some(g) = &self.gw {
             self.m.catalog_sync_bytes = g.sync_bytes;
             self.m.catalog_refused = g.refused;
+        }
+        if let Some(d) = self.disc.as_mut() {
+            self.m.disc_latency_s = d.latency_stats();
+            let fitted: u64 = self
+                .sc
+                .radios
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| crate::discovery::DiscoveryCfg::applies(r))
+                .map(|(ri, _)| self.fitted.iter().filter(|f| f[ri]).count() as u64)
+                .sum();
+            self.m.disc_airtime_share =
+                self.m.disc_beacon_airtime_ms as f64 / (fitted.max(1) * end) as f64;
         }
         if let Some(s) = &self.split {
             self.m.backbone_heal_s = s.healed_ms.map(|t| t.saturating_sub(s.from_ms()) / 1000);
@@ -898,8 +959,31 @@ impl<P: ForwardingPolicy> World<P> {
         for k in down {
             self.contact_down(k);
         }
+        if let Some(d) = self.disc.as_mut() {
+            // Pairs waiting to hear each other that are no longer in range were missed.
+            let gone: Vec<((u32, u32, usize), u64)> = d
+                .pending
+                .iter()
+                .filter(|(k, _)| desired.binary_search(k).is_err())
+                .map(|(k, t)| (*k, *t))
+                .collect();
+            for (k, since) in gone {
+                d.forget(k);
+                if !d.heard.remove(&k) {
+                    self.m.disc_missed += 1;
+                    self.m.disc_missed_s += (self.now - since) / 1000;
+                }
+            }
+        }
         for k in up {
-            self.contact_up(k);
+            if self.beaconed(k.2) {
+                let d = self.disc.as_mut().expect("beaconed");
+                if !d.pending.contains_key(&k) {
+                    d.wait(k, self.now);
+                }
+            } else {
+                self.contact_up(k);
+            }
         }
         self.at(self.now + (dt * 1000.0) as u64, Ev::Step);
     }
@@ -1041,8 +1125,8 @@ impl<P: ForwardingPolicy> World<P> {
             (Ok(ha), Ok(hb)) => {
                 let la = self.engines[a as usize].hello_wire_len(&ha);
                 let lb = self.engines[b as usize].hello_wire_len(&hb);
-                let ta = self.hello_time(a, &link, la);
-                let tb = self.hello_time(b, &link, lb);
+                let ta = self.hello_time(a, radio, &link, la, true);
+                let tb = self.hello_time(b, radio, &link, lb, true);
                 conn.hello_a = Some(ha);
                 conn.hello_b = Some(hb);
                 self.at(
@@ -1084,17 +1168,27 @@ impl<P: ForwardingPolicy> World<P> {
 
     /// When node `x`'s hello reaches a new neighbour on `link`, charging airtime for a
     /// new broadcast only if none is pending.
-    fn hello_time(&mut self, x: u32, link: &LinkProfile, len: usize) -> u64 {
+    ///
+    /// With `[discovery]` on that radio the neighbour is already known, so the first
+    /// hello is a directed reply sent at once rather than a shared broadcast.
+    fn hello_time(&mut self, x: u32, r: usize, link: &LinkProfile, len: usize, first: bool) -> u64 {
         if !self.sc.control_airtime {
             return self.now;
         }
         let ci = link.carrier.index();
         let (pending, last_start) = self.hello_at[x as usize][ci];
-        if last_start.is_some() && pending >= self.now {
+        let direct =
+            first && self.beaconed(r) && self.sc.discovery.as_ref().is_some_and(|d| d.direct_hello);
+        if !direct && last_start.is_some() && pending >= self.now {
             return pending;
         }
         let interval = (self.sc.hello_interval_s * 1000.0) as u64;
-        let start = last_start.map_or(self.now, |l| self.now.max(l + interval));
+        let start = if direct {
+            self.now.max(if last_start.is_some() { pending } else { 0 })
+        } else {
+            last_start.map_or(self.now, |l| self.now.max(l + interval))
+        };
+        self.sent_frame(x, r, start);
         let air = airtime_ms(len, link.bitrate_bps);
         let _ = self.buckets[x as usize][ci].take(start, air, true);
         let done = start + air.ceil() as u64;
@@ -1102,6 +1196,190 @@ impl<P: ForwardingPolicy> World<P> {
         self.m.hellos += 1;
         self.hello_at[x as usize][ci] = (done, Some(start));
         done
+    }
+
+    // ---- discovery by beacons -----------------------------------------------------
+
+    /// Whether radio `r` finds neighbours by beacons.
+    fn beaconed(&self, r: usize) -> bool {
+        self.sc.discovery.is_some() && crate::discovery::DiscoveryCfg::applies(&self.sc.radios[r])
+    }
+
+    /// Whether exchanges on radio `r` are lazy (opened on need, closed when idle).
+    fn lazy(&self, r: usize) -> bool {
+        self.beaconed(r)
+            && self
+                .sc
+                .discovery
+                .as_ref()
+                .is_some_and(|d| d.lazy(&self.sc.radios[r]))
+    }
+
+    /// Node `x` sends a frame other than a beacon on radio `r` at `t`.
+    fn sent_frame(&mut self, x: u32, r: usize, t: u64) {
+        if !self.beaconed(r) {
+            return;
+        }
+        if let Some(d) = self.disc.as_mut() {
+            d.last_tx[x as usize][r] = Some(t);
+        }
+        if self.sc.discovery.as_ref().is_some_and(|d| d.overhear) {
+            self.at(t, Ev::Heard { node: x, r });
+        }
+    }
+
+    fn beacon(&mut self, node: u32, r: usize) {
+        let Some(cfg) = self.sc.discovery.as_ref() else {
+            return;
+        };
+        let radio = &self.sc.radios[r];
+        let mut iv = cfg.interval_ms(radio);
+        let t = am_types::Timestamp(self.now);
+        if self.engines[node as usize].mode(t).0 == am_types::MeshMode::Emergency {
+            iv *= cfg.emergency_factor;
+        }
+        let (jitter, suppress, bytes, bps) =
+            (cfg.jitter, cfg.suppress, cfg.bytes(), radio.bitrate_bps);
+        let ci = radio.carrier.index();
+        let spread = 1.0 + jitter * (2.0 * self.rng_disc.f64() - 1.0);
+        self.at(
+            self.now + (iv * spread).max(1.0) as u64,
+            Ev::Beacon { node, r },
+        );
+        if !self.present[node as usize] || !self.up[node as usize][r] {
+            return;
+        }
+        let last = self.disc.as_ref().and_then(|d| d.last_tx[node as usize][r]);
+        if suppress && last.is_some_and(|l| (self.now.saturating_sub(l) as f64) < iv) {
+            self.m.disc_suppressed += 1;
+            return;
+        }
+        let air = airtime_ms(bytes as usize, bps);
+        if self.buckets[node as usize][ci]
+            .take(self.now, air, false)
+            .is_err()
+        {
+            self.m.disc_waits += 1;
+            return;
+        }
+        self.m.disc_beacons += 1;
+        self.m.disc_beacon_bytes += u64::from(bytes);
+        self.m.disc_beacon_airtime_ms += air.ceil() as u64;
+        self.discover(node, r, true);
+    }
+
+    /// Up to `slots` nodes `x` holds bundles addressed to, SOS first ("mail waiting").
+    fn hint_of(&self, x: u32, slots: usize) -> Vec<NodeId> {
+        let mut out: Vec<NodeId> = Vec::new();
+        for sos in [true, false] {
+            for m in self.engines[x as usize].store().iter() {
+                if out.len() >= slots {
+                    return out;
+                }
+                if (m.tier == am_types::Priority::Sos) != sos {
+                    continue;
+                }
+                if let Destination::Node(n) = m.dst {
+                    if n != id(x) && !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// On a lazy radio, whether `y`, hearing `x` (by beacon or other frame), opens an
+    /// exchange; `Some(true)` when a hint or its own store named the peer.
+    fn should_open(&self, x: u32, y: u32, k: (u32, u32, usize), beacon: bool) -> Option<bool> {
+        let cfg = self.sc.discovery.as_ref()?;
+        let last = self.disc.as_ref()?.last_exchange.get(&k).copied();
+        // SOS traffic that arrived or was created since the pair last spoke.
+        let fresh_sos = |n: u32| {
+            self.engines[n as usize]
+                .store()
+                .iter()
+                .any(|m| m.tier == am_types::Priority::Sos && last.is_none_or(|l| m.created.0 > l))
+        };
+        let holds_for = |n: u32, to: u32| {
+            self.engines[n as usize]
+                .store()
+                .iter()
+                .any(|m| m.dst == Destination::Node(id(to)))
+        };
+        if holds_for(y, x) || fresh_sos(y) {
+            return Some(true);
+        }
+        if beacon && (self.hint_of(x, cfg.hint_slots as usize).contains(&id(y)) || fresh_sos(x)) {
+            return Some(true);
+        }
+        if last.is_none_or(|l| (self.now - l) as f64 >= cfg.lazy_refresh_s * 1000.0) {
+            return Some(false);
+        }
+        None
+    }
+
+    /// Nodes in range of `x` on radio `r` hear it: waiting pairs become contacts.
+    fn discover(&mut self, x: u32, r: usize, beacon: bool) {
+        if !self.present[x as usize] || !self.up[x as usize][r] {
+            return;
+        }
+        let Some(keys) = self.disc.as_ref().map(|d| d.waiting_for(x, r)) else {
+            return;
+        };
+        let lazy = self.lazy(r);
+        for k in keys {
+            let y = if k.0 == x { k.1 } else { k.0 };
+            let open = if lazy {
+                self.should_open(x, y, k, beacon)
+            } else {
+                Some(false)
+            };
+            let d = self.disc.as_mut().expect("checked");
+            let Some(&since) = d.pending.get(&k) else {
+                continue;
+            };
+            if !d.heard.contains(&k) {
+                d.latencies.push(self.now - since);
+                self.m.disc_found += 1;
+                if !beacon {
+                    self.m.disc_found_overheard += 1;
+                }
+            }
+            match open {
+                None => {
+                    d.heard.insert(k);
+                    self.m.disc_declined += 1;
+                }
+                Some(hinted) => {
+                    d.forget(k);
+                    d.heard.remove(&k);
+                    d.last_exchange.insert(k, self.now);
+                    if hinted {
+                        self.m.disc_hint_opens += 1;
+                    }
+                    self.contact_up(k);
+                }
+            }
+        }
+    }
+
+    /// Close an idle lazy exchange; the pair waits to hear each other again.
+    fn close(&mut self, k: (u32, u32, usize), gen: u64) {
+        let Some(c) = self.conns.get(&k) else {
+            return;
+        };
+        if c.gen != gen || c.busy || c.hellos_left > 0 || c.retry_pending {
+            return;
+        }
+        self.contact_down(k);
+        self.m.disc_closes += 1;
+        let now = self.now;
+        if let Some(d) = self.disc.as_mut() {
+            d.wait(k, now);
+            d.heard.insert(k);
+            d.last_exchange.insert(k, now);
+        }
     }
 
     fn contact_down(&mut self, (a, b, r): (u32, u32, usize)) {
@@ -1153,7 +1431,7 @@ impl<P: ForwardingPolicy> World<P> {
         let Some(c) = self.conns.get(&(a, b, r)) else {
             return;
         };
-        if c.gen != gen || c.refused {
+        if c.gen != gen || c.refused || self.lazy(r) {
             return;
         }
         let (link, seen) = (c.link, c.seen);
@@ -1171,8 +1449,8 @@ impl<P: ForwardingPolicy> World<P> {
         };
         let la = self.engines[a as usize].hello_wire_len(&ha);
         let lb = self.engines[b as usize].hello_wire_len(&hb);
-        let ta = self.hello_time(a, &link, la);
-        let tb = self.hello_time(b, &link, lb);
+        let ta = self.hello_time(a, r, &link, la, false);
+        let tb = self.hello_time(b, r, &link, lb, false);
         if let Some(c) = self.conns.get_mut(&(a, b, r)) {
             c.hello_a = Some(ha);
             c.hello_b = Some(hb);
@@ -1233,6 +1511,7 @@ impl<P: ForwardingPolicy> World<P> {
                         c.a_next = !fa;
                     }
                     self.at(now + air.ceil() as u64, Ev::TxDone { a, b, r, gen });
+                    self.sent_frame(from, r, now);
                     return;
                 }
                 Err(w) => {
@@ -1240,6 +1519,9 @@ impl<P: ForwardingPolicy> World<P> {
                     wait = Some(wait.map_or(w, |x| x.min(w)));
                 }
             }
+        }
+        if wait.is_none() && self.lazy(r) {
+            self.at(now, Ev::Close { a, b, r, gen });
         }
         if let Some(w) = wait {
             if !retry_pending {
