@@ -5,14 +5,19 @@
 //! mesh does not depend on the internet, so it can carry the news across the cut. Every
 //! serving gateway signs a small beacon: its key, when it was made, the
 //! [`Summary`] of its catalog (which gateways it knows), and, unless it runs quiet, one
-//! or two of its endpoints. Nodes that hear one keep a few in a [`BeaconCache`] and hand
-//! them to the next gateways they meet. A gateway that receives a beacon from a gateway
-//! it is not connected to, whose summary differs from its own, has found a split, and
-//! now holds what it needs to heal it: a key to dial and where to try first.
+//! or two of its endpoints. Nodes that hear one keep it in a [`BeaconCache`] and hand it
+//! on to the nodes and gateways they meet. A gateway that receives a beacon from a
+//! gateway it is not connected to, whose summary differs from its own, has found a
+//! split, and now holds what it needs to heal it: a key to dial and where to try first.
 //!
-//! Carrying nodes need not check signatures: [`peek`] reads the key and date of an
-//! encoded beacon without verifying it, so the cache fits a microcontroller. Gateways
-//! decode with [`Beacon::decode`], which verifies.
+//! The cache keeps the newest beacon of each *view* (each distinct summary), not of
+//! each gateway: to heal a split a gateway needs one gateway from each other part, not
+//! all of them. While the backbone is one, every gateway has the same view, so a node
+//! carries one beacon and the radio carries little; a split shows up as a second view.
+//!
+//! Carrying nodes need not check signatures: [`peek`] reads the key, date and view of
+//! an encoded beacon without verifying it, so the cache fits a microcontroller.
+//! Gateways decode with [`Beacon::decode`], which verifies.
 //!
 //! Beacons are signed, not encrypted, so they may travel on amateur links.
 
@@ -160,10 +165,10 @@ impl Beacon {
         if b.len() > MAX_BEACON_LEN {
             return Err(BeaconError::Malformed);
         }
-        let (key, issued) = peek(b).ok_or(BeaconError::Malformed)?;
-        if b[0] != VERSION {
+        if b.first().is_some_and(|v| *v != VERSION) {
             return Err(BeaconError::Version);
         }
+        let Peeked { key, issued, .. } = peek(b).ok_or(BeaconError::Malformed)?;
         let mut r = &b[37..];
         let mut take = |n: usize| -> Result<&[u8], BeaconError> {
             if r.len() < n {
@@ -208,16 +213,29 @@ impl Beacon {
     }
 }
 
-/// Key and date of an encoded beacon, without checking anything else: what a carrying
-/// node needs to keep the newest beacon of each gateway.
+/// What a carrying node reads from an encoded beacon, without checking the signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peeked {
+    /// The gateway's key.
+    pub key: PublicKey,
+    /// When it was made.
+    pub issued: Minutes,
+    /// Its view: the fingerprint of its catalog summary.
+    pub view: [u8; 16],
+}
+
+/// Key, date and view of an encoded beacon, without checking anything else: what a
+/// carrying node needs to keep the newest beacon of each view.
 #[must_use]
-pub fn peek(b: &[u8]) -> Option<(PublicKey, Minutes)> {
-    if b.first() != Some(&VERSION) || b.len() < 37 || b.len() > MAX_BEACON_LEN {
+pub fn peek(b: &[u8]) -> Option<Peeked> {
+    if b.first() != Some(&VERSION) || b.len() < 37 + Summary::LEN || b.len() > MAX_BEACON_LEN {
         return None;
     }
-    let key: PublicKey = b[1..33].try_into().ok()?;
-    let issued = Minutes::from_be_bytes(b[33..37].try_into().ok()?);
-    Some((key, issued))
+    Some(Peeked {
+        key: b[1..33].try_into().ok()?,
+        issued: Minutes::from_be_bytes(b[33..37].try_into().ok()?),
+        view: b[37..53].try_into().ok()?,
+    })
 }
 
 /// One beacon a node carries.
@@ -227,11 +245,13 @@ pub struct Carried {
     pub key: PublicKey,
     /// When the gateway made it.
     pub issued: Minutes,
+    /// Its view (see [`Peeked::view`]).
+    pub view: [u8; 16],
     /// The beacon, encoded.
     pub bytes: Vec<u8>,
 }
 
-/// The newest beacon of each of up to `cap` gateways, as carried by any node.
+/// The newest beacon of each of up to `cap` views, as carried by any node.
 #[derive(Debug, Clone, Default)]
 pub struct BeaconCache {
     cap: usize,
@@ -249,21 +269,26 @@ impl BeaconCache {
     }
 
     /// Take a beacon heard on a link. Kept if it parses, is not older than
-    /// [`MAX_BEACON_AGE`] nor from the future, and is newer than the one held for that
-    /// gateway; the oldest goes when the cache is full. True if it was kept.
+    /// [`MAX_BEACON_AGE`] nor from the future, and is newer than the one held for its
+    /// view; the oldest view goes when the cache is full. True if it was kept.
     pub fn offer(&mut self, bytes: &[u8], now: Minutes) -> bool {
-        let Some((key, issued)) = peek(bytes) else {
+        let Some(p) = peek(bytes) else {
             return false;
         };
-        if issued > now.saturating_add(5) || now.saturating_sub(issued) > MAX_BEACON_AGE {
+        if p.issued > now.saturating_add(5) || now.saturating_sub(p.issued) > MAX_BEACON_AGE {
             return false;
         }
-        if let Some(c) = self.items.iter_mut().find(|c| c.key == key) {
-            if issued <= c.issued {
+        let new = Carried {
+            key: p.key,
+            issued: p.issued,
+            view: p.view,
+            bytes: bytes.to_vec(),
+        };
+        if let Some(c) = self.items.iter_mut().find(|c| c.view == p.view) {
+            if p.issued <= c.issued {
                 return false;
             }
-            c.issued = issued;
-            c.bytes = bytes.to_vec();
+            *c = new;
             return true;
         }
         if self.cap == 0 {
@@ -277,16 +302,12 @@ impl BeaconCache {
                 .min_by_key(|(_, c)| c.issued)
                 .map(|(i, c)| (i, c.issued))
                 .unwrap_or_default();
-            if oldest >= issued {
+            if oldest >= p.issued {
                 return false;
             }
             self.items.swap_remove(i);
         }
-        self.items.push(Carried {
-            key,
-            issued,
-            bytes: bytes.to_vec(),
-        });
+        self.items.push(new);
         true
     }
 
@@ -296,10 +317,10 @@ impl BeaconCache {
             .retain(|c| now.saturating_sub(c.issued) <= MAX_BEACON_AGE);
     }
 
-    /// Up to `n` beacons to hand to the gateway whose key starts with `node` (its
-    /// 16-byte node id), newest first, leaving out its own.
+    /// Up to `n` beacons to hand to the node `node` (its 16-byte node id, the start of
+    /// its key), newest first, leaving out its own.
     #[must_use]
-    pub fn for_gateway(&self, node: &[u8; 16], n: usize) -> Vec<&Carried> {
+    pub fn for_peer(&self, node: &[u8; 16], n: usize) -> Vec<&Carried> {
         let mut v: Vec<&Carried> = self
             .items
             .iter()
@@ -365,7 +386,9 @@ mod tests {
         // Small enough for a slow radio channel: about a second at 1200 bit/s.
         assert!(e.len() <= 170, "{} bytes", e.len());
         assert_eq!(Beacon::decode(&e).unwrap(), b);
-        assert_eq!(peek(&e), Some((k.verifying_key().to_bytes(), 1000)));
+        let p = peek(&e).unwrap();
+        assert_eq!((p.key, p.issued), (k.verifying_key().to_bytes(), 1000));
+        assert_eq!(p.view, b.summary.fingerprint);
     }
 
     #[test]
@@ -385,7 +408,8 @@ mod tests {
             body.sign(|m| other.sign(m).to_bytes()),
             Err(BeaconError::BadSignature)
         );
-        assert_eq!(Beacon::decode(&[2; 120]), Err(BeaconError::Malformed));
+        assert_eq!(Beacon::decode(&[2; 120]), Err(BeaconError::Version));
+        assert_eq!(Beacon::decode(&[1; 40]), Err(BeaconError::Malformed));
         assert!(peek(&[1; 10]).is_none());
     }
 
@@ -400,37 +424,46 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_keeps_the_newest_of_each_gateway_and_the_newest_overall() {
+    fn the_cache_keeps_the_newest_beacon_of_each_view() {
         let (a, b, c) = (gw(1), gw(2), gw(3));
+        let one = [[1; 32], [2; 32]];
+        let other = [[3; 32]];
         let mut cache = BeaconCache::new(2);
         let now = 2000;
-        assert!(cache.offer(&beacon(&a, 1990, &[]).encode(), now));
-        assert!(!cache.offer(&beacon(&a, 1980, &[]).encode(), now), "older");
+        assert!(cache.offer(&beacon(&a, 1990, &one).encode(), now));
         assert!(
-            cache.offer(&beacon(&a, 1995, &[]).encode(), now),
-            "newer replaces"
-        );
-        assert_eq!(cache.len(), 1);
-        assert!(cache.offer(&beacon(&b, 1970, &[]).encode(), now));
-        assert!(
-            cache.offer(&beacon(&c, 1999, &[]).encode(), now),
-            "evicts b"
+            !cache.offer(&beacon(&b, 1980, &one).encode(), now),
+            "older, same view"
         );
         assert!(
-            !cache.offer(&beacon(&b, 1960, &[]).encode(), now),
-            "older than all"
+            cache.offer(&beacon(&b, 1995, &one).encode(), now),
+            "newer, same view"
+        );
+        assert_eq!(cache.len(), 1, "one view, one beacon");
+        assert!(
+            cache.offer(&beacon(&c, 1970, &other).encode(), now),
+            "a second view"
+        );
+        assert_eq!(cache.len(), 2);
+        assert!(
+            !cache.offer(&beacon(&a, 1960, &[[9; 32]]).encode(), now),
+            "a third view older than both"
+        );
+        assert!(
+            cache.offer(&beacon(&a, 1999, &[[9; 32]]).encode(), now),
+            "evicts the oldest"
         );
         let mut node = [0u8; 16];
         node.copy_from_slice(&a.verifying_key().to_bytes()[..16]);
-        let give = cache.for_gateway(&node, 5);
+        let give = cache.for_peer(&node, 5);
         assert_eq!(give.len(), 1, "a's own beacon is not handed back to a");
-        assert_eq!(give[0].key, c.verifying_key().to_bytes());
+        assert_eq!(give[0].key, b.verifying_key().to_bytes());
         assert!(
-            !cache.offer(&beacon(&b, 1000, &[]).encode(), now),
+            !cache.offer(&beacon(&c, 1000, &[[8; 32]]).encode(), now),
             "too old"
         );
         assert!(
-            !cache.offer(&beacon(&b, 2100, &[]).encode(), now),
+            !cache.offer(&beacon(&c, 2100, &[[8; 32]]).encode(), now),
             "from the future"
         );
         cache.expire(1995 + MAX_BEACON_AGE);

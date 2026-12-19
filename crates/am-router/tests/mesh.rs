@@ -445,3 +445,25 @@ async fn a_node_carries_a_gateway_beacon_to_another_gateway() {
     gw2.shutdown();
     carrier.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn beacons_cross_the_mesh_hop_by_hop() {
+    // gw1 - n1 - n2 - gw2, each pair on its own medium.
+    let (m1, m2, m3) = (unique("hop-a"), unique("hop-b"), unique("hop-c"));
+    let gw1 = node(&[&m1], "gateway = true").await;
+    let own = beacon(3);
+    serve(&gw1, own.clone());
+    let gw2 = node(&[&m3], "gateway = true").await;
+    serve(&gw2, beacon(4));
+    let n1 = node(&[&m1, &m2], "").await;
+    let n2 = node(&[&m2, &m3], "").await;
+    until("beacon two hops away", || {
+        let d = gw2.gateway();
+        let g = d.lock().unwrap();
+        g.beacons_in.contains(&own).then_some(())
+    })
+    .await;
+    for n in [gw1, gw2, n1, n2] {
+        n.shutdown();
+    }
+}
