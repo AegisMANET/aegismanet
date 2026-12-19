@@ -234,3 +234,89 @@ async fn reload_applies_only_what_changed() {
         Some(&toml::Value::Boolean(true))
     );
 }
+
+#[tokio::test]
+async fn received_message_matching_a_rule_raises_an_alert() {
+    let a = node("m-alert").await;
+    let mut cfg = NodeConfig::default();
+    cfg.node.state_dir = temp_dir();
+    cfg.components.forwarder = ComponentRef {
+        kind: "flood-test".into(),
+        config: toml::Table::new(),
+    };
+    cfg.components.store = ComponentRef {
+        kind: "memory".into(),
+        config: toml::Table::new(),
+    };
+    cfg.drivers.push(sim("air", "m-alert", ""));
+    cfg.alerts = toml::from_str::<toml::Table>(
+        "[[alerts]]\nname = \"Medical\"\nkeywords = [\"medical\"]\nactions = [\"banner\"]\n",
+    )
+    .unwrap()["alerts"]
+        .clone()
+        .try_into()
+        .unwrap();
+    let b = Node::start(cfg, Registry::with_builtins(), None)
+        .await
+        .unwrap();
+    wait_links(&a, 1).await;
+    wait_links(&b, 1).await;
+    let mut events = b.subscribe();
+    let mut sent = a.subscribe();
+    let alice = Principal::user("alice");
+    a.submit(&alice, chat_to(b.node_id(), "all fine here"), None)
+        .unwrap();
+    let rec = a
+        .submit(
+            &alice,
+            chat_to(b.node_id(), "Need MEDICAL help at the school"),
+            None,
+        )
+        .unwrap();
+    let alerts = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut alerts = Vec::new();
+        loop {
+            match events.recv().await {
+                Ok(NodeEvent::Alert {
+                    rule,
+                    actions,
+                    id,
+                    excerpt,
+                    ..
+                }) => alerts.push((rule, actions, id, excerpt)),
+                Ok(NodeEvent::Message { record }) if record.id == rec.id => return alerts,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // The alert follows its message, so read once more.
+    let next = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(NodeEvent::Alert {
+                rule, id, excerpt, ..
+            }) = events.recv().await
+            {
+                return (rule, id, excerpt);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(alerts.is_empty(), "the first message matched nothing");
+    assert_eq!(
+        next,
+        (
+            "Medical".into(),
+            rec.id,
+            "Need MEDICAL help at the school".into()
+        )
+    );
+    // The sender raises nothing for its own messages.
+    while let Ok(ev) = sent.try_recv() {
+        assert!(!matches!(ev, NodeEvent::Alert { .. }));
+    }
+    a.shutdown();
+    b.shutdown();
+}

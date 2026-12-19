@@ -35,6 +35,9 @@ pub struct NodeConfig {
     /// Credential roots (trust model level 2).
     #[serde(default)]
     pub trust: TrustSection,
+    /// Alert rules for incoming traffic (`[[alerts]]`); SOS alerts when absent.
+    #[serde(default, skip_serializing_if = "crate::alerts::Alerts::is_default")]
+    pub alerts: crate::alerts::Alerts,
 }
 
 /// `[trust]`: the deployment's credential roots. Without any, no role credential
@@ -474,6 +477,7 @@ impl NodeConfig {
                 )));
             }
         }
+        self.alerts.validate().map_err(HostError::Config)?;
         Ok(())
     }
 

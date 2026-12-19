@@ -55,6 +55,15 @@ persist = true              # keep carried messages on disk across restarts
 # key = "<64 hex digits: Ed25519 public key>"
 # roles = ["responder", "bulletin.issue", "mode.declare"]
 
+# Alert rules for incoming messages: sound, banner and notification in the web UI.
+# Without any [[alerts]], SOS traffic alerts; `alerts = []` turns alerts off. Every
+# criterion a rule sets must match: classes, tier, channels, roles, areas (H3 cells),
+# senders (node id or name), keywords (whole words, any case).
+# [[alerts]]
+# name = "Medical"
+# keywords = ["medical", "injured", "ambulance"]
+# actions = ["sound", "banner", "notify"]
+
 # Driver instances. Kinds available in a build: `am-node drivers`.
 
 [[drivers]]

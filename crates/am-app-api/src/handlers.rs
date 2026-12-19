@@ -188,6 +188,8 @@ pub async fn events(
                             .message(id)
                             .is_some_and(|r| r.owner.as_deref() == Some(&p.name))
                 }
+                // Alerts come from inbound messages, which every signed-in person sees.
+                NodeEvent::Alert { .. } => true,
                 _ => p.admin,
             };
             if show {

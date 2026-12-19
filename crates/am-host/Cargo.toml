@@ -12,6 +12,7 @@ am-types = { workspace = true, features = ["std", "serde"] }
 am-crypto = { workspace = true, features = ["std", "suite-default"] }
 am-identity = { workspace = true, features = ["std"] }
 am-trust = { workspace = true, features = ["std"] }
+am-geo = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 toml = { workspace = true }

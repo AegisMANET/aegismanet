@@ -25,6 +25,9 @@
   #toast { position: fixed; bottom: 1rem; right: 1rem; color: #fff; padding: .5rem .8rem; border-radius: 6px; display: none; }
   #toast.error { background: #dc2626; } #toast.success { background: #16a34a; }
   .hidden { display: none; }
+  #alerts { position: fixed; top: .5rem; left: 50%; transform: translateX(-50%); z-index: 10; display: flex; flex-direction: column; gap: .4rem; width: min(40rem, 95vw); }
+  #alerts .alert { background: #dc2626; color: #fff; border-radius: 6px; padding: .5rem .8rem; display: flex; gap: .6rem; align-items: start; }
+  #alerts .alert div { flex: 1; } #alerts .alert b { margin-right: .4rem; }
   #unsaved { background: #d977061f; border-bottom: 1px solid #d97706; padding: .45rem 1rem; display: flex; gap: .8rem; align-items: center; }
   #applybar { position: sticky; bottom: 0; background: Canvas; border-top: 2px solid var(--accent); padding: .6rem 1rem; display: flex; gap: .6rem; align-items: center; }
   #applybar span { flex: 1; font-weight: 600; }
@@ -103,6 +106,7 @@
   <button class="act" id="apply-save">Apply and Save</button>
 </div>
 <div id="toast" role="status" aria-live="polite"></div>
+<div id="alerts" role="alert" aria-live="assertive"></div>
 <script src="/app.js"></script>
 </body>
 </html>
