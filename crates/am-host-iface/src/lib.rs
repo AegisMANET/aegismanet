@@ -23,6 +23,8 @@
 pub mod backbone;
 pub mod ble;
 pub mod election;
+#[cfg(feature = "backbone")]
+pub mod gwticket;
 pub mod lan;
 pub mod netif;
 pub mod wifi;

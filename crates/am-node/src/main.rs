@@ -151,7 +151,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
 }
 
 fn peer_info(cfg: &NodeConfig) -> Result<(), String> {
-    use am_host_iface::backbone::{local_endpoints, peer_block, BackboneConfig};
+    use am_host_iface::backbone::{local_endpoints, peer_block, ticket_text, BackboneConfig};
     let key = am_host::identity::load(&cfg.node.state_dir)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| {
@@ -191,14 +191,28 @@ fn peer_info(cfg: &NodeConfig) -> Result<(), String> {
     for e in &eps {
         println!("endpoint\t{e}");
     }
+    let ticket = ticket_text(&key.seed(), &eps);
+    if let Some(t) = &ticket {
+        println!("ticket\t{t}");
+    }
+    println!(
+        "fingerprint\t{}",
+        am_host_iface::gwticket::fingerprint(&key.public())
+    );
     println!();
     println!("# On the other gateway, add this under its backbone driver:");
-    print!("{}", peer_block(&key_hex, &eps));
+    match &ticket {
+        Some(t) => print!("[[drivers.config.peers]]\nticket = \"{t}\"\n"),
+        None => print!("{}", peer_block(&key_hex, &eps)),
+    }
+    println!("# or, if the other gateway can reach this one at a fixed address, just:");
+    println!("# [[drivers.config.peers]]");
+    println!("# address = \"<this gateway's address>:{}\"", bcfg.port);
     println!();
-    println!("# The endpoints come from this machine's interfaces. Keep the ones the other");
-    println!("# gateway can reach and drop the rest; temporary IPv6 addresses change, so prefer");
-    println!("# a stable address. The Status page of the running node shows which addresses");
-    println!("# another gateway actually reached.");
+    println!("# The endpoints come from this machine's interfaces, unchecked; the running");
+    println!("# node's Status page has a ticket with only the addresses another gateway");
+    println!("# actually reached. Either works: the other gateway also learns this one's");
+    println!("# later addresses from the catalog and keeps them in its address book.");
     Ok(())
 }
 
