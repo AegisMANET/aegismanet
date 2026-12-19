@@ -888,12 +888,93 @@ async function start() {
   refreshSaved();
   events().catch(() => {});
 }
-// A person signs in by name and password (the node keeps their archive), or with their
-// archive file the first time.
+// Boarding passes: a printed QR code (AMPASS: and Base45) that, with its password, signs
+// a person in. A USB barcode scanner types it into the focused field, usually the name
+// field, followed by Enter; a camera reads it where the browser can (BarcodeDetector,
+// and camera access needs https or localhost).
+const PASS_PREFIX = "AMPASS:";
+let scannedPass = null;
+const isPass = (t) => t.trim().toUpperCase().startsWith(PASS_PREFIX) && t.trim().length > 40;
+// The handle printed in a pass, for showing whose it is (the node checks everything).
+function passHandle(text) {
+  const A = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+  const s = text.trim().slice(PASS_PREFIX.length).toUpperCase();
+  const out = [];
+  for (let i = 0; i < s.length && out.length < 64; i += 3) {
+    const g = [...s.slice(i, i + 3)].map((c) => A.indexOf(c));
+    if (g.some((v) => v < 0)) return "";
+    const n = g[0] + g[1] * 45 + (g.length > 2 ? g[2] * 2025 : 0);
+    if (g.length > 2) out.push(n >> 8, n & 255); else out.push(n);
+  }
+  if (out.length < 5 || out[0] !== 65 || out[1] !== 77 || out[2] !== 80) return "";
+  return String.fromCharCode(...out.slice(5, 5 + out[4]));
+}
+function setPass(text) {
+  scannedPass = text.trim();
+  $("#p-name").value = "";
+  $("#p-name").classList.add("hidden");
+  $("#p-pass-who").textContent = passHandle(scannedPass) || "scanned";
+  $("#p-pass").classList.remove("hidden");
+  $("#p-pw").focus();
+}
+function clearPass() {
+  scannedPass = null;
+  $("#p-pass").classList.add("hidden");
+  $("#p-name").classList.remove("hidden");
+  $("#p-name").focus();
+}
+$("#p-pass-clear").addEventListener("click", clearPass);
+// A scanner types fast; take the pass once typing pauses or Enter comes.
+let passTimer = null;
+$("#p-name").addEventListener("input", () => {
+  clearTimeout(passTimer);
+  if (isPass($("#p-name").value)) passTimer = setTimeout(() => { if (isPass($("#p-name").value)) setPass($("#p-name").value); }, 200);
+});
+$("#p-name").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && isPass($("#p-name").value)) { e.preventDefault(); clearTimeout(passTimer); setPass($("#p-name").value); }
+});
+// A scanner that types into the password field by mistake.
+$("#p-pw").addEventListener("input", () => {
+  if (isPass($("#p-pw").value)) { const v = $("#p-pw").value; $("#p-pw").value = ""; setPass(v); }
+});
+let camStream = null;
+function stopCam() {
+  if (camStream) camStream.getTracks().forEach((t) => t.stop());
+  camStream = null;
+  $("#p-cam").classList.add("hidden");
+}
+if ("BarcodeDetector" in window && navigator.mediaDevices && window.isSecureContext) {
+  $("#p-scan").classList.remove("hidden");
+  $("#p-scan").addEventListener("click", async () => {
+    let detector;
+    try {
+      detector = new BarcodeDetector({ formats: ["qr_code"] });
+      camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+    } catch (e) { showErr("Cannot use the camera: " + e.message); stopCam(); return; }
+    const v = $("#p-video");
+    v.srcObject = camStream;
+    $("#p-cam").classList.remove("hidden");
+    await v.play().catch(() => {});
+    while (camStream) {
+      try {
+        for (const code of await detector.detect(v)) {
+          if (isPass(code.rawValue)) { stopCam(); setPass(code.rawValue); return; }
+        }
+      } catch (_) { /* frame not ready */ }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  });
+}
+$("#p-cam-stop").addEventListener("click", stopCam);
+
+// A person signs in by name and password (the node keeps their archive), with a
+// boarding pass and its password, or with their archive file the first time.
 $("#p-go").addEventListener("click", async () => {
   const f = $("#p-archive").files[0];
   const body = { password: $("#p-pw").value };
-  if (f) {
+  if (scannedPass) {
+    body.pass = scannedPass;
+  } else if (f) {
     const bytes = new Uint8Array(await f.arrayBuffer());
     let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     Object.assign(body, { archive: btoa(bin), keep: $("#p-keep").checked, list_in_directory: $("#p-list").checked });
@@ -906,8 +987,8 @@ $("#p-go").addEventListener("click", async () => {
   try {
     const r = await fetch("/api/v1/persons/sign-in", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) { showErr(r.status === 401 ? (f ? "Wrong password or recovery code." : "Unknown name or wrong password. If this node does not have your archive yet, sign in with the file.") : d.error || r.statusText); return; }
-    $("#p-pw").value = ""; token = d.token; start();
+    if (!r.ok) { showErr(r.status === 401 ? (scannedPass ? "Wrong password for this boarding pass." : f ? "Wrong password or recovery code." : "Unknown name or wrong password. If this node does not have your archive yet, sign in with the file.") : d.error || r.statusText); return; }
+    $("#p-pw").value = ""; if (scannedPass) clearPass(); token = d.token; start();
   } finally { $("#p-go").disabled = false; }
 });
 $("#p-pw").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#p-go").click(); });
