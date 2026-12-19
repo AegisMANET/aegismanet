@@ -28,6 +28,9 @@ pub struct Sheet<'a> {
     pub pass_text: &'a str,
     /// The person's full name, if they gave one.
     pub name: Option<&'a str>,
+    /// The name shaped in embedded fonts, when the standard fonts cannot print it (see
+    /// [`crate::text`]).
+    pub shaped_name: Option<&'a crate::text::Line>,
     /// `handle@user.aegis.mesh`.
     pub address: &'a str,
     /// Identity fingerprint.
@@ -56,6 +59,25 @@ fn fit(font: Font, size: f32, width: f32, text: &str) -> String {
     s
 }
 
+/// The person's name at (`x`, `y`): shaped in embedded fonts when it has them, made
+/// smaller to fit `width`; otherwise in the standard bold font, cut to fit.
+fn name_at(p: &mut Page, sheet: &Sheet<'_>, name: &str, size: f32, x: f32, y: f32, width: f32) {
+    match sheet.shaped_name {
+        Some(line) => {
+            let w = line.width(size);
+            let size = if w > width { size * width / w } else { size };
+            p.line_of(line, size, x, y);
+        }
+        None => p.text(
+            Font::SansBold,
+            size,
+            x,
+            y,
+            &fit(Font::SansBold, size, width, name),
+        ),
+    }
+}
+
 /// The PDF.
 ///
 /// # Errors
@@ -72,13 +94,7 @@ pub fn render(sheet: &Sheet<'_>, paper: Paper) -> Result<Vec<u8>, qrcodegen::Dat
     p.line(M, 778.0, W - M, 778.0, 1.0, false);
     let mut y = 750.0;
     if let Some(name) = sheet.name.filter(|n| !n.trim().is_empty()) {
-        p.text(
-            Font::SansBold,
-            18.0,
-            M,
-            y,
-            &fit(Font::SansBold, 18.0, inner, name),
-        );
+        name_at(&mut p, sheet, name, 18.0, M, y, inner);
         y -= 22.0;
     }
     p.text(
@@ -190,13 +206,7 @@ pub fn render(sheet: &Sheet<'_>, paper: Paper) -> Result<Vec<u8>, qrcodegen::Dat
         p.gray(0.0);
         let mut ty = top - 38.0;
         if let Some(name) = sheet.name.filter(|n| !n.trim().is_empty()) {
-            p.text(
-                Font::SansBold,
-                13.0,
-                tx,
-                ty,
-                &fit(Font::SansBold, 13.0, tw, name),
-            );
+            name_at(&mut p, sheet, name, 13.0, tx, ty, tw);
             ty -= 16.0;
         }
         p.text(

@@ -501,25 +501,106 @@ pub async fn keep_archive_for(
     Ok(r)
 }
 
+/// Body of `POST /persons/me/archive/download`.
+#[derive(Deserialize)]
+pub struct DownloadBody {
+    password: String,
+    #[serde(default)]
+    card: Option<String>,
+}
+
+/// The caller downloads the archive this node keeps for them, still sealed under their
+/// password (checked first).
+pub async fn download_own_archive(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<DownloadBody>,
+) -> R {
+    use base64::Engine as _;
+    let p = principal(&st, &h)?;
+    let node = st.node.clone();
+    let (file_name, bytes) =
+        tokio::task::spawn_blocking(move || node.kept_archive(&p, &b.password, b.card.as_deref()))
+            .await
+            .map_err(|e| am_host::HostError::Refused(format!("archive task: {e}")))??;
+    Ok(Json(json!({
+        "file_name": file_name,
+        "archive": base64::engine::general_purpose::STANDARD.encode(&bytes),
+    })))
+}
+
+/// Body of `POST /persons/recover`.
+#[derive(Deserialize)]
+pub struct RecoverBody {
+    /// The recovery card's code.
+    code: String,
+    /// Their address or handle, if this node may not know them.
+    #[serde(default)]
+    address: Option<String>,
+    /// The new archive's password.
+    password: String,
+    #[serde(default = "yes")]
+    list_in_directory: bool,
+    #[serde(default = "yes")]
+    keep: bool,
+}
+
+/// Rebuild a lost archive from the recovery card. Needs no token: the card is the
+/// credential. Returns the new archive file (base64) and the address.
+pub async fn recover_person(State(st): State<AppState>, Json(b): Json<RecoverBody>) -> R {
+    use base64::Engine as _;
+    let node = st.node.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        node.recover_person(&am_host::Recovery {
+            code: &b.code,
+            address: b.address.as_deref(),
+            password: &b.password,
+            list_in_directory: b.list_in_directory,
+            keep: b.keep,
+        })
+    })
+    .await
+    .map_err(|e| am_host::HostError::Refused(format!("recover task: {e}")))??;
+    let handle = r.address.split('@').next().unwrap_or_default().to_string();
+    Ok(Json(json!({
+        "address": r.address,
+        "fingerprint": r.fingerprint,
+        "identity_id": r.identity_id,
+        "version": r.version,
+        "file_name": format!("{handle}.aegis"),
+        "archive": base64::engine::general_purpose::STANDARD.encode(&r.archive),
+    })))
+}
+
 /// Body of `POST /persons/me/password`.
 #[derive(Deserialize)]
 pub struct PasswordChange {
     old: String,
     new: String,
+    /// Recovery card code, if the archive needs it.
+    #[serde(default)]
+    card: Option<String>,
 }
 
-/// The caller changes the password of the archive this node keeps for them.
+/// The caller changes the password of the archive this node keeps for them, and gets
+/// it back sealed under the new password (base64), to replace the file they carry.
 pub async fn change_password(
     State(st): State<AppState>,
     h: HeaderMap,
     Json(b): Json<PasswordChange>,
 ) -> R {
+    use base64::Engine as _;
     let p = principal(&st, &h)?;
     let node = st.node.clone();
-    tokio::task::spawn_blocking(move || node.change_password(&p, &b.old, &b.new))
-        .await
-        .map_err(|e| am_host::HostError::Refused(format!("password task: {e}")))??;
-    ok()
+    let (file_name, bytes) = tokio::task::spawn_blocking(move || {
+        node.change_password(&p, &b.old, &b.new, b.card.as_deref())
+    })
+    .await
+    .map_err(|e| am_host::HostError::Refused(format!("password task: {e}")))??;
+    Ok(Json(json!({
+        "file_name": file_name,
+        "archive": base64::engine::general_purpose::STANDARD.encode(&bytes),
+    })))
 }
 
 pub async fn config(State(st): State<AppState>, h: HeaderMap) -> Result<String, ApiError> {
@@ -541,6 +622,9 @@ pub struct SignInBody {
     /// Who signs in, when the node keeps their archive: `admin`, a handle or an address.
     #[serde(default)]
     name: Option<String>,
+    /// A boarding pass, as scanned (`AMPASS:…`), instead of an archive or a name.
+    #[serde(default)]
+    pass: Option<String>,
     password: String,
     /// Recovery card code, if the archive needs it.
     #[serde(default)]
@@ -559,9 +643,10 @@ fn yes() -> bool {
     true
 }
 
-/// Sign a person in, by name and password from the archive this node keeps, or from
-/// their archive file. Needs no token: these are the credentials. Returns the principal
-/// and the session token.
+/// Sign a person in, by name and password from the archive this node keeps, from their
+/// archive file, or with a boarding pass and its password. A pass scanned into the name
+/// field counts as a pass. Needs no token: these are the credentials. Returns the
+/// principal and the session token.
 pub async fn person_sign_in(
     State(st): State<AppState>,
     Json(b): Json<SignInBody>,
@@ -577,17 +662,24 @@ pub async fn person_sign_in(
         })
         .transpose()?;
     let node = st.node.clone();
-    let signed = tokio::task::spawn_blocking(move || match (&archive, &b.name) {
-        (Some(archive), _) => node.sign_in(&am_host::SignIn {
+    let pass = b.pass.clone().or_else(|| {
+        b.name
+            .as_deref()
+            .filter(|n| am_host::am_identity::pass::Pass::is_pass_text(n))
+            .map(str::to_string)
+    });
+    let signed = tokio::task::spawn_blocking(move || match (&pass, &archive, &b.name) {
+        (Some(pass), _, _) => node.sign_in_pass(pass, &b.password),
+        (None, Some(archive), _) => node.sign_in(&am_host::SignIn {
             archive,
             password: b.password.as_bytes(),
             card: b.card.as_deref(),
             list_in_directory: b.list_in_directory,
             keep: b.keep,
         }),
-        (None, Some(name)) => node.sign_in_name(name, &b.password, b.card.as_deref()),
-        (None, None) => Err(am_host::HostError::Refused(
-            "give your name, or your archive file".into(),
+        (None, None, Some(name)) => node.sign_in_name(name, &b.password, b.card.as_deref()),
+        (None, None, None) => Err(am_host::HostError::Refused(
+            "give your name, your archive file or your boarding pass".into(),
         )),
     })
     .await

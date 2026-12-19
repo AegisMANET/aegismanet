@@ -36,7 +36,7 @@
 //! it meets. Every node keeps the newest beacon of each of up to [`BEACONS_CARRIED`]
 //! views of the backbone (distinct catalog summaries) and hands up to
 //! [`BEACONS_PER_MEETING`] of them to each neighbour, so beacons cross the mesh hop by
-//! hop; a new one goes at once to serving gateways in contact. A gateway's router
+//! hop; a new one goes at once to every neighbour in contact. A gateway's router
 //! passes the beacons it receives to its backbone driver, which dials a gateway whose
 //! beacon shows a different view of the backbone. Every hello lists 4-byte tags of the
 //! views its sender carries (a serving gateway lists only its own, so it keeps being
@@ -828,11 +828,12 @@ impl Router {
             let first = self.name.is_none();
             self.name = Some(crate::wire::WireName::sign(&self.key, ctx.node_name));
             if !first {
-                // Renamed: tell every open contact on a link that carries names.
+                // Renamed: tell every contact on a link that carries names, also one
+                // whose hello is still unanswered (its opening hello had the old name).
                 let open: Vec<_> = self
                     .contacts
                     .iter()
-                    .filter(|(_, c)| c.hello_rcvd_ms.is_some() && !c.kept)
+                    .filter(|(_, c)| !c.kept)
                     .map(|((p, _), c)| (*p, c.link.clone()))
                     .collect();
                 for (peer, link) in open {
@@ -1852,7 +1853,7 @@ impl Router {
         v
     }
 
-    /// A beacon heard from `from`: carry it, hand it on to serving gateways in contact
+    /// A beacon heard from `from`: carry it, hand it on to the neighbours in contact
     /// now, and, on a gateway, pass it to the backbone driver.
     fn on_beacon(&mut self, from: NodeId, b: &[u8], now: u64, out: &mut Vec<Action>) {
         let Some(p) = peek_beacon(b) else {
@@ -1869,18 +1870,18 @@ impl Router {
             if self.cfg.gateway && self.beacons_for_driver.len() < BEACONS_FOR_DRIVER {
                 self.beacons_for_driver.push(b.to_vec());
             }
-            let serving: Vec<(NodeId, LinkId)> = self
+            // Hand it on now to every neighbour in contact, not only at the next hello:
+            // a contact may have opened just before the beacon came. Hello view tags and
+            // the resend limit in `hand_beacons` keep this to one copy per view.
+            let open: Vec<(NodeId, LinkId)> = self
                 .contacts
                 .iter()
                 .filter(|((peer, _), c)| {
-                    c.hello_rcvd_ms.is_some()
-                        && *peer != from
-                        && p.key[..16] != peer.0
-                        && self.gateways.get(peer).is_some_and(|g| g.serving)
+                    c.hello_rcvd_ms.is_some() && *peer != from && p.key[..16] != peer.0
                 })
                 .map(|((peer, _), c)| (*peer, c.link.clone()))
                 .collect();
-            for (peer, link) in serving {
+            for (peer, link) in open {
                 self.hand_beacons(peer, &link, now, out);
             }
         }

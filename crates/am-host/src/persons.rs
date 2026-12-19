@@ -8,6 +8,11 @@
 //! mail wrapped to it can be read) and the person's credential chains. Signing out, or
 //! the session certificate expiring, erases all of it.
 //!
+//! A person may also sign in with a **boarding pass** (see `am_identity::pass`) and
+//! its password. The pass's own device key, already certified by the root, signs for
+//! the session; the root never reaches the node, so a pass session has no role
+//! credentials and no archive key, and lasts a few hours however long the pass is valid.
+//!
 //! A signed-in person is a [`Principal`] named by their handle, with a random session
 //! secret as their token, so REST, SMTP and IMAP work unchanged. Their responder role
 //! comes from a verified credential chain naming their root key, not from a local flag;
@@ -17,6 +22,7 @@
 use std::sync::{Mutex, RwLock};
 
 use am_identity::archive::{self, ReadPolicy};
+use am_identity::pass::Pass;
 use am_identity::{
     recipient_tags, utc_day, ArchiveKey, DeviceFlags, DeviceKey, DeviceSigner, IdentityDoc,
     RecipientTag, RecoveryCard, TERMINAL_CERT_LIFETIME,
@@ -89,10 +95,23 @@ struct Session {
     principal: Principal,
     doc: IdentityDoc,
     signer: DeviceSigner,
-    // Held so mail wrapped to the archive key can be read during the session.
+    // Held so mail wrapped to the archive key can be read during the session; none for a
+    // boarding pass session.
     #[allow(dead_code, reason = "read by person mail delivery, which comes next")]
-    archive_key: ArchiveKey,
+    archive_key: Option<ArchiveKey>,
     expires: u32,
+}
+
+/// What [`PersonSessions::start`] records.
+struct Start<'a> {
+    doc: IdentityDoc,
+    signer: DeviceSigner,
+    password: &'a [u8],
+    responder: bool,
+    archive_key: Option<ArchiveKey>,
+    standing: &'a Standing,
+    expires: u32,
+    now: u32,
 }
 
 /// The node's signed-in persons.
@@ -206,12 +225,7 @@ impl PersonSessions {
                 "this identity has moved to a successor".into(),
             ));
         }
-        let identity_id = util::hex(&doc.identity_id().0);
-        let st = standing(&identity_id);
-        let (handle, address) = match &st.node_admin_address {
-            Some(a) => (crate::vault::ADMIN_NAME.to_string(), a.clone()),
-            None => (doc.handle().as_str().to_string(), doc.handle().address()),
-        };
+        let st = standing(&util::hex(&doc.identity_id().0));
 
         // A session key for a few hours; the root is dropped (and zeroed) at the end of
         // this function.
@@ -226,7 +240,7 @@ impl PersonSessions {
             now.saturating_add(TERMINAL_CERT_LIFETIME),
             DeviceFlags::SHARED_TERMINAL,
         );
-        let signer = DeviceSigner::new(key, cert.clone())
+        let signer = DeviceSigner::new(key, cert)
             .map_err(|e| HostError::Refused(format!("session key: {e}")))?;
 
         let responder = verified_role(
@@ -236,45 +250,148 @@ impl PersonSessions {
             doc.root(),
             now,
         );
+        let signed = self.start(Start {
+            doc: doc.clone(),
+            signer,
+            password: req.password,
+            responder,
+            archive_key: Some(contents.archive_key.clone()),
+            standing: &st,
+            expires: now.saturating_add(TERMINAL_CERT_LIFETIME),
+            now,
+        })?;
+        Ok((signed, doc))
+    }
+
+    /// Sign a person in with a boarding pass (its text, as scanned) and its password.
+    /// Blocks for the pass's key derivation (about a second); call it off the async
+    /// runtime. `known` is the newest identity document this node holds for the person,
+    /// if any: when it is newer than the one on the pass and no longer lists the pass,
+    /// the pass is revoked. Returns the session and the newer of the two documents.
+    ///
+    /// # Errors
+    /// [`HostError::Unauthorized`] for a wrong password, [`HostError::Refused`] for text
+    /// that is not a pass, or a pass that is expired, revoked or for an identity that
+    /// has moved on, [`HostError::Conflict`] as for [`PersonSessions::sign_in`].
+    pub fn sign_in_pass(
+        &self,
+        text: &str,
+        password: &[u8],
+        known: &dyn Fn(&str) -> Option<IdentityDoc>,
+        standing: &dyn Fn(&str) -> Standing,
+    ) -> Result<(SignedIn, IdentityDoc), HostError> {
+        self.sign_in_pass_with(
+            text,
+            password,
+            known,
+            standing,
+            &ReadPolicy::default(),
+            now_min(),
+        )
+    }
+
+    fn sign_in_pass_with(
+        &self,
+        text: &str,
+        password: &[u8],
+        known: &dyn Fn(&str) -> Option<IdentityDoc>,
+        standing: &dyn Fn(&str) -> Standing,
+        policy: &ReadPolicy,
+        now: u32,
+    ) -> Result<(SignedIn, IdentityDoc), HostError> {
+        let pass = Pass::from_text(text)
+            .map_err(|e| HostError::Refused(format!("not a readable boarding pass: {e}")))?;
+        let identity_id = util::hex(&pass.cert().identity_id().0);
+        let doc = pass.check(known(&identity_id).as_ref(), now).map_err(|e| {
+            HostError::Refused(match e {
+                am_identity::Error::Expired => {
+                    "this boarding pass has expired: print a new one".into()
+                }
+                am_identity::Error::Revoked => {
+                    "this boarding pass was revoked or replaced by a newer one".into()
+                }
+                am_identity::Error::Frozen => "this identity has moved to a successor".into(),
+                am_identity::Error::UnknownDevice => {
+                    "this node cannot check this older boarding pass yet: sign in with \
+                         your archive once, or print a new pass"
+                        .into()
+                }
+                other => format!("boarding pass: {other}"),
+            })
+        })?;
+        let signer = {
+            let _one = self.gate.lock().expect("lock");
+            pass.open(password, policy).map_err(|e| match e {
+                am_identity::Error::ArchiveLocked => HostError::Unauthorized,
+                other => HostError::Refused(format!("boarding pass: {other}")),
+            })?
+        };
+        let st = standing(&identity_id);
+        let expires = signer
+            .cert()
+            .not_after()
+            .min(now.saturating_add(TERMINAL_CERT_LIFETIME));
+        let signed = self.start(Start {
+            doc: doc.clone(),
+            signer,
+            password,
+            responder: false,
+            archive_key: None,
+            standing: &st,
+            expires,
+            now,
+        })?;
+        Ok((signed, doc))
+    }
+
+    /// Record a session: the person, their signer and how they may act here.
+    fn start(&self, s: Start<'_>) -> Result<SignedIn, HostError> {
+        let doc = s.doc;
+        let identity_id = util::hex(&doc.identity_id().0);
+        let (handle, address) = match &s.standing.node_admin_address {
+            Some(a) => (crate::vault::ADMIN_NAME.to_string(), a.clone()),
+            None => (doc.handle().as_str().to_string(), doc.handle().address()),
+        };
+        let cert = s.signer.cert();
         let principal = Principal {
             name: handle.clone(),
             full_name: String::new(),
-            admin: st.admin || st.node_admin_address.is_some(),
-            responder,
+            admin: s.standing.admin || s.standing.node_admin_address.is_some(),
+            responder: s.responder,
             person: Some(PersonRef {
                 identity_id,
                 address,
                 fingerprint: am_identity::fingerprint(&doc.identity_id()),
                 device: util::hex(&cert.reference().0),
-                expires_min: cert.not_after(),
+                expires_min: s.expires,
             }),
         };
         let token = new_token();
         let session = Session {
             token: token.clone(),
-            password: Some(self.pw_hash(req.password)),
+            password: Some(self.pw_hash(s.password)),
             principal: principal.clone(),
-            doc: doc.clone(),
-            signer,
-            archive_key: contents.archive_key.clone(),
-            expires: cert.not_after(),
+            doc,
+            signer: s.signer,
+            archive_key: s.archive_key,
+            expires: s.expires,
         };
         let mut sessions = self.sessions.write().expect("lock");
-        sessions.retain(|s| s.expires >= now);
+        sessions.retain(|x| x.expires >= s.now);
         let id = session.doc.identity_id();
         if sessions
             .iter()
-            .any(|s| s.principal.name == handle && s.doc.identity_id() != id)
+            .any(|x| x.principal.name == handle && x.doc.identity_id() != id)
         {
             return Err(HostError::Conflict(format!(
                 "another person with handle {handle} is signed in here"
             )));
         }
         // Signing in again replaces the earlier session of the same person.
-        sessions.retain(|s| s.doc.identity_id() != id);
+        sessions.retain(|x| x.doc.identity_id() != id);
         sessions.push(session);
         tracing::info!(person = %handle, "person signed in");
-        Ok((SignedIn { principal, token }, doc))
+        Ok(SignedIn { principal, token })
     }
 
     /// The person signed in as `user` (handle, address or `admin`) whose password is

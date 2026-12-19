@@ -51,8 +51,16 @@
       <legend>Sign in</legend>
       <p id="login-note" class="warn hidden" role="status">Your session has ended. Sign in again.</p>
       <p class="muted">With your name (such as <code>jane.smith-123456</code>, or <code>admin</code> for this node's admin) and password. <code>am-node token</code> shows the admin's.</p>
-      <p><input id="p-name" size="30" placeholder="name" autocomplete="username" aria-label="Name">
-        <input id="p-pw" type="password" size="30" placeholder="password" autocomplete="current-password" aria-label="Password"></p>
+      <p class="muted">Have a boarding pass? Scan it into the name field with a barcode scanner, or with the camera button, then type the pass's password.</p>
+      <p><input id="p-name" size="30" placeholder="name, or scan a boarding pass" autocomplete="username" aria-label="Name or boarding pass" autofocus>
+        <span id="p-pass" class="hidden"><strong>Boarding pass</strong> <code id="p-pass-who"></code> <button class="act" id="p-pass-clear" type="button">Not mine</button></span>
+        <input id="p-pw" type="password" size="30" placeholder="password" autocomplete="current-password" aria-label="Password">
+        <button class="act hidden" id="p-scan" type="button">Scan pass with camera</button></p>
+      <div id="p-cam" class="hidden">
+        <p class="muted">Hold the large code on the pass up to the camera.</p>
+        <video id="p-video" playsinline muted style="max-width: 100%; width: 22rem; border-radius: 8px"></video>
+        <p><button class="act" id="p-cam-stop" type="button">Stop camera</button></p>
+      </div>
       <details id="p-more">
         <summary>This node does not have my archive yet</summary>
         <p class="muted">Sign in once with your identity archive (the .aegis file you carry). Leave "keep" ticked to sign in here by name next time.</p>
@@ -62,6 +70,18 @@
       </details>
       <p><input id="p-card" size="24" placeholder="recovery code, if needed" autocomplete="off" aria-label="Recovery code"></p>
       <button class="act" id="p-go">Sign in</button>
+      <details id="r-more">
+        <summary>I lost my archive: recover it with my recovery code</summary>
+        <p class="muted">Your recovery code (the card you got with your archive) rebuilds your identity: same address, new archive, new password. Every phone, terminal and boarding pass of the old archive stops working. Contacts and mail that only the old archive held are not recovered.</p>
+        <p><input id="r-code" size="60" placeholder="recovery code" autocomplete="off" aria-label="Recovery code to recover with"></p>
+        <p><input id="r-address" size="40" placeholder="your address, if this node does not know you" autocomplete="username" aria-label="Your address"></p>
+        <p><input id="r-pw" type="password" size="30" placeholder="new password (8+ characters)" autocomplete="new-password" aria-label="New password">
+          <input id="r-pw2" type="password" size="20" placeholder="new password again" autocomplete="new-password" aria-label="New password again"></p>
+        <p><label><input id="r-keep" type="checkbox" checked> Keep the new archive on this node (locked by my password)</label></p>
+        <p><label><input id="r-list" type="checkbox" checked> List me in the directory</label></p>
+        <button class="act" id="r-go">Recover</button>
+        <div id="r-out" role="status"></div>
+      </details>
     </fieldset>
   </section>
   <section id="v-me" class="view hidden"></section>

@@ -694,6 +694,23 @@ async fn everyone_is_a_person_and_admin_rights_are_local() {
     )
     .await;
     assert_eq!(c, 200, "{out}");
+    // The archive comes back under the new password, to replace the file carried.
+    let changed = json(&out);
+    assert!(changed["file_name"].as_str().unwrap().starts_with("admin-"));
+    let file = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(changed["archive"].as_str().unwrap())
+            .unwrap()
+    };
+    let policy = am_host::am_identity::archive::ReadPolicy::default();
+    assert!(
+        am_host::am_identity::archive::open(&file, b"a new admin password", None, &policy).is_ok()
+    );
+    assert!(
+        am_host::am_identity::archive::open(&file, t.admin_password.as_bytes(), None, &policy)
+            .is_err()
+    );
     assert!(t.node.ensure_admin().unwrap().password.is_none());
     assert_eq!(by_name("admin", &t.admin_password).await.0, 401);
     let (c, out) = by_name("admin", "a new admin password").await;
@@ -753,4 +770,231 @@ async fn everyone_is_a_person_and_admin_rights_are_local() {
     assert_eq!(by_name(&ana_handle, "ana password").await.0, 401);
     let path = format!("/api/v1/people/{admin_id}");
     assert_eq!(req(p, "DELETE", &path, &h, Some(&admin), None).await.0, 422);
+}
+
+#[tokio::test]
+async fn person_signs_in_with_a_boarding_pass() {
+    use am_host::am_identity::archive::{self, Contents, KdfParams};
+    use am_host::am_identity::pass;
+    use base64::Engine as _;
+    let t = start().await;
+    let p = t.port;
+    let h = format!("127.0.0.1:{p}");
+    let now = u32::try_from(am_host::util::now_ms() / 60_000).unwrap();
+    let (mut c, _) = Contents::create("pia", now - 10).unwrap();
+    let ps = pass::issue(
+        &mut c,
+        b"tulip-ferry-orbit",
+        now - 5,
+        60,
+        KdfParams::LOW_MEMORY,
+    )
+    .unwrap();
+    let text = ps.to_text();
+    let sign_in = |body: String| {
+        let h = h.clone();
+        async move { req(p, "POST", "/api/v1/persons/sign-in", &h, None, Some(&body)).await }
+    };
+
+    // Wrong password; then right, by the pass field and by the name field (a USB
+    // scanner types into whichever field has focus).
+    let (code, _) = sign_in(format!(r#"{{"pass":"{text}","password":"nope"}}"#)).await;
+    assert_eq!(code, 401);
+    let (code, out) = sign_in(format!(
+        r#"{{"pass":"{text}","password":"tulip-ferry-orbit"}}"#
+    ))
+    .await;
+    assert_eq!(code, 200, "{out}");
+    let (code, out) = sign_in(format!(
+        r#"{{"name":"{}","password":"tulip-ferry-orbit"}}"#,
+        text.to_lowercase()
+    ))
+    .await;
+    assert_eq!(code, 200, "{out}");
+    let json: serde_json::Value =
+        serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let token = json["token"].as_str().unwrap().to_string();
+    assert_eq!(json["principal"]["name"], c.identity.handle().as_str());
+    assert_eq!(json["principal"]["responder"], false);
+    // A pass session lasts hours, not the pass's lifetime.
+    let expires = json["principal"]["person"]["expires_min"].as_u64().unwrap();
+    assert!(expires <= u64::from(now) + 8 * 60, "{expires}");
+    let (code, doc) = req(
+        p,
+        "GET",
+        "/api/v1/persons/me/identity",
+        &h,
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "{doc}");
+    assert!(doc.contains(&am_host::am_identity::fingerprint(
+        &c.identity.identity_id()
+    )));
+
+    // The person revokes the pass and signs in with their archive: the node now holds
+    // the newer document, and the pass no longer works here.
+    assert_eq!(pass::revoke(&mut c, now - 4, None).unwrap(), 1);
+    let a = archive::seal(&c, b"archive pw", false, KdfParams::LOW_MEMORY).unwrap();
+    let a = base64::engine::general_purpose::STANDARD.encode(a);
+    let (code, out) = sign_in(format!(r#"{{"archive":"{a}","password":"archive pw"}}"#)).await;
+    assert_eq!(code, 200, "{out}");
+    let (code, out) = sign_in(format!(
+        r#"{{"pass":"{text}","password":"tulip-ferry-orbit"}}"#
+    ))
+    .await;
+    assert!((400..500).contains(&code) && code != 401, "{code} {out}");
+    assert!(out.contains("revoked"), "{out}");
+
+    // Not a pass at all.
+    let (code, _) = sign_in(r#"{"pass":"AMPASS:XYZ","password":"x"}"#.to_string()).await;
+    assert!((400..500).contains(&code));
+}
+
+#[tokio::test]
+async fn kept_archive_downloads_and_lost_archive_recovers() {
+    use am_host::am_identity::archive::{self, Contents};
+    use base64::Engine as _;
+    let t = start().await;
+    let p = t.port;
+    let h = format!("127.0.0.1:{p}");
+    let body = |s: &str| -> serde_json::Value {
+        serde_json::from_str(s.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    let b64 = |v: &serde_json::Value| {
+        base64::engine::general_purpose::STANDARD
+            .decode(v.as_str().unwrap())
+            .unwrap()
+    };
+
+    // Ana's archive is kept here: a wrong password is refused without ending her
+    // session, the right one downloads the file, still sealed.
+    let dl = "/api/v1/persons/me/archive/download";
+    let (code, _) = req(
+        p,
+        "POST",
+        dl,
+        &h,
+        Some(&t.user),
+        Some(r#"{"password":"nope"}"#),
+    )
+    .await;
+    assert_eq!(code, 422);
+    let (code, out) = req(
+        p,
+        "POST",
+        dl,
+        &h,
+        Some(&t.user),
+        Some(r#"{"password":"ana password"}"#),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+    let got = body(&out);
+    assert!(got["file_name"].as_str().unwrap().starts_with("ana-"));
+    archive::header_info(&b64(&got["archive"])).unwrap();
+    assert_eq!(
+        req(p, "POST", dl, &h, None, Some(r#"{"password":"x"}"#))
+            .await
+            .0,
+        401
+    );
+
+    // A person made at the desk loses the archive, and recovers with the card.
+    let (code, out) = req(
+        p,
+        "POST",
+        "/api/v1/persons",
+        &h,
+        Some(&t.admin),
+        Some(r#"{"name":"lou","password":"old password"}"#),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+    let made = body(&out);
+    let address = made["address"].as_str().unwrap().to_string();
+    let code_text = made["recovery_code"].as_str().unwrap().to_string();
+    let handle = address.split('@').next().unwrap().to_string();
+    let sign_in = |pw: &'static str| {
+        let h = h.clone();
+        let handle = handle.clone();
+        async move {
+            req(
+                p,
+                "POST",
+                "/api/v1/persons/sign-in",
+                &h,
+                None,
+                Some(&format!(r#"{{"name":"{handle}","password":"{pw}"}}"#)),
+            )
+            .await
+        }
+    };
+    let (code, out) = sign_in("old password").await;
+    assert_eq!(code, 200, "{out}");
+    let old_token = body(&out)["token"].as_str().unwrap().to_string();
+
+    let recover = |b: String| {
+        let h = h.clone();
+        async move { req(p, "POST", "/api/v1/persons/recover", &h, None, Some(&b)).await }
+    };
+    // A code that does not read, a different address, a short password: refused.
+    let bad = recover(r#"{"code":"AAAA","password":"new password"}"#.into()).await;
+    assert_eq!(bad.0, 422);
+    let wrong = recover(format!(
+        r#"{{"code":"{code_text}","address":"someone-123456@user.aegis.mesh","password":"new password"}}"#
+    ))
+    .await;
+    assert_eq!(wrong.0, 422, "{}", wrong.1);
+    assert!(wrong.1.contains("belongs to"));
+    let short = recover(format!(r#"{{"code":"{code_text}","password":"short"}}"#)).await;
+    assert_eq!(short.0, 422);
+
+    let (code, out) = recover(format!(
+        r#"{{"code":"{code_text}","password":"new password"}}"#
+    ))
+    .await;
+    assert_eq!(code, 200, "{out}");
+    let rec = body(&out);
+    assert_eq!(rec["address"], address.as_str());
+    assert_eq!(rec["identity_id"], made["identity_id"]);
+    assert!(rec["version"].as_u64().unwrap() > 1);
+    let new = archive::open(
+        &b64(&rec["archive"]),
+        b"new password",
+        None,
+        &archive::ReadPolicy::default(),
+    )
+    .unwrap();
+    assert!(new.identity.devices().is_empty());
+    assert_eq!(new.identity.handle().address(), address);
+
+    // The old session ended; the old password no longer opens the kept copy; the new
+    // one does.
+    assert_eq!(
+        req(p, "GET", "/api/v1/whoami", &h, Some(&old_token), None)
+            .await
+            .0,
+        401
+    );
+    assert_eq!(sign_in("old password").await.0, 401);
+    assert_eq!(sign_in("new password").await.0, 200);
+
+    // Someone this node never saw needs to give their address.
+    let (c, card) = Contents::create("zoe", 0).unwrap();
+    let zoe = c.identity.handle().address();
+    let code_text = card.code().to_string();
+    let none = recover(format!(
+        r#"{{"code":"{code_text}","password":"new password"}}"#
+    ))
+    .await;
+    assert_eq!(none.0, 422);
+    assert!(none.1.contains("give your address"));
+    let (code, out) = recover(format!(
+        r#"{{"code":"{code_text}","address":"{zoe}","password":"new password","keep":false}}"#
+    ))
+    .await;
+    assert_eq!(code, 200, "{out}");
+    assert_eq!(body(&out)["address"], zoe.as_str());
 }

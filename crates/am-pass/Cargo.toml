@@ -15,3 +15,11 @@ qrcodegen = { workspace = true }
 rpassword = "7"
 # Password strength estimate for the pass password (MIT).
 zxcvbn = "3"
+# Names in any script: installed fonts (MIT), shaping with HarfRust (MIT), font parsing
+# with skrifa and subsetting for PDF embedding (MIT OR Apache-2.0), and right-to-left
+# ordering (MIT OR Apache-2.0).
+fontdb = "0.24"
+harfrust = "0.16"
+skrifa = "0.50"
+subsetter = "0.2"
+unicode-bidi = "0.3"

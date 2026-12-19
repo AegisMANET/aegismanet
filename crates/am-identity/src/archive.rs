@@ -187,6 +187,45 @@ impl Contents {
         ))
     }
 
+    /// Rebuild a person whose archive was lost, from their recovery card: the same root
+    /// key and handle, a fresh archive key, and a document of `version` that lists no
+    /// devices, so it revokes every device of the lost archive. `version` must be newer
+    /// than any document of this person already out there. Nothing else of the lost
+    /// archive comes back.
+    ///
+    /// # Errors
+    /// None in practice; [`IdentityDoc::sign`]'s errors.
+    pub fn recover(
+        card: &RecoveryCard,
+        handle: Handle,
+        version: u32,
+        now: Minutes,
+    ) -> Result<Self, Error> {
+        let root = card.root();
+        let mut seed = Zeroizing::new([0u8; 32]);
+        random(seed.as_mut());
+        let archive_key = ArchiveKey::from_secret(&seed);
+        let identity = IdentityDoc::sign(
+            &root,
+            handle,
+            version,
+            now,
+            Vec::new(),
+            archive_key.public(),
+            None,
+        )?;
+        Ok(Self {
+            root,
+            archive_key,
+            identity,
+            contacts: Vec::new(),
+            credentials: Vec::new(),
+            board: Vec::new(),
+            mailbox: None,
+            other: Vec::new(),
+        })
+    }
+
     /// Add messages from another archive of the same person, by message id. Nothing is
     /// overwritten. Returns how many were new.
     pub fn import_mail(&mut self, items: &[MailItem]) -> usize {
@@ -687,5 +726,31 @@ mod tests {
         assert_eq!(a.len(), HEADER_LEN + 2 * (CHUNK + TAG));
         assert_eq!(open(&a, b"pw", None, &LAX).unwrap().mailbox, c.mailbox);
         assert!(open(&a[..HEADER_LEN + CHUNK + TAG], b"pw", None, &LAX).is_err());
+    }
+
+    #[test]
+    fn recovery_keeps_the_identity_and_revokes_the_old_devices() {
+        let (mut c, card) = Contents::create("ana", 10).unwrap();
+        let dev = DeviceKey::from_seed(&[7; 32]);
+        let cert = c.root.certify_device(&dev, 10, 10_000, DeviceFlags::PHONE);
+        c.identity = IdentityDoc::sign(
+            &c.root,
+            c.identity.handle().clone(),
+            2,
+            10,
+            vec![cert.clone()],
+            c.archive_key.public(),
+            None,
+        )
+        .unwrap();
+        c.identity.check_device(&cert, 20).unwrap();
+        let r = Contents::recover(&card, c.identity.handle().clone(), 3, 30).unwrap();
+        assert_eq!(r.identity.identity_id(), c.identity.identity_id());
+        assert_eq!(r.identity.handle(), c.identity.handle());
+        assert_ne!(r.archive_key.public(), c.archive_key.public());
+        assert!(r.identity.check_device(&cert, 40).is_err());
+        let sealed = seal(&r, b"new password", false, FAST).unwrap();
+        let back = open(&sealed, b"new password", None, &LAX).unwrap();
+        assert_eq!(back.identity, r.identity);
     }
 }

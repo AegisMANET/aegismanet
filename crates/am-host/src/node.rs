@@ -249,6 +249,46 @@ pub struct CreatedPerson {
     pub archive: Vec<u8>,
 }
 
+/// A person who lost their archive, rebuilding it from their recovery card
+/// ([`Node::recover_person`]).
+pub struct Recovery<'a> {
+    /// The recovery card's code, as typed or scanned.
+    pub code: &'a str,
+    /// Their address or handle; needed only when this node does not know them.
+    pub address: Option<&'a str>,
+    /// The new archive's password.
+    pub password: &'a str,
+    /// The person's choice to be listed in the directory.
+    pub list_in_directory: bool,
+    /// Keep the new archive here, so they can sign in here by name and password.
+    pub keep: bool,
+}
+
+/// A rebuilt archive: what to hand the person.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Recovered {
+    /// `name-NNNNNN@user.aegis.mesh`, as before.
+    pub address: String,
+    /// Identity fingerprint, as before.
+    pub fingerprint: String,
+    /// Identity id, 32 hex digits.
+    pub identity_id: String,
+    /// The new identity document's version.
+    pub version: u32,
+    /// The new sealed archive file.
+    #[serde(skip)]
+    pub archive: Vec<u8>,
+}
+
+/// A recovery code given with a request, if any.
+fn parse_card(card: Option<&str>) -> Result<Option<crate::am_identity::RecoveryCard>, HostError> {
+    card.map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(crate::am_identity::RecoveryCard::parse)
+        .transpose()
+        .map_err(|_| HostError::Refused("that recovery code does not read".into()))
+}
+
 fn am_identity_address(handle: &str) -> String {
     crate::am_identity::Handle::parse(handle).map_or_else(|_| handle.to_string(), |h| h.address())
 }
@@ -442,6 +482,21 @@ impl Node {
         }
         // The node's own admin is never in a directory.
         if !node_admin {
+            self.listing_after_sign_in(&signed, p, &doc, req.list_in_directory);
+        }
+        Ok(signed)
+    }
+
+    /// After a sign-in: record the person's listing choice and newest identity
+    /// document, and tell the gateways when either changed or was last sent a while ago.
+    fn listing_after_sign_in(
+        &self,
+        signed: &SignedIn,
+        p: &crate::persons::PersonRef,
+        doc: &crate::am_identity::IdentityDoc,
+        list_in_directory: bool,
+    ) {
+        {
             let hex = util::hex(&doc.encode());
             // Signing in again (a mail client every few hours) changes nothing and sends
             // nothing, unless the listing was last sent a while ago.
@@ -453,19 +508,66 @@ impl Node {
                 .find(|e| e.identity_id == p.identity_id)
                 .is_some_and(|e| {
                     !e.forgotten
-                        && e.listed == req.list_in_directory
+                        && e.listed == list_in_directory
                         && e.identity_doc == hex
                         && (util::now_ms() / 1000).saturating_sub(e.changed_s) < REREGISTER_S
                 });
             if unchanged {
                 self.inner.directory.touch(&p.identity_id);
             } else {
-                self.set_listed(p, req.list_in_directory);
+                self.set_listed(p, list_in_directory);
                 self.inner
                     .directory
                     .update(&p.identity_id, |e| e.identity_doc = hex);
                 self.register_session(&signed.token, p, true);
             }
+        }
+    }
+
+    /// The newest identity document this node holds for a person: from its directory,
+    /// or (on a gateway) one that came over the mesh.
+    fn known_doc(&self, identity_id: &str) -> Option<crate::am_identity::IdentityDoc> {
+        let from_dir = self
+            .inner
+            .directory
+            .local()
+            .into_iter()
+            .find(|e| e.identity_id == identity_id)
+            .and_then(|e| util::unhex_vec(&e.identity_doc))
+            .and_then(|b| crate::am_identity::IdentityDoc::decode(&b).ok());
+        let joined = util::unhex(identity_id)
+            .and_then(|id| self.inner.joiner.lock().expect("lock").doc(&id));
+        [from_dir, joined]
+            .into_iter()
+            .flatten()
+            .max_by_key(crate::am_identity::IdentityDoc::version)
+    }
+
+    /// Sign a person in with a boarding pass (its text, as scanned) and the pass's
+    /// password. The person's listing stays as it was. Blocks for the pass's key
+    /// derivation (about a second): call it from a blocking task.
+    ///
+    /// # Errors
+    /// See [`PersonSessions::sign_in_pass`].
+    pub fn sign_in_pass(&self, text: &str, password: &str) -> Result<SignedIn, HostError> {
+        let (signed, doc) = self.inner.persons.sign_in_pass(
+            text,
+            password.as_bytes(),
+            &|id| self.known_doc(id),
+            &|id| self.standing(id),
+        )?;
+        let Some(p) = &signed.principal.person else {
+            return Ok(signed);
+        };
+        if signed.principal.name != crate::vault::ADMIN_NAME {
+            let listed = self
+                .inner
+                .directory
+                .local()
+                .into_iter()
+                .find(|e| e.identity_id == p.identity_id && !e.forgotten)
+                .is_none_or(|e| e.listed);
+            self.listing_after_sign_in(&signed, p, &doc, listed);
         }
         Ok(signed)
     }
@@ -678,54 +780,66 @@ impl Node {
         })
     }
 
-    /// The signed-in person changes the password of the archive kept here. Blocks for
-    /// two key derivations: call it from a blocking task.
+    /// The signed-in person changes the password of the archive kept here, and gets the
+    /// archive back sealed under the new password, to replace the file they carry (which
+    /// still opens with the old one). An archive that needs its recovery card keeps
+    /// needing it. Blocks for two key derivations: call it from a blocking task.
+    /// Returns a file name and the file.
     ///
     /// # Errors
     /// [`HostError::Unauthorized`] for a wrong current password, [`HostError::Refused`]
     /// when no archive is kept here, the new password is shorter than 8 characters, or
-    /// the archive also needs its recovery card.
-    pub fn change_password(&self, who: &Principal, old: &str, new: &str) -> Result<(), HostError> {
+    /// the archive also needs its recovery card and `card` is missing or does not read.
+    pub fn change_password(
+        &self,
+        who: &Principal,
+        old: &str,
+        new: &str,
+        card: Option<&str>,
+    ) -> Result<(String, Vec<u8>), HostError> {
         use crate::am_identity::archive::{self, KdfParams, ReadPolicy};
-        let Some(p) = &who.person else {
+        if who.person.is_none() {
             return Err(HostError::Unauthorized);
-        };
+        }
         if new.chars().count() < 8 {
             return Err(HostError::Refused(
                 "the password needs at least 8 characters".into(),
             ));
         }
-        let Some(kept) = self.inner.vault.get(&p.identity_id) else {
-            return Err(HostError::Refused(
-                "this node keeps no copy of your archive".into(),
-            ));
-        };
-        let Some((_, bytes)) = self.inner.vault.find(if kept.node_admin {
-            crate::vault::ADMIN_NAME
-        } else {
-            &kept.handle
-        }) else {
-            return Err(HostError::Refused(
-                "this node keeps no copy of your archive".into(),
-            ));
-        };
-        let contents = archive::open(&bytes, old.as_bytes(), None, &ReadPolicy::default())
-            .map_err(|e| match e {
-                crate::am_identity::Error::ArchiveLocked => HostError::Unauthorized,
-                crate::am_identity::Error::CardRequired => HostError::Refused(
-                    "this archive also needs its recovery card: change the password in the app"
-                        .into(),
-                ),
-                other => HostError::Refused(format!("archive: {other}")),
-            })?;
-        let sealed = archive::seal(&contents, new.as_bytes(), false, KdfParams::default())
+        let (kept, bytes) = self.kept_copy(who)?;
+        let card = parse_card(card)?;
+        let needs_card = archive::header_info(&bytes)
+            .map_err(|e| HostError::Refused(format!("archive: {e}")))?
+            .needs_card;
+        let contents = archive::open(
+            &bytes,
+            old.as_bytes(),
+            card.as_ref(),
+            &ReadPolicy::default(),
+        )
+        .map_err(|e| match e {
+            crate::am_identity::Error::ArchiveLocked => HostError::Unauthorized,
+            crate::am_identity::Error::CardRequired => {
+                HostError::Refused("this archive also needs its recovery code".into())
+            }
+            other => HostError::Refused(format!("archive: {other}")),
+        })?;
+        let sealed = archive::seal(&contents, new.as_bytes(), needs_card, KdfParams::default())
             .map_err(|e| HostError::Refused(format!("archive: {e}")))?;
         self.inner.vault.keep(kept.clone(), &sealed)?;
         if kept.node_admin {
             self.inner.vault.set_admin_password(None)?;
         }
         tracing::info!(person = %who.name, "archive password changed");
-        Ok(())
+        Ok((self.kept_file_name(&kept), sealed))
+    }
+
+    fn kept_file_name(&self, kept: &crate::vault::Kept) -> String {
+        if kept.node_admin {
+            format!("admin-{}.aegis", self.inner.node_id)
+        } else {
+            format!("{}.aegis", kept.handle)
+        }
     }
 
     /// The signed-in person (`token`) lists or unlists themself.
@@ -1091,6 +1205,192 @@ impl Node {
         }
         tracing::info!(person = %doc.handle(), "person created at the desk");
         Ok(created)
+    }
+
+    /// Rebuild a person's archive from their recovery card, after the archive was lost.
+    /// The card holds the root key, so the person keeps their address, fingerprint and
+    /// contacts' trust. A new archive key and a new identity document are made; the
+    /// document lists no devices, so every phone, terminal and boarding pass of the old
+    /// archive stops working wherever the new document arrives. What only the old
+    /// archive held (contacts, credentials, board keys, mail sealed to the old archive
+    /// key) is not recovered. Blocks for the archive's key derivation (about a second):
+    /// call it from a blocking task. The root key is erased when this returns.
+    ///
+    /// # Errors
+    /// [`HostError::Refused`] for a code that does not read, an identity this node does
+    /// not know given no address (or a different one than it knows), an identity that
+    /// moved to a successor, the node's own admin, or a password shorter than 8
+    /// characters.
+    pub fn recover_person(&self, req: &Recovery<'_>) -> Result<Recovered, HostError> {
+        use crate::am_identity::archive::{self, Contents, KdfParams};
+        use crate::am_identity::{Handle, IdentityDoc, RecoveryCard};
+        if req.password.chars().count() < 8 {
+            return Err(HostError::Refused(
+                "the password needs at least 8 characters".into(),
+            ));
+        }
+        let card = RecoveryCard::parse(req.code).map_err(|_| {
+            HostError::Refused("that recovery code does not read: check it letter by letter".into())
+        })?;
+        let id = card.root().identity_id();
+        let identity_id = util::hex(&id.0);
+        if self
+            .inner
+            .vault
+            .get(&identity_id)
+            .is_some_and(|k| k.node_admin)
+        {
+            return Err(HostError::Refused(
+                "the node's own admin is not recovered here: reset it on the node".into(),
+            ));
+        }
+        let known = self.inner.directory.known(&identity_id);
+        let known_doc = known
+            .as_ref()
+            .and_then(|(doc, _)| util::unhex_vec(doc))
+            .and_then(|b| IdentityDoc::decode(&b).ok())
+            .filter(|d| d.identity_id() == id);
+        let known_handle = known_doc.as_ref().map(|d| d.handle().clone()).or_else(|| {
+            known
+                .as_ref()
+                .and_then(|(_, a)| Handle::parse_address(a).ok())
+        });
+        let given = match req.address.map(str::trim).filter(|a| !a.is_empty()) {
+            None => None,
+            Some(a) => Some(
+                Handle::parse_address(a)
+                    .or_else(|_| Handle::parse(a))
+                    .map_err(|_| HostError::Refused(format!("'{a}' is not a person's address")))?,
+            ),
+        };
+        let handle = match (known_handle, given) {
+            (Some(k), Some(g)) if k != g => {
+                return Err(HostError::Refused(format!(
+                    "this recovery code belongs to {}, not {}",
+                    k.address(),
+                    g.address()
+                )));
+            }
+            (Some(k), _) => k,
+            (None, Some(g)) => g,
+            (None, None) => {
+                return Err(HostError::Refused(
+                    "this node does not know you yet: give your address too".into(),
+                ));
+            }
+        };
+        if known_doc.as_ref().is_some_and(|d| d.successor().is_some()) {
+            return Err(HostError::Refused(
+                "this identity has moved to a new one: sign in with that one".into(),
+            ));
+        }
+        let now = u32::try_from(util::now_ms() / 60_000).unwrap_or(u32::MAX);
+        // A document this node has not seen may be newer than the one it has: the
+        // minute counter outruns any version made by counting up.
+        let version = known_doc
+            .as_ref()
+            .map_or(0, |d| d.version().saturating_add(1))
+            .max(now);
+        let contents = Contents::recover(&card, handle, version, now)
+            .map_err(|e| HostError::Refused(format!("identity: {e}")))?;
+        let doc = contents.identity.clone();
+        let sealed = archive::seal(
+            &contents,
+            req.password.as_bytes(),
+            false,
+            KdfParams::default(),
+        )
+        .map_err(|e| HostError::Refused(format!("archive: {e}")))?;
+        let recovered = Recovered {
+            address: doc.handle().address(),
+            fingerprint: crate::am_identity::fingerprint(&id),
+            identity_id: identity_id.clone(),
+            version,
+            archive: sealed,
+        };
+        // Sessions opened with the old archive end here; elsewhere the old devices stop
+        // once the new document arrives.
+        self.inner.persons.sign_out_person(&identity_id);
+        let mut entry = crate::directory::DirectoryEntry::new(
+            &recovered.address,
+            &recovered.fingerprint,
+            &identity_id,
+            req.list_in_directory,
+        );
+        entry.identity_doc = util::hex(&doc.encode());
+        self.inner.directory.record(entry);
+        if req.keep {
+            self.inner.vault.keep(
+                crate::vault::Kept {
+                    identity_id: identity_id.clone(),
+                    handle: doc.handle().as_str().to_string(),
+                    node_admin: false,
+                },
+                &recovered.archive,
+            )?;
+        } else {
+            // A kept copy of the old archive would sign in with the old document.
+            self.inner.vault.forget(&identity_id)?;
+        }
+        if !self.is_gateway() {
+            self.register(&contents.root, None, &doc, &identity_id, true);
+        }
+        tracing::info!(person = %doc.handle(), version, "archive recovered from the card");
+        Ok(recovered)
+    }
+
+    /// The archive this node keeps for the signed-in person, as it is stored: still
+    /// sealed under their password. The password is checked first, so a terminal left
+    /// signed in does not hand the file to the next person.
+    /// Blocks for the archive's key derivation (about a second): call it from a blocking
+    /// task. Returns a file name and the file.
+    ///
+    /// # Errors
+    /// [`HostError::Unauthorized`] without a signed-in person, [`HostError::Refused`]
+    /// for a wrong password or when no copy is kept here.
+    pub fn kept_archive(
+        &self,
+        who: &Principal,
+        password: &str,
+        card: Option<&str>,
+    ) -> Result<(String, Vec<u8>), HostError> {
+        use crate::am_identity::archive::{self, ReadPolicy};
+        let (kept, bytes) = self.kept_copy(who)?;
+        let card = parse_card(card)?;
+        let _ = archive::open(
+            &bytes,
+            password.as_bytes(),
+            card.as_ref(),
+            &ReadPolicy::default(),
+        )
+        .map_err(|e| match e {
+            // Not Unauthorized: the session is fine, only this password is wrong.
+            crate::am_identity::Error::ArchiveLocked => HostError::Refused("wrong password".into()),
+            crate::am_identity::Error::CardRequired => {
+                HostError::Refused("this archive also needs its recovery code".into())
+            }
+            other => HostError::Refused(format!("archive: {other}")),
+        })?;
+        tracing::info!(person = %who.name, "kept archive downloaded");
+        Ok((self.kept_file_name(&kept), bytes))
+    }
+
+    fn kept_copy(&self, who: &Principal) -> Result<(crate::vault::Kept, Vec<u8>), HostError> {
+        let Some(p) = &who.person else {
+            return Err(HostError::Unauthorized);
+        };
+        let none = || HostError::Refused("this node keeps no copy of your archive".into());
+        let kept = self.inner.vault.get(&p.identity_id).ok_or_else(none)?;
+        let (_, bytes) = self
+            .inner
+            .vault
+            .find(if kept.node_admin {
+                crate::vault::ADMIN_NAME
+            } else {
+                &kept.handle
+            })
+            .ok_or_else(none)?;
+        Ok((kept, bytes))
     }
 
     /// The authenticator in use.

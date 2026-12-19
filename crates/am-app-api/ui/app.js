@@ -469,16 +469,50 @@ function passwordForm() {
   const old = el("input", { type: "password", size: 24, placeholder: "current password", autocomplete: "current-password", "aria-label": "Current password" });
   const pw = el("input", { type: "password", size: 24, placeholder: "new password (8+ characters)", autocomplete: "new-password", "aria-label": "New password" });
   const pw2 = el("input", { type: "password", size: 20, placeholder: "new password again", autocomplete: "new-password", "aria-label": "New password again" });
+  const card = el("input", { size: 22, placeholder: "recovery code, if needed", autocomplete: "off", "aria-label": "Recovery code for the password change" });
+  const out = el("div", { role: "status" });
   const go = el("button", { class: "act", on: { click: async () => {
     if (pw.value !== pw2.value) { showErr("The two new passwords differ."); return; }
+    const body = { old: old.value, new: pw.value };
+    if (card.value.trim()) body.card = card.value.trim();
     go.disabled = true;
-    try { await api("POST", "/persons/me/password", { old: old.value, new: pw.value }); }
+    let r;
+    try { r = await api("POST", "/persons/me/password", body); }
     catch { return; } finally { go.disabled = false; }
-    old.value = pw.value = pw2.value = ""; showOk("Password changed for the archive kept here");
-  } } }, "Change password");
+    old.value = pw.value = pw2.value = card.value = "";
+    const save = () => download(r.file_name, r.archive);
+    save();
+    showOk("Password changed for the archive kept here");
+    out.replaceChildren(el("p", {}, "Your archive with the new password, " + r.file_name + ", has downloaded ",
+      el("button", { class: "act", on: { click: save } }, "Download again"),
+      ". Replace every copy of your old file with it: the old file still opens with the old password. " +
+      "Other nodes that keep a copy of your archive keep the old password until you change it there too. " +
+      "A boarding pass printed with your old password still opens with it: if that password leaked, print a new pass, which revokes the old one."));
+  } } }, "Change password and download");
   return el("fieldset", {}, el("legend", {}, "Password"),
-    el("p", { class: "muted" }, "Changes the password of the copy of your archive kept on this node. The file you carry keeps its own password."),
-    el("p", {}, old, " ", pw, " ", pw2), go);
+    el("p", { class: "muted" }, "Changes the password of the copy of your archive kept on this node, then downloads it with the new password, so you can replace the file you carry."),
+    el("p", {}, old, " ", pw, " ", pw2), el("p", {}, card), go, out);
+}
+
+// Download the archive this node keeps for the signed-in person (still locked by their
+// password), to carry or to keep somewhere safe.
+function downloadForm() {
+  const pw = el("input", { type: "password", size: 24, placeholder: "your password", autocomplete: "current-password", "aria-label": "Password for the download" });
+  const card = el("input", { size: 22, placeholder: "recovery code, if needed", autocomplete: "off", "aria-label": "Recovery code for the download" });
+  const go = el("button", { class: "act", on: { click: async () => {
+    const body = { password: pw.value };
+    if (card.value.trim()) body.card = card.value.trim();
+    go.disabled = true;
+    let r;
+    try { r = await api("POST", "/persons/me/archive/download", body); } catch { return; } finally { go.disabled = false; }
+    pw.value = ""; card.value = "";
+    download(r.file_name, r.archive);
+    showOk("Downloaded " + r.file_name + ": keep it somewhere safe, apart from your recovery code");
+  } } }, "Download my archive");
+  pw.addEventListener("keydown", (e) => { if (e.key === "Enter") go.click(); });
+  return el("fieldset", {}, el("legend", {}, "Download my archive"),
+    el("p", { class: "muted" }, "Get a copy of the archive this node keeps for you, as an .aegis file. It stays locked by your password. Keep it on a USB stick or another device: with it you can sign in at any node, or print a boarding pass."),
+    el("p", {}, pw, " ", card), go);
 }
 
 // Everyone this node knows: its admin, and people who signed in or were created here.
@@ -811,6 +845,7 @@ const views = {
       id.node_admin ? el("p", { class: "muted" }, "You are this node's own admin. This address reaches you by node id; it is never listed in a directory nor sent to the gateways.") : el("fieldset", {}, el("legend", {}, "Directory"),
         el("label", {}, listed, " List me in the directory, so people who know my name can find my address"),
         el("p", { class: "muted" }, "Your choice. It goes to the gateways, which share it across the mesh: anyone can then look up your name and see the addresses, full names and fingerprints listed under it. A node off the internet sends it over the mesh when it reaches a gateway. Gateway administrators can also change your listing, for example if you cannot come back.")),
+      id.kept ? downloadForm() : "",
       id.kept ? passwordForm() : "",
       id.kept
         ? el("details", {}, el("summary", {}, "Replace the copy of my archive kept here"),
@@ -888,12 +923,93 @@ async function start() {
   refreshSaved();
   events().catch(() => {});
 }
-// A person signs in by name and password (the node keeps their archive), or with their
-// archive file the first time.
+// Boarding passes: a printed QR code (AMPASS: and Base45) that, with its password, signs
+// a person in. A USB barcode scanner types it into the focused field, usually the name
+// field, followed by Enter; a camera reads it where the browser can (BarcodeDetector,
+// and camera access needs https or localhost).
+const PASS_PREFIX = "AMPASS:";
+let scannedPass = null;
+const isPass = (t) => t.trim().toUpperCase().startsWith(PASS_PREFIX) && t.trim().length > 40;
+// The handle printed in a pass, for showing whose it is (the node checks everything).
+function passHandle(text) {
+  const A = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+  const s = text.trim().slice(PASS_PREFIX.length).toUpperCase();
+  const out = [];
+  for (let i = 0; i < s.length && out.length < 64; i += 3) {
+    const g = [...s.slice(i, i + 3)].map((c) => A.indexOf(c));
+    if (g.some((v) => v < 0)) return "";
+    const n = g[0] + g[1] * 45 + (g.length > 2 ? g[2] * 2025 : 0);
+    if (g.length > 2) out.push(n >> 8, n & 255); else out.push(n);
+  }
+  if (out.length < 5 || out[0] !== 65 || out[1] !== 77 || out[2] !== 80) return "";
+  return String.fromCharCode(...out.slice(5, 5 + out[4]));
+}
+function setPass(text) {
+  scannedPass = text.trim();
+  $("#p-name").value = "";
+  $("#p-name").classList.add("hidden");
+  $("#p-pass-who").textContent = passHandle(scannedPass) || "scanned";
+  $("#p-pass").classList.remove("hidden");
+  $("#p-pw").focus();
+}
+function clearPass() {
+  scannedPass = null;
+  $("#p-pass").classList.add("hidden");
+  $("#p-name").classList.remove("hidden");
+  $("#p-name").focus();
+}
+$("#p-pass-clear").addEventListener("click", clearPass);
+// A scanner types fast; take the pass once typing pauses or Enter comes.
+let passTimer = null;
+$("#p-name").addEventListener("input", () => {
+  clearTimeout(passTimer);
+  if (isPass($("#p-name").value)) passTimer = setTimeout(() => { if (isPass($("#p-name").value)) setPass($("#p-name").value); }, 200);
+});
+$("#p-name").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && isPass($("#p-name").value)) { e.preventDefault(); clearTimeout(passTimer); setPass($("#p-name").value); }
+});
+// A scanner that types into the password field by mistake.
+$("#p-pw").addEventListener("input", () => {
+  if (isPass($("#p-pw").value)) { const v = $("#p-pw").value; $("#p-pw").value = ""; setPass(v); }
+});
+let camStream = null;
+function stopCam() {
+  if (camStream) camStream.getTracks().forEach((t) => t.stop());
+  camStream = null;
+  $("#p-cam").classList.add("hidden");
+}
+if ("BarcodeDetector" in window && navigator.mediaDevices && window.isSecureContext) {
+  $("#p-scan").classList.remove("hidden");
+  $("#p-scan").addEventListener("click", async () => {
+    let detector;
+    try {
+      detector = new BarcodeDetector({ formats: ["qr_code"] });
+      camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+    } catch (e) { showErr("Cannot use the camera: " + e.message); stopCam(); return; }
+    const v = $("#p-video");
+    v.srcObject = camStream;
+    $("#p-cam").classList.remove("hidden");
+    await v.play().catch(() => {});
+    while (camStream) {
+      try {
+        for (const code of await detector.detect(v)) {
+          if (isPass(code.rawValue)) { stopCam(); setPass(code.rawValue); return; }
+        }
+      } catch (_) { /* frame not ready */ }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  });
+}
+$("#p-cam-stop").addEventListener("click", stopCam);
+
+// A person signs in by name and password (the node keeps their archive), with a
+// boarding pass and its password, or with their archive file the first time.
 $("#p-go").addEventListener("click", async () => {
   const f = $("#p-archive").files[0];
   const body = { password: $("#p-pw").value };
-  if (f) {
+  if (scannedPass) {
+    body.pass = scannedPass;
+  } else if (f) {
     const bytes = new Uint8Array(await f.arrayBuffer());
     let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     Object.assign(body, { archive: btoa(bin), keep: $("#p-keep").checked, list_in_directory: $("#p-list").checked });
@@ -906,9 +1022,31 @@ $("#p-go").addEventListener("click", async () => {
   try {
     const r = await fetch("/api/v1/persons/sign-in", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) { showErr(r.status === 401 ? (f ? "Wrong password or recovery code." : "Unknown name or wrong password. If this node does not have your archive yet, sign in with the file.") : d.error || r.statusText); return; }
-    $("#p-pw").value = ""; token = d.token; start();
+    if (!r.ok) { showErr(r.status === 401 ? (scannedPass ? "Wrong password for this boarding pass." : f ? "Wrong password or recovery code." : "Unknown name or wrong password. If this node does not have your archive yet, sign in with the file. If you changed your password elsewhere (in the app or at another node), this node still has the older copy: use the password it had when you left it here, or sign in once with your current archive file to replace it.") : d.error || r.statusText); return; }
+    $("#p-pw").value = ""; if (scannedPass) clearPass(); token = d.token; start();
   } finally { $("#p-go").disabled = false; }
 });
 $("#p-pw").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#p-go").click(); });
+// A person who lost their archive rebuilds it from the recovery code. Their address stays;
+// every device of the old archive stops working.
+$("#r-go").addEventListener("click", async () => {
+  const pw = $("#r-pw").value;
+  if (pw !== $("#r-pw2").value) { showErr("The two passwords differ."); return; }
+  const body = { code: $("#r-code").value, password: pw, keep: $("#r-keep").checked, list_in_directory: $("#r-list").checked };
+  const address = $("#r-address").value.trim(); if (address) body.address = address;
+  if (!confirm("Recover with this code? Every phone, terminal and boarding pass of your old archive stops working, and the contacts and mail kept only in it are not recovered.")) return;
+  $("#r-go").disabled = true;
+  try {
+    const r = await fetch("/api/v1/persons/recover", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { showErr(d.error || r.statusText); return; }
+    $("#r-code").value = $("#r-pw").value = $("#r-pw2").value = "";
+    const save = () => download(d.file_name, d.archive);
+    save();
+    $("#r-out").replaceChildren(el("p", {}, "Recovered " + d.address + ". Your new archive, " + d.file_name + ", has downloaded ",
+      el("button", { class: "act", on: { click: save } }, "Download again"), ". Keep it safe, apart from your recovery code, which stays the same." +
+      ($("#r-keep").checked ? " This node keeps it too: sign in above with your name and new password." : "")));
+    $("#p-name").value = d.address.split("@")[0];
+  } finally { $("#r-go").disabled = false; }
+});
 if (token) start();
