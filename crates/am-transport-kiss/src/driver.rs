@@ -54,6 +54,9 @@ pub enum RadioProfile {
     ReferenceNode,
 }
 
+/// Default key-up allowance per frame, ms.
+pub const DEFAULT_KEYUP_MS: u64 = 500;
+
 /// `kiss` driver configuration.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,9 +73,15 @@ pub struct KissConfig {
     /// KISS port number on multi-port TNCs.
     #[serde(default)]
     pub port: u8,
-    /// Declared air bit rate.
+    /// Declared air bit rate. Frames are handed to the TNC no faster than this (with
+    /// `keyup_ms` per frame), so that they wait in the node's priority queue and not in
+    /// the TNC. Unset: 1200 bit/s is assumed for pacing.
     #[serde(default)]
     pub bitrate_bps: Option<u64>,
+    /// Time the TNC takes to key up the transmitter for each frame (its TXDELAY plus
+    /// margin), for pacing. Default 500 ms.
+    #[serde(default)]
+    pub keyup_ms: Option<u64>,
     /// Declared largest payload per frame (defaults: 240 amateur, 255 reference node).
     #[serde(default)]
     pub mtu: Option<usize>,
@@ -277,7 +286,8 @@ impl Driver for KissDriver {
 impl KissDriver {
     async fn run(&self, s: Box<dyn Stream>, ctx: &DriverContext, caps: LinkCapabilities) {
         let (mut rd, mut wr) = tokio::io::split(s);
-        let (tx, mut out) = mpsc::channel::<Vec<u8>>(32);
+        // One frame at a time: the node keeps the rest in its priority queue (issue 63).
+        let (tx, mut out) = mpsc::channel::<Vec<u8>>(1);
         let can_tx = caps.direction.can_tx();
         let mtu = caps.mtu;
         let mut guard = self
@@ -295,6 +305,7 @@ impl KissDriver {
         let (ctl_tx, mut ctl) = mpsc::channel::<LinkControl>(8);
         let control = (caps.slots > 0 && guard.is_some()).then_some(ctl_tx);
         let bitrate = caps.bitrate_bps.unwrap_or(1200).max(1);
+        let keyup = Duration::from_millis(self.cfg.keyup_ms.unwrap_or(DEFAULT_KEYUP_MS));
         let id = ctx.sink.up_with_control("radio", caps, tx, control).await;
         let mut dec = kiss::Decoder::new(mtu + 32);
         let mut buf = vec![0u8; 4096];
@@ -321,13 +332,18 @@ impl KissDriver {
                 }
             }
             let take = pending.is_none_or(|p| taken < p.1);
+            // Hand the TNC the next frame only when it is about to finish the last, so
+            // that it never holds more than about two.
+            let next_at = on_air_until.checked_sub(keyup).unwrap_or(on_air_until);
+            let paced = tokio::time::Instant::now() >= next_at;
             tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => break,
                 Some(LinkControl::Tune { slot, after_frames }) = ctl.recv() => {
                     pending = Some((slot, after_frames));
                 }
-                Some(frame) = out.recv(), if take => {
+                () = tokio::time::sleep_until(next_at), if take && !paced => {}
+                Some(frame) = out.recv(), if take && paced => {
                     taken += 1;
                     if !can_tx || frame.len() > mtu {
                         continue;
@@ -359,8 +375,8 @@ impl KissDriver {
                     if wr.write_all(&bytes).await.is_err() {
                         break;
                     }
-                    // Airtime of this frame plus a generous key-up allowance.
-                    let air = Duration::from_millis(bytes.len() as u64 * 8 * 1000 / bitrate + 500);
+                    // Airtime of this frame plus its key-up.
+                    let air = Duration::from_millis(bytes.len() as u64 * 8 * 1000 / bitrate) + keyup;
                     on_air_until = on_air_until.max(tokio::time::Instant::now()) + air;
                 }
                 n = rd.read(&mut buf) => {
@@ -371,6 +387,12 @@ impl KissDriver {
                     for (cmd, data) in dec.feed(&buf[..n]) {
                         if cmd != kiss::data_cmd(self.cfg.port) {
                             continue;
+                        }
+                        // Someone else held the channel for this frame: what we gave
+                        // the TNC and it has not sent yet waited that long too.
+                        let now = tokio::time::Instant::now();
+                        if on_air_until > now {
+                            on_air_until += Duration::from_millis((data.len() as u64 + 2) * 8 * 1000 / bitrate) + keyup;
                         }
                         let (info, meta) = match self.cfg.profile {
                             RadioProfile::AmateurTnc => match ax25::decode_ui(&data) {

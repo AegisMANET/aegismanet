@@ -155,12 +155,22 @@ pub struct NodeStatus {
 
 struct LinkEntry {
     view: LinkView,
-    tx: FrameSender,
-    control: Option<crate::driver::ControlSender>,
-    /// Frames handed to `tx` since the link came up, for [`LinkControl::Tune`] ordering.
-    ///
-    /// [`LinkControl::Tune`]: crate::driver::LinkControl::Tune
-    queued: std::sync::atomic::AtomicU64,
+    /// What waits to be handed to the driver (issue 63).
+    queue: Arc<Mutex<crate::txq::TxQueue>>,
+    /// Wakes the link's feeder when something is queued.
+    wake: Arc<tokio::sync::Notify>,
+    /// The link takes retune commands.
+    tunable: bool,
+    /// Stops the link's feeder when the link goes down.
+    stop: CancellationToken,
+}
+
+impl LinkEntry {
+    fn view(&self) -> LinkView {
+        let mut v = self.view.clone();
+        v.queue = self.queue.lock().expect("lock").view();
+        v
+    }
 }
 
 struct DriverInstance {
@@ -1563,7 +1573,7 @@ impl Node {
             .read()
             .expect("lock")
             .values()
-            .map(|l| l.view.clone())
+            .map(LinkEntry::view)
             .collect()
     }
 
@@ -1622,34 +1632,47 @@ impl Node {
                 if !envelope.reasons.is_empty() {
                     tracing::info!(link = %id, reasons = ?envelope.reasons, "link restricted");
                 }
+                let queue = Arc::new(Mutex::new(crate::txq::TxQueue::new(caps.bitrate_bps)));
                 let view = LinkView {
                     id: id.clone(),
                     caps,
                     envelope,
+                    queue: crate::txq::QueueView::default(),
                 };
-                self.inner.links.write().expect("lock").insert(
+                let wake = Arc::new(tokio::sync::Notify::new());
+                let stop = self.inner.cancel.child_token();
+                let tunable = control.is_some();
+                tokio::spawn(feed(
+                    id.clone(),
+                    queue.clone(),
+                    wake.clone(),
+                    tx,
+                    control,
+                    self.inner.link_tx.clone(),
+                    stop.clone(),
+                ));
+                let old = self.inner.links.write().expect("lock").insert(
                     id.clone(),
                     LinkEntry {
                         view: view.clone(),
-                        tx,
-                        control,
-                        queued: std::sync::atomic::AtomicU64::new(0),
+                        queue,
+                        wake,
+                        tunable,
+                        stop,
                     },
                 );
+                if let Some(old) = old {
+                    old.stop.cancel();
+                }
                 self.emit(NodeEvent::Link {
                     link: Box::new(view),
                 });
                 self.run_forwarder(ForwarderInput::LinkUp(&id));
             }
             LinkEvent::Down { id } => {
-                if self
-                    .inner
-                    .links
-                    .write()
-                    .expect("lock")
-                    .remove(&id)
-                    .is_some()
-                {
+                let gone = self.inner.links.write().expect("lock").remove(&id);
+                if let Some(l) = gone {
+                    l.stop.cancel();
                     self.emit(NodeEvent::LinkDown { id: id.clone() });
                     self.run_forwarder(ForwarderInput::LinkDown(&id));
                 }
@@ -1668,6 +1691,11 @@ impl Node {
                         data: &data,
                         meta: &meta,
                     });
+                }
+            }
+            LinkEvent::Sent { id, key } => {
+                if self.inner.links.read().expect("lock").contains_key(&id) {
+                    self.run_forwarder(ForwarderInput::Sent { link: &id, key });
                 }
             }
             LinkEvent::Status { instance, status } => {
@@ -1784,11 +1812,14 @@ impl Node {
             match a {
                 Action::Transmit {
                     link,
-                    frame,
+                    frames,
                     message,
+                    class,
+                    key,
                 } => {
                     let id = message.as_ref().map(|m| m.id);
-                    match self.transmit(&link, frame, message.as_deref()) {
+                    let unit = crate::txq::TxUnit::new(frames, class, key, util::now_ms());
+                    match self.transmit(&link, unit, message.as_deref()) {
                         Ok(()) => {
                             if let Some(id) = id {
                                 *sent.entry(id).or_default() += 1;
@@ -1821,6 +1852,11 @@ impl Node {
                 }
                 Action::SetState { id, state } => self.set_state(&id, state),
                 Action::Tune { link, slot } => self.tune(&link, slot),
+                Action::Withdraw { link, key } => {
+                    if let Some(l) = self.inner.links.read().expect("lock").get(&link) {
+                        l.queue.lock().expect("lock").withdraw(key);
+                    }
+                }
             }
         }
         for (id, n) in sent {
@@ -1846,7 +1882,7 @@ impl Node {
     fn transmit(
         &self,
         link: &LinkId,
-        frame: Vec<u8>,
+        unit: crate::txq::TxUnit,
         msg: Option<&MessageRecord>,
     ) -> Result<(), String> {
         let links = self.inner.links.read().expect("lock");
@@ -1861,16 +1897,18 @@ impl Node {
                 .expect("lock")
                 .admit(&l.view.envelope, m)?;
         }
-        if frame.len() > l.view.caps.mtu {
+        if let Some(f) = unit.frames.iter().find(|f| f.len() > l.view.caps.mtu) {
             return Err(format!(
                 "frame of {} bytes exceeds MTU {}",
-                frame.len(),
+                f.len(),
                 l.view.caps.mtu
             ));
         }
-        l.tx.try_send(frame)
-            .map_err(|e| format!("link busy: {e}"))?;
-        l.queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if unit.frames.is_empty() {
+            return Ok(());
+        }
+        l.queue.lock().expect("lock").push(unit)?;
+        l.wake.notify_one();
         Ok(())
     }
 
@@ -1878,14 +1916,12 @@ impl Node {
     fn tune(&self, link: &LinkId, slot: u8) {
         let links = self.inner.links.read().expect("lock");
         let Some(l) = links.get(link) else { return };
-        let Some(control) = &l.control else {
+        if !l.tunable {
             tracing::debug!(%link, slot, "tune for a link that takes no commands");
             return;
-        };
-        let after_frames = l.queued.load(std::sync::atomic::Ordering::Relaxed);
-        if let Err(e) = control.try_send(crate::driver::LinkControl::Tune { slot, after_frames }) {
-            tracing::warn!(%link, slot, error = %e, "tune command not taken");
         }
+        l.queue.lock().expect("lock").tune(slot);
+        l.wake.notify_one();
     }
 
     // ---- profiles, policy, forwarder, operator ---------------------------------------
@@ -2454,5 +2490,69 @@ impl Node {
         self.sync_driver_config();
         self.emit(NodeEvent::Config);
         Ok(())
+    }
+}
+
+/// Hands a link's queued units to its driver, most urgent first, as fast as the driver
+/// takes them, and retunes between them where asked (issue 63).
+async fn feed(
+    id: LinkId,
+    queue: Arc<Mutex<crate::txq::TxQueue>>,
+    wake: Arc<tokio::sync::Notify>,
+    tx: FrameSender,
+    control: Option<crate::driver::ControlSender>,
+    events: mpsc::Sender<LinkEvent>,
+    stop: CancellationToken,
+) {
+    use crate::txq::TxNext;
+    // Frames handed to the driver, for the retune's place in its stream.
+    let mut handed: u64 = 0;
+    loop {
+        // Choose the next frame only once the driver has room for it, so that a frame
+        // queued meanwhile (an ack) can still go first.
+        let permit = tokio::select! {
+            () = stop.cancelled() => return,
+            p = tx.reserve() => match p {
+                Ok(p) => p,
+                Err(_) => return,
+            },
+        };
+        let next = queue.lock().expect("lock").pop();
+        match next {
+            None => {
+                drop(permit);
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tx.closed() => return,
+                    () = wake.notified() => {}
+                }
+            }
+            Some(TxNext::Frame {
+                frame, last, key, ..
+            }) => {
+                permit.send(frame);
+                handed += 1;
+                if let (true, Some(key)) = (last, key) {
+                    let _ = events
+                        .send(LinkEvent::Sent {
+                            id: id.clone(),
+                            key,
+                        })
+                        .await;
+                }
+            }
+            Some(TxNext::Tune(slot)) => {
+                drop(permit);
+                if let Some(c) = &control {
+                    let cmd = crate::driver::LinkControl::Tune {
+                        slot,
+                        after_frames: handed,
+                    };
+                    if let Err(e) = c.send(cmd).await {
+                        tracing::warn!(link = %id, slot, error = %e, "tune command not taken");
+                    }
+                }
+            }
+        }
     }
 }
