@@ -2612,6 +2612,7 @@ impl Forwarder for Router {
                 "reach": g.reach,
                 "port": g.port,
                 "endpoints": g.endpoints,
+                "ticket": (!g.ticket.is_empty()).then_some(&g.ticket),
                 "predictability": self.engine.policy().predictability(),
                 "catalog": g.catalog,
                 "exits": self.exits.iter().map(|e| json!({
