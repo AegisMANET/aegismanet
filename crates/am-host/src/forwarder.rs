@@ -105,6 +105,19 @@ pub trait Forwarder: Send {
     /// Handle one input.
     fn handle(&mut self, ctx: &ForwarderCtx<'_>, input: ForwarderInput<'_>) -> Vec<Action>;
 
+    /// Whether this forwarder can route to a destination, checked before a submitted
+    /// message is accepted, so that nothing is queued that could never be sent.
+    ///
+    /// # Errors
+    /// Why it cannot, for the sender.
+    fn check_destination(
+        &self,
+        _ctx: &ForwarderCtx<'_>,
+        _d: &crate::message::Destination,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Withdraw a message this node sent (see [`crate::Node::cancel`]).
     ///
     /// # Errors

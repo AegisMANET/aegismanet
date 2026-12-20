@@ -276,12 +276,67 @@ impl Submission {
             self.body = form.to_text();
             self.content_type = FORM_CONTENT_TYPE.into();
         }
+        self.destination = self
+            .destination
+            .checked()
+            .map_err(|e| HostError::Refused(format!("destination: {e}")))?;
         let wanted = self.priority.unwrap_or(self.class.default_tier());
         // Lower discriminant is more urgent, so the cap is a max().
         self.priority = Some(wanted.max(self.class.max_tier()));
         let lifetime = self.lifetime_s.unwrap_or(self.class.default_lifetime_s());
         self.lifetime_s = Some(lifetime.min(self.class.default_lifetime_s()));
         Ok(self)
+    }
+}
+
+impl Destination {
+    /// The destination with its fields trimmed (hex lower-cased), or why it cannot be
+    /// addressed: a node id that is not 32 hex digits, an empty channel or role, an area
+    /// that is not an H3 cell index in hex, or a hop count of 0.
+    ///
+    /// # Errors
+    /// What is wrong, for the sender.
+    pub fn checked(self) -> Result<Self, String> {
+        let hex = |s: &str, what: &str, len: std::ops::RangeInclusive<usize>| {
+            let t = s.trim().to_ascii_lowercase();
+            if len.contains(&t.len()) && t.chars().all(|c| c.is_ascii_hexdigit()) {
+                Ok(t)
+            } else if t.is_empty() {
+                Err(format!("no {what} given"))
+            } else {
+                Err(format!("'{}' is not a {what}", s.trim()))
+            }
+        };
+        let named = |s: &str, what: &str| {
+            let t = s.trim();
+            if t.is_empty() {
+                Err(format!("no {what} given"))
+            } else {
+                Ok(t.to_string())
+            }
+        };
+        Ok(match self {
+            Self::Node { id } => Self::Node {
+                id: hex(&id, "node id (32 hex digits)", 32..=32)?,
+            },
+            Self::Channel { name } => Self::Channel {
+                name: named(&name, "channel name")?,
+            },
+            Self::Role { role, area } => Self::Role {
+                role: named(&role, "role")?,
+                area: match area.as_deref().map(str::trim) {
+                    None | Some("") => None,
+                    Some(a) => Some(hex(a, "H3 cell index in hex", 1..=16)?),
+                },
+            },
+            Self::Area { cell } => Self::Area {
+                cell: hex(&cell, "H3 cell index in hex", 1..=16)?,
+            },
+            Self::Neighbourhood { hops: 0 } => {
+                return Err("a neighbourhood needs at least 1 hop".into())
+            }
+            d @ Self::Neighbourhood { .. } => d,
+        })
     }
 }
 
@@ -425,6 +480,37 @@ mod tests {
 
     fn user() -> Principal {
         Principal::user("alice")
+    }
+
+    #[test]
+    fn destinations_are_checked_and_tidied() {
+        let node = |id: &str| Destination::Node { id: id.into() }.checked();
+        assert_eq!(
+            node(" 00112233445566778899AABBCCDDEEFF ").unwrap(),
+            Destination::Node {
+                id: "00112233445566778899aabbccddeeff".into()
+            }
+        );
+        assert!(node("").unwrap_err().contains("no node id"));
+        assert!(node("00112233").is_err());
+        assert!(Destination::Channel { name: " ".into() }.checked().is_err());
+        assert!(Destination::Role {
+            role: "medical".into(),
+            area: Some(String::new())
+        }
+        .checked()
+        .is_ok_and(|d| d
+            == Destination::Role {
+                role: "medical".into(),
+                area: None
+            }));
+        assert!(Destination::Area {
+            cell: "nothex".into()
+        }
+        .checked()
+        .is_err());
+        assert!(Destination::Neighbourhood { hops: 0 }.checked().is_err());
+        assert!(Destination::Neighbourhood { hops: 2 }.checked().is_ok());
     }
 
     fn chat(body: &str) -> Submission {

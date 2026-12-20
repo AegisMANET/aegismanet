@@ -2467,6 +2467,14 @@ impl Forwarder for Router {
         Ok(out)
     }
 
+    fn check_destination(
+        &self,
+        _ctx: &ForwarderCtx<'_>,
+        d: &am_host::message::Destination,
+    ) -> Result<(), String> {
+        self.destination(d).map(|_| ())
+    }
+
     fn radio_log(&self, ctx: &ForwarderCtx<'_>, limit: usize) -> Value {
         let mut v = self.radio.view(ctx.now_ms, limit, |id| {
             self.names.get(id).map(|k| k.name.clone())

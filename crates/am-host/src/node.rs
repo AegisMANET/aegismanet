@@ -1512,6 +1512,8 @@ impl Node {
         sender_name: Option<String>,
     ) -> Result<MessageRecord, HostError> {
         let message = sub.normalise(by)?;
+        self.with_forwarder(|f, ctx| f.check_destination(ctx, &message.destination))
+            .map_err(|e| HostError::Refused(format!("destination: {e}")))?;
         let now = util::now_ms();
         let rec = MessageRecord {
             id: MessageId::random(),
