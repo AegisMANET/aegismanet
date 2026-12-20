@@ -239,7 +239,12 @@ pub const GATEWAY_MAP_RESEND_MS: u64 = 20 * 60_000;
 const GATEWAY_MAP_SKEW_MIN: u32 = 10;
 /// Beacons waiting for this node's backbone driver, at most.
 const BEACONS_FOR_DRIVER: usize = 64;
-const FRAG_TTL_MS: u64 = 30_000;
+/// A partial frame is dropped once no piece of it has come for this long, or for 16
+/// pieces' airtime on a slow link if that is longer (issue 65).
+const FRAG_TTL_MS: u64 = 60_000;
+/// A receiver reports the pieces it holds of a frame for it once no piece has come for
+/// this long, plus three pieces' airtime on a radio link (the last may be the one lost).
+const FRAG_IDLE_MS: u64 = 2_000;
 const UNKNOWN_TOMBSTONE_MS: u64 = 7 * 24 * 3_600_000;
 /// Most regions with exits (from the backbone driver's catalog).
 const EXITS: usize = 64;
@@ -504,6 +509,9 @@ struct Flight {
     /// does not time out, for up to [`UNSENT_MAX_MS`].
     queued_ms: u64,
     sent: bool,
+    /// When the bundle went in pieces: their message number and the pieces, so that
+    /// only those the receiver lacks are sent again (issue 65).
+    frag: Option<(u32, Vec<Vec<u8>>)>,
     admit: Box<MessageRecord>,
 }
 
@@ -617,6 +625,13 @@ struct Counters {
     hellos_delayed: u64,
     /// Stations left heard-only after unanswered hellos.
     hellos_unanswered: u64,
+    /// Reports of missing pieces sent, as the receiver of a fragmented frame.
+    piece_reports_sent: u64,
+    /// Pieces sent again because a receiver reported them missing.
+    pieces_resent: u64,
+    /// Bundles held back on a contact because they cannot be cut into few enough
+    /// pieces for the link.
+    too_large_for_link: u64,
     /// Bundles a peer refused (rejected, expired, invalid), not offered to it again
     /// during that contact.
     bundles_refused_by_peer: u64,
@@ -688,6 +703,11 @@ pub struct Router {
     frag_msg: u32,
     /// Estimated airtime of the last frame [`Router::send`] queued, ms (0 off radio).
     last_air_ms: u64,
+    /// The message number and pieces of the last frame [`Router::send`] cut into
+    /// pieces for one peer, kept for selective repeat (issue 65).
+    last_frag: Option<(u32, Vec<Vec<u8>>)>,
+    /// The last frame [`Router::send`] refused was too large for the link.
+    too_large: bool,
     started_ms: u64,
     last_gc_ms: u64,
     /// Stations to greet on a shared radio channel once a random delay has passed:
@@ -985,6 +1005,8 @@ impl Router {
             now_ms: 0,
             frag_msg: 0,
             last_air_ms: 0,
+            last_frag: None,
+            too_large: false,
             started_ms: now,
             last_gc_ms: now,
             pending_hellos: BTreeMap::new(),
@@ -1419,6 +1441,8 @@ impl Router {
         out: &mut Vec<Action>,
     ) -> bool {
         self.last_air_ms = 0;
+        self.last_frag = None;
+        self.too_large = false;
         let Some(info) = self.links.get_mut(link) else {
             return false;
         };
@@ -1474,8 +1498,33 @@ impl Router {
         let pieces = frame.encode_for(info.mtu, self.frag_msg, enc);
         if pieces.is_empty() {
             tracing::warn!(%link, mtu = info.mtu, "frame too large for the link");
+            self.too_large = true;
             return false;
         }
+        if pieces.len() > 1 && to != EVERYONE {
+            self.last_frag = Some((self.frag_msg, pieces.clone()));
+        }
+        self.queue_pieces(link, to, kind, pieces, admit, class, key, is_ident, out);
+        true
+    }
+
+    /// Queue the encoded pieces of one frame on `link`, with the bookkeeping of a send.
+    #[allow(clippy::too_many_arguments)]
+    fn queue_pieces(
+        &mut self,
+        link: &LinkId,
+        to: [u8; 16],
+        kind: &'static str,
+        pieces: Vec<Vec<u8>>,
+        admit: Option<MessageRecord>,
+        class: TxClass,
+        key: Option<u64>,
+        is_ident: bool,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(carrier) = self.links.get(link).map(|l| l.carrier) else {
+            return;
+        };
         let admit = admit.map(Box::new);
         if !is_ident {
             if let Some(info) = self.links.get_mut(link) {
@@ -1512,7 +1561,6 @@ impl Router {
             class,
             key,
         });
-        true
     }
 
     fn ident(&mut self, link: &LinkId, now: u64, out: &mut Vec<Action>) {
@@ -2017,10 +2065,22 @@ impl Router {
                 count,
                 piece,
             } => {
+                let to_me = f.to == self.me.0;
                 let whole = self
                     .links
                     .get_mut(link)
-                    .and_then(|l| l.reasm.add(f.from, msg, index, count, piece, now));
+                    .and_then(|l| l.reasm.add(f.from, msg, index, count, piece, to_me, now));
+                if whole.is_none() && index + 1 == count {
+                    // The last piece came and others did not: say which we hold, so
+                    // only the rest is sent again (issue 65).
+                    let have = self
+                        .links
+                        .get_mut(link)
+                        .and_then(|l| l.reasm.report(f.from, msg));
+                    if let Some(have) = have {
+                        self.send_piece_report(link, f.from, msg, have, out);
+                    }
+                }
                 if let Some(whole) = whole {
                     // Count the joined frame's bytes once, as the pieces already were.
                     self.stats.frames_in -= 1;
@@ -2063,6 +2123,17 @@ impl Router {
                 );
             }
             Body::Bundle(b) => self.on_bundle(peer, carrier, link, *b, now, out),
+            Body::Ack {
+                src,
+                seq,
+                status: AckStatus::Pieces,
+                have,
+                ..
+            } => {
+                if let Some(have) = have {
+                    self.on_piece_report(peer, carrier, src, seq, &have, now, out);
+                }
+            }
             Body::Ack {
                 src, seq, status, ..
             } => {
@@ -2835,12 +2906,22 @@ impl Router {
             }
         }
         self.broadcast_hellos(now, out);
+        let mut pending_reports = Vec::new();
         let links: Vec<_> = self.links.keys().cloned().collect();
         for id in links {
             let Some(l) = self.links.get_mut(&id) else {
                 continue;
             };
-            l.reasm.expire(now, FRAG_TTL_MS);
+            let piece_ms = if l.bitrate_bps > 0 && crate::radiolog::is_radio(l.carrier) {
+                airtime_ms(l.mtu, l.bitrate_bps)
+            } else {
+                0
+            };
+            l.reasm.expire(now, FRAG_TTL_MS.max(16 * piece_ms));
+            let reports = l.reasm.idle_reports(now, FRAG_IDLE_MS + 3 * piece_ms);
+            for (from, msg, have) in reports {
+                pending_reports.push((id.clone(), from, msg, have));
+            }
             let silent_here = l
                 .hello_every_ms
                 .map_or(silent_ms, |every| (every * 5 / 4) * 3 + 10_000);
@@ -2874,6 +2955,9 @@ impl Router {
                     self.ident(&id, now, out);
                 }
             }
+        }
+        for (link, from, msg, have) in pending_reports {
+            self.send_piece_report(&link, from, msg, have, out);
         }
         if now.saturating_sub(self.last_gc_ms) >= GC_MS {
             self.last_gc_ms = now;
@@ -3274,6 +3358,84 @@ impl Router {
         self.engine.tx_done(key.0, key.1, false, ts(now));
     }
 
+    /// Tell the sender of a fragmented frame which pieces we hold (issue 65).
+    fn send_piece_report(
+        &mut self,
+        link: &LinkId,
+        to: [u8; 16],
+        msg: u32,
+        have: Vec<u8>,
+        out: &mut Vec<Action>,
+    ) {
+        let body = Body::Ack {
+            src: to,
+            seq: msg,
+            status: AckStatus::Pieces,
+            have: Some(have),
+            sig: None,
+        };
+        if self.send(link, to, body, None, out) {
+            self.stats.piece_reports_sent += 1;
+        }
+    }
+
+    /// A receiver says which pieces of our fragmented frame `msg` it holds: send the
+    /// others again, once the frame has left our queue (before that, they are still on
+    /// their way).
+    #[allow(clippy::too_many_arguments)]
+    fn on_piece_report(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        about: [u8; 16],
+        msg: u32,
+        have: &[u8],
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        if about != self.me.0 {
+            return;
+        }
+        let key = (peer, carrier);
+        let Some(c) = self.contacts.get(&key) else {
+            return;
+        };
+        let link = c.link.clone();
+        let Some(f) = c.flight.as_ref().filter(|f| f.sent) else {
+            return;
+        };
+        let Some(pieces) = f.frag.as_ref().filter(|(m, _)| *m == msg).map(|(_, p)| p) else {
+            return;
+        };
+        let missing: Vec<Vec<u8>> = crate::wire::missing_pieces(have, pieces.len())
+            .into_iter()
+            .filter_map(|i| pieces.get(i).cloned())
+            .collect();
+        if missing.is_empty() || self.links.get(&link).is_some_and(|l| l.slots.is_some()) {
+            return;
+        }
+        let (class, tx) = tx_class_key(peer.0, &Body::Bundle(f.wire.clone()));
+        let admit = (*f.admit).clone();
+        let n = missing.len() as u64;
+        self.queue_pieces(
+            &link,
+            peer.0,
+            "bundle",
+            missing,
+            Some(admit),
+            class,
+            tx,
+            false,
+            out,
+        );
+        self.stats.pieces_resent += n;
+        if let Some(fl) = self.contacts.get_mut(&key).and_then(|c| c.flight.as_mut()) {
+            // The ack is awaited again once these have gone.
+            fl.sent = false;
+            fl.queued_ms = now;
+        }
+    }
+
     /// No ack before the deadline: send the bundle again in the same flight, or give
     /// the flight up after [`FLIGHT_SENDS`] sends and pause the contact.
     fn flight_timed_out(&mut self, key: (NodeId, CarrierClass), now: u64, out: &mut Vec<Action>) {
@@ -3288,6 +3450,34 @@ impl Router {
         let Some(f) = c.flight.clone() else {
             return;
         };
+        let slotted = self.links.get(&link).is_some_and(|l| l.slots.is_some());
+        if f.sends < FLIGHT_SENDS && !slotted {
+            if let Some((_, pieces)) = &f.frag {
+                // The same pieces under the same message number, so that the receiver
+                // joins them with any it already holds (issue 65).
+                let (class, tx) = tx_class_key(key.0 .0, &Body::Bundle(f.wire.clone()));
+                self.queue_pieces(
+                    &link,
+                    key.0 .0,
+                    "bundle",
+                    pieces.clone(),
+                    Some((*f.admit).clone()),
+                    class,
+                    tx,
+                    false,
+                    out,
+                );
+                self.stats.bundle_resends += 1;
+                let deadline_ms = self.ack_deadline(&link, f.sends + 1, now);
+                if let Some(fl) = self.contacts.get_mut(&key).and_then(|c| c.flight.as_mut()) {
+                    fl.sends += 1;
+                    fl.deadline_ms = deadline_ms;
+                    fl.queued_ms = now;
+                    fl.sent = false;
+                }
+                return;
+            }
+        }
         if f.sends < FLIGHT_SENDS
             && self.send(
                 &link,
@@ -3300,12 +3490,14 @@ impl Router {
             self.stats.bundle_resends += 1;
             let deadline_ms = self.ack_deadline(&link, f.sends + 1, now);
             let air_ms = self.last_air_ms;
+            let frag = self.last_frag.take();
             if let Some(fl) = self.contacts.get_mut(&key).and_then(|c| c.flight.as_mut()) {
                 fl.sends += 1;
                 fl.deadline_ms = deadline_ms;
                 fl.air_ms = air_ms;
                 fl.queued_ms = now;
                 fl.sent = false;
+                fl.frag = frag;
             }
             return;
         }
@@ -3416,9 +3608,17 @@ impl Router {
                         air_ms: self.last_air_ms,
                         queued_ms: now,
                         sent: false,
+                        frag: self.last_frag.take(),
                         admit: Box::new(admit),
                     });
                 }
+            } else if self.too_large {
+                // It can never go on this link: hold it back for the rest of the
+                // contact, not offer it again every few seconds (issue 65).
+                self.engine.tx_done(key.0, key.1, false, ts(now));
+                self.engine
+                    .defer(key.0, key.1, id, dtn_core::Failure::Refused, ts(now));
+                self.stats.too_large_for_link += 1;
             } else {
                 self.engine.tx_done(key.0, key.1, false, ts(now));
                 if let Some(c) = self.contacts.get_mut(&key) {

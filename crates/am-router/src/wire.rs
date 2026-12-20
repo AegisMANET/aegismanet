@@ -231,6 +231,11 @@ pub enum AckStatus {
     /// Version 3: the bundle left out its originator's key and the receiver does not
     /// hold it; send it again with the key.
     UnknownKey,
+    /// Version 3, not a receipt for a bundle: a report on a fragmented frame that has
+    /// not arrived whole (selective repeat, issue 65). `src` is the frame's sender,
+    /// `seq` its message number, and `have` the pieces held; the sender sends the
+    /// others again.
+    Pieces,
 }
 
 impl AckStatus {
@@ -248,6 +253,7 @@ impl AckStatus {
             Self::Expired => 3,
             Self::Invalid => 4,
             Self::UnknownKey => 5,
+            Self::Pieces => 6,
         }
     }
 
@@ -259,6 +265,7 @@ impl AckStatus {
             3 => Self::Expired,
             4 => Self::Invalid,
             5 => Self::UnknownKey,
+            6 => Self::Pieces,
             _ => return None,
         })
     }
@@ -1520,7 +1527,8 @@ impl Frame {
     }
 }
 
-/// Joins `Frag` pieces, per sender. Partial frames are dropped after `ttl_ms`.
+/// Joins `Frag` pieces, per sender. A partial frame is dropped once no piece of it has
+/// come for the time-to-live; each piece restarts it (issue 65).
 #[derive(Debug, Default)]
 pub struct Reassembly {
     partial: std::collections::HashMap<([u8; 16], u32), Partial>,
@@ -1529,7 +1537,32 @@ pub struct Reassembly {
 #[derive(Debug)]
 struct Partial {
     pieces: Vec<Option<Vec<u8>>>,
-    first_ms: u64,
+    last_ms: u64,
+    /// Addressed to this node (not to everyone), so a gap report may be sent.
+    to_me: bool,
+    /// A gap report went since the last piece came.
+    reported: bool,
+}
+
+impl Partial {
+    /// One bit per piece held, lowest index in the lowest bit of the first byte.
+    fn have(&self) -> Vec<u8> {
+        let mut b = vec![0u8; self.pieces.len().div_ceil(8)];
+        for (i, p) in self.pieces.iter().enumerate() {
+            if p.is_some() {
+                b[i / 8] |= 1 << (i % 8);
+            }
+        }
+        b
+    }
+}
+
+/// The piece indices of a frame of `count` pieces that a `have` bitmap lacks.
+#[must_use]
+pub fn missing_pieces(have: &[u8], count: usize) -> Vec<usize> {
+    (0..count)
+        .filter(|&i| have.get(i / 8).is_none_or(|b| b & (1 << (i % 8)) == 0))
+        .collect()
 }
 
 /// Most partial frames held at once (from all senders on a link).
@@ -1537,6 +1570,7 @@ const MAX_PARTIAL: usize = 64;
 
 impl Reassembly {
     /// Add a piece; returns the whole frame's bytes when the last piece arrives.
+    #[allow(clippy::too_many_arguments)]
     pub fn add(
         &mut self,
         from: [u8; 16],
@@ -1544,26 +1578,31 @@ impl Reassembly {
         index: u16,
         count: u16,
         piece: Vec<u8>,
+        to_me: bool,
         now_ms: u64,
     ) -> Option<Vec<u8>> {
         if self.partial.len() >= MAX_PARTIAL && !self.partial.contains_key(&(from, msg)) {
-            // Drop the oldest partial frame.
+            // Drop the partial frame heard from longest ago.
             let oldest = self
                 .partial
                 .iter()
-                .min_by_key(|(_, p)| p.first_ms)
+                .min_by_key(|(_, p)| p.last_ms)
                 .map(|(k, _)| *k)?;
             self.partial.remove(&oldest);
         }
         let p = self.partial.entry((from, msg)).or_insert_with(|| Partial {
             pieces: vec![None; count as usize],
-            first_ms: now_ms,
+            last_ms: now_ms,
+            to_me,
+            reported: false,
         });
         if p.pieces.len() != count as usize {
             self.partial.remove(&(from, msg));
             return None;
         }
         p.pieces[index as usize] = Some(piece);
+        p.last_ms = now_ms;
+        p.reported = false;
         if p.pieces.iter().all(Option::is_some) {
             let p = self.partial.remove(&(from, msg))?;
             return Some(p.pieces.into_iter().flatten().flatten().collect());
@@ -1571,10 +1610,32 @@ impl Reassembly {
         None
     }
 
-    /// Forget partial frames older than `ttl_ms`.
+    /// The pieces held of a partial frame addressed to this node, for a gap report
+    /// once its last piece has come and others are missing. Marks it reported.
+    pub fn report(&mut self, from: [u8; 16], msg: u32) -> Option<Vec<u8>> {
+        let p = self.partial.get_mut(&(from, msg)).filter(|p| p.to_me)?;
+        p.reported = true;
+        Some(p.have())
+    }
+
+    /// Gap reports for partial frames addressed to this node that no piece has come
+    /// for in `idle_ms` (the last piece may be the one lost), once per quiet spell:
+    /// (sender, message number, pieces held).
+    pub fn idle_reports(&mut self, now_ms: u64, idle_ms: u64) -> Vec<([u8; 16], u32, Vec<u8>)> {
+        self.partial
+            .iter_mut()
+            .filter(|(_, p)| p.to_me && !p.reported && now_ms.saturating_sub(p.last_ms) >= idle_ms)
+            .map(|(&(from, msg), p)| {
+                p.reported = true;
+                (from, msg, p.have())
+            })
+            .collect()
+    }
+
+    /// Forget partial frames that no piece has come for in `ttl_ms`.
     pub fn expire(&mut self, now_ms: u64, ttl_ms: u64) {
         self.partial
-            .retain(|_, p| now_ms.saturating_sub(p.first_ms) < ttl_ms);
+            .retain(|_, p| now_ms.saturating_sub(p.last_ms) < ttl_ms);
     }
 }
 
@@ -1800,7 +1861,7 @@ mod tests {
             else {
                 panic!("not a fragment");
             };
-            out = r.add(from, msg, index, count, piece, 0);
+            out = r.add(from, msg, index, count, piece, true, 0);
         }
         assert_eq!(Frame::decode(&out.unwrap()), Some(f));
     }
@@ -2128,5 +2189,48 @@ mod tests {
         );
         assert_eq!(hexs(&e[..head.len() / 2]), head);
         assert_eq!(hexs(&e[head.len() / 2 + SIGNATURE_LEN..]), "022000");
+    }
+
+    #[test]
+    fn a_partial_frame_reports_its_gaps_and_lives_while_pieces_come() {
+        let mut r = Reassembly::default();
+        let from = [9; 16];
+        assert!(r.add(from, 5, 0, 4, vec![0], true, 0).is_none());
+        assert!(r.add(from, 5, 3, 4, vec![3], true, 25_000).is_none());
+        // Each piece restarts the time-to-live.
+        r.expire(50_000, 30_000);
+        let have = r.report(from, 5).unwrap();
+        assert_eq!(have, [0b1001]);
+        assert_eq!(missing_pieces(&have, 4), [1, 2]);
+        // Reported once per quiet spell.
+        assert!(r.idle_reports(60_000, 5_000).is_empty());
+        assert!(r.add(from, 5, 1, 4, vec![1], true, 61_000).is_none());
+        let idle = r.idle_reports(70_000, 5_000);
+        assert_eq!(idle, [(from, 5, vec![0b1011])]);
+        assert_eq!(
+            r.add(from, 5, 2, 4, vec![2], true, 71_000),
+            Some(vec![0, 1, 2, 3])
+        );
+        // A frame to everyone is never reported.
+        assert!(r.add(from, 6, 0, 2, vec![0], false, 0).is_none());
+        assert!(r.report(from, 6).is_none());
+        assert!(r.idle_reports(100_000, 5_000).is_empty());
+    }
+
+    #[test]
+    fn a_pieces_report_round_trips() {
+        let f = Frame {
+            from: [1; 16],
+            to: [2; 16],
+            body: Body::Ack {
+                src: [2; 16],
+                seq: 77,
+                status: AckStatus::Pieces,
+                have: Some(vec![0b1011, 0x01]),
+                sig: None,
+            },
+        };
+        let b = f.encode_with(Enc::default());
+        assert_eq!(Frame::decode(&b), Some(f));
     }
 }
