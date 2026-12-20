@@ -6,6 +6,11 @@
 //! paced radio driver takes the next frame only when its modem is nearly done with the
 //! last, so frames wait here, in priority order, and not in the modem.
 //!
+//! Where the band limits the duty cycle, the queue also meters airtime over the
+//! regulatory window (an hour) and holds frames back once the budget is spent (issue
+//! 62). Acks and SOS traffic may use all of it; control frames 90 %, everything else
+//! 80 %, so that bulk traffic can never take the airtime an SOS needs.
+//!
 //! A unit is one or more frames that go out together, such as the pieces of one
 //! fragmented frame: it is queued whole or refused whole, and once its first piece has
 //! gone, nothing of its own class or lower goes out before its last. Only a more
@@ -74,6 +79,73 @@ pub const BULK_AIR_MS: u64 = 30_000;
 pub const CONTROL_AIR_MS: u64 = 60_000;
 /// Key-up and framing allowance per frame in the airtime estimate, ms.
 pub const FRAME_OVERHEAD_MS: u64 = 300;
+/// The window a duty-cycle limit is measured over, ms (ETSI EN 300 220: one hour).
+pub const DUTY_WINDOW_MS: u64 = 3_600_000;
+/// Airtime is counted in buckets of this many ms.
+const DUTY_BUCKET_MS: u64 = 60_000;
+/// Bit rate assumed for metering a duty-cycle-limited link whose rate is unknown.
+const DUTY_FALLBACK_BPS: u64 = 1200;
+
+/// Estimated airtime of `frames` frames of `bytes` in all, ms, as the duty-cycle
+/// meter counts it (an unknown bit rate is taken as 1200 bit/s).
+#[must_use]
+pub fn metered_air_ms(bitrate_bps: Option<u64>, bytes: usize, frames: usize) -> u64 {
+    let bps = bitrate_bps.filter(|b| *b > 0).unwrap_or(DUTY_FALLBACK_BPS);
+    bytes as u64 * 8 * 1000 / bps + frames as u64 * FRAME_OVERHEAD_MS
+}
+
+/// Airtime spent on one link over the last [`DUTY_WINDOW_MS`].
+#[derive(Debug, Clone, Default)]
+pub struct DutyMeter {
+    /// (bucket start, airtime in it), oldest first.
+    buckets: VecDeque<(u64, u64)>,
+}
+
+impl DutyMeter {
+    fn expire(&mut self, now_ms: u64) {
+        // A bucket counts until the window has passed its end, so that no frame is
+        // forgotten early.
+        while self
+            .buckets
+            .front()
+            .is_some_and(|(start, _)| start + DUTY_BUCKET_MS + DUTY_WINDOW_MS <= now_ms)
+        {
+            self.buckets.pop_front();
+        }
+    }
+
+    /// Airtime spent in the window, ms.
+    pub fn used(&mut self, now_ms: u64) -> u64 {
+        self.expire(now_ms);
+        self.buckets.iter().map(|(_, a)| a).sum()
+    }
+
+    fn charge(&mut self, now_ms: u64, air_ms: u64) {
+        let start = now_ms - now_ms % DUTY_BUCKET_MS;
+        match self.buckets.back_mut() {
+            Some((s, a)) if *s == start => *a += air_ms,
+            _ => self.buckets.push_back((start, air_ms)),
+        }
+    }
+
+    /// When the oldest airtime still counted stops counting, ms.
+    fn frees_at(&self) -> Option<u64> {
+        self.buckets
+            .front()
+            .map(|(start, _)| start + DUTY_BUCKET_MS + DUTY_WINDOW_MS)
+    }
+}
+
+impl TxClass {
+    /// The share of the duty-cycle budget this class may use, permille.
+    const fn duty_share_permille(self) -> u64 {
+        match self {
+            Self::Urgent => 1000,
+            Self::Control => 900,
+            Self::Priority | Self::Bulk => 800,
+        }
+    }
+}
 
 /// One or more frames that go out together.
 #[derive(Debug, Clone)]
@@ -153,6 +225,14 @@ pub struct QueueView {
     pub dropped_stale: u64,
     /// Units handed to the driver.
     pub sent: u64,
+    /// Duty-cycle limit in force, permille (1000: none).
+    pub duty_permille: u16,
+    /// Airtime spent in the last hour, ms (counted only under a duty-cycle limit).
+    pub air_used_ms: u64,
+    /// Airtime allowed per hour, ms (0: no limit).
+    pub air_budget_ms: u64,
+    /// Frames are waiting for airtime budget; it next frees at this time, ms.
+    pub budget_frees_ms: Option<u64>,
 }
 
 /// A link's transmit queue.
@@ -167,6 +247,10 @@ pub struct TxQueue {
     refused: u64,
     dropped_stale: u64,
     sent: u64,
+    duty_permille: u16,
+    meter: DutyMeter,
+    /// The last pop found frames waiting but no budget for them.
+    starved: bool,
 }
 
 impl TxQueue {
@@ -182,7 +266,40 @@ impl TxQueue {
             refused: 0,
             dropped_stale: 0,
             sent: 0,
+            duty_permille: 1000,
+            meter: DutyMeter::default(),
+            starved: false,
         }
+    }
+
+    /// Set the duty-cycle limit, permille (1000 or more: none).
+    pub fn set_duty(&mut self, permille: u16) {
+        self.duty_permille = permille.min(1000);
+    }
+
+    /// Take the airtime meter, to keep it while the link is down.
+    pub fn take_meter(&mut self) -> DutyMeter {
+        std::mem::take(&mut self.meter)
+    }
+
+    /// Put back a meter kept while the link was down.
+    pub fn restore_meter(&mut self, m: DutyMeter) {
+        self.meter = m;
+    }
+
+    fn duty_limited(&self) -> bool {
+        self.duty_permille < 1000
+    }
+
+    /// Airtime allowed per window, ms, under a duty-cycle limit.
+    fn budget_ms(&self) -> Option<u64> {
+        self.duty_limited()
+            .then(|| u64::from(self.duty_permille) * DUTY_WINDOW_MS / 1000)
+    }
+
+    /// Estimated airtime for metering, ms.
+    fn metered_air_ms(&self, bytes: usize, frames: usize) -> u64 {
+        metered_air_ms(self.bitrate_bps, bytes, frames)
     }
 
     /// Estimated airtime of `bytes` in `frames` frames, ms (0 if the bit rate is
@@ -217,7 +334,7 @@ impl TxQueue {
                 }
             }
         }
-        let view = self.view();
+        let view = self.view(0);
         let (air_limit, byte_limit) = match unit.class {
             TxClass::Urgent => (None, self.limits.urgent_bytes),
             TxClass::Control => (self.limits.control_air_ms, self.limits.bytes),
@@ -255,26 +372,55 @@ impl TxQueue {
         self.tunes.push_back((self.seq, slot));
     }
 
-    /// The next thing for the driver: the next piece of the most urgent unit (oldest
-    /// first within a class, a part-sent one before any other) that may go before the
-    /// next retune, else that retune.
-    pub fn pop(&mut self) -> Option<TxNext> {
+    /// The next thing for the driver at `now_ms`: the next piece of the most urgent
+    /// unit (oldest first within a class, a part-sent one before any other) that may go
+    /// before the next retune and that the duty-cycle budget allows, else that retune.
+    /// A unit is checked against the budget whole, before its first piece.
+    pub fn pop(&mut self, now_ms: u64) -> Option<TxNext> {
         let barrier = self.tunes.front().map(|&(seq, _)| seq);
-        for lane in &mut self.lanes {
+        let budget = self.budget_ms();
+        let used = if budget.is_some() {
+            self.meter.used(now_ms)
+        } else {
+            0
+        };
+        let mut starved = false;
+        for li in 0..self.lanes.len() {
+            let lane = &self.lanes[li];
             let started = lane.iter().position(|u| u.next > 0);
-            let i = started.or_else(|| match barrier {
-                Some(b) => lane.iter().position(|u| u.seq <= b),
-                None => (!lane.is_empty()).then_some(0),
+            // Otherwise the oldest unit allowed before the next retune that the budget
+            // has room for (a smaller one may pass a larger one that must wait).
+            let i = started.or_else(|| {
+                lane.iter().position(|u| {
+                    if barrier.is_some_and(|b| u.seq > b) {
+                        return false;
+                    }
+                    let Some(b) = budget else { return true };
+                    let need = self.metered_air_ms(u.bytes(), u.left());
+                    let fits = used + need <= b * u.class.duty_share_permille() / 1000;
+                    starved |= !fits;
+                    fits
+                })
             });
             let Some(i) = i else { continue };
-            let u = &mut lane[i];
+            let air = if budget.is_some() {
+                let u = &self.lanes[li][i];
+                self.metered_air_ms(u.frames[u.next].len(), 1)
+            } else {
+                0
+            };
+            let u = &mut self.lanes[li][i];
             let frame = std::mem::take(&mut u.frames[u.next]);
             u.next += 1;
             let (last, key, class) = (u.next == u.frames.len(), u.key, u.class);
             if last {
-                lane.remove(i);
+                self.lanes[li].remove(i);
                 self.sent += 1;
             }
+            if budget.is_some() {
+                self.meter.charge(now_ms, air);
+            }
+            self.starved = false;
             return Some(TxNext::Frame {
                 frame,
                 last,
@@ -282,12 +428,28 @@ impl TxQueue {
                 class,
             });
         }
+        self.starved = starved;
+        if starved {
+            // A retune behind frames still waiting for budget waits too.
+            return None;
+        }
         self.tunes.pop_front().map(|(_, slot)| TxNext::Tune(slot))
     }
 
-    /// What is waiting.
+    /// When frames that are waiting for duty-cycle budget may next go, ms (`None`
+    /// when nothing waits for budget).
     #[must_use]
-    pub fn view(&self) -> QueueView {
+    pub fn budget_frees_ms(&self) -> Option<u64> {
+        if self.starved {
+            self.meter.frees_at()
+        } else {
+            None
+        }
+    }
+
+    /// What is waiting, at `now_ms`.
+    #[must_use]
+    pub fn view(&self, now_ms: u64) -> QueueView {
         let units = self.lanes.iter().map(VecDeque::len).sum();
         let frames = self.lanes.iter().flatten().map(TxUnit::left).sum();
         let bytes = self.lanes.iter().flatten().map(TxUnit::bytes).sum();
@@ -298,6 +460,7 @@ impl TxQueue {
             .map(|u| u.queued_ms)
             .min()
             .unwrap_or(0);
+        let mut meter = self.meter.clone();
         QueueView {
             units,
             frames,
@@ -307,6 +470,10 @@ impl TxQueue {
             refused: self.refused,
             dropped_stale: self.dropped_stale,
             sent: self.sent,
+            duty_permille: self.duty_permille,
+            air_used_ms: meter.used(now_ms),
+            air_budget_ms: self.budget_ms().unwrap_or(0),
+            budget_frees_ms: self.budget_frees_ms(),
         }
     }
 }
@@ -321,7 +488,7 @@ mod tests {
 
     fn tags(q: &mut TxQueue) -> Vec<String> {
         let mut out = Vec::new();
-        while let Some(n) = q.pop() {
+        while let Some(n) = q.pop(0) {
             out.push(match n {
                 TxNext::Frame { frame, .. } => frame[0].to_string(),
                 TxNext::Tune(s) => format!("tune{s}"),
@@ -340,12 +507,12 @@ mod tests {
             0,
         ))
         .unwrap();
-        assert!(matches!(q.pop(), Some(TxNext::Frame { last: false, .. })));
+        assert!(matches!(q.pop(0), Some(TxNext::Frame { last: false, .. })));
         q.push(unit(7, TxClass::Bulk, None)).unwrap();
         q.push(unit(8, TxClass::Urgent, None)).unwrap();
-        assert_eq!(q.view().frames, 4);
+        assert_eq!(q.view(0).frames, 4);
         assert_eq!(tags(&mut q), ["8", "2", "3", "7"]);
-        assert_eq!(q.view().sent, 3);
+        assert_eq!(q.view(0).sent, 3);
     }
 
     #[test]
@@ -365,9 +532,9 @@ mod tests {
         q.push(unit(1, TxClass::Control, Some(7))).unwrap();
         q.push(unit(2, TxClass::Control, None)).unwrap();
         q.push(unit(3, TxClass::Control, Some(7))).unwrap();
-        assert_eq!(q.view().units, 2);
+        assert_eq!(q.view(0).units, 2);
         assert_eq!(tags(&mut q), ["3", "2"]);
-        assert_eq!(q.view().dropped_stale, 1);
+        assert_eq!(q.view(0).dropped_stale, 1);
     }
 
     #[test]
@@ -402,16 +569,76 @@ mod tests {
             n += 1;
         }
         assert!((15..=18).contains(&n), "{n} bulk frames taken");
-        assert!(q.view().air_ms > BULK_AIR_MS);
+        assert!(q.view(0).air_ms > BULK_AIR_MS);
         assert!(q.push(big(TxClass::Urgent)).is_ok());
-        assert_eq!(q.view().refused, 1);
+        assert_eq!(q.view(0).refused, 1);
         // The ack still goes first.
         assert!(matches!(
-            q.pop(),
+            q.pop(0),
             Some(TxNext::Frame {
                 class: TxClass::Urgent,
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_duty_cycle_budget_holds_bulk_back_but_keeps_room_for_acks() {
+        // 1 % of an hour is 36 s of airtime; bulk may use 80 % of it, 28.8 s.
+        let mut q = TxQueue::new(Some(1200));
+        q.set_duty(10);
+        let t = 10 * DUTY_WINDOW_MS;
+        let frame = |c| TxUnit::new(vec![vec![0; 240]], c, None, t);
+        // About 1.9 s each: 15 fit in 28.8 s.
+        let mut n = 0;
+        for _ in 0..20 {
+            q.push(frame(TxClass::Bulk)).unwrap();
+            if q.pop(t).is_some() {
+                n += 1;
+            }
+        }
+        assert_eq!(n, 15);
+        let v = q.view(t);
+        assert_eq!(v.units, 5);
+        assert_eq!(v.air_budget_ms, 36_000);
+        assert!(v.air_used_ms > 28_000 && v.air_used_ms <= 28_800, "{v:?}");
+        let frees = v.budget_frees_ms.unwrap();
+        assert_eq!(frees, t + DUTY_WINDOW_MS + 60_000);
+        // An ack still goes, from the reserve.
+        q.push(TxUnit::new(vec![vec![0; 40]], TxClass::Urgent, None, t))
+            .unwrap();
+        assert!(matches!(
+            q.pop(t),
+            Some(TxNext::Frame {
+                class: TxClass::Urgent,
+                ..
+            })
+        ));
+        assert!(q.pop(t + 1000).is_none());
+        // Once the window has passed, the rest goes.
+        assert!(q.pop(frees).is_some());
+        // The meter survives the link going down and up.
+        let m = q.take_meter();
+        let mut q2 = TxQueue::new(Some(1200));
+        q2.set_duty(10);
+        q2.restore_meter(m);
+        assert!(q2.view(frees).air_used_ms > 0);
+    }
+
+    #[test]
+    fn a_unit_is_checked_against_the_budget_whole() {
+        let mut q = TxQueue::new(Some(1200));
+        q.set_duty(1); // 3.6 s an hour, 2.88 s for bulk.
+        q.push(TxUnit::new(
+            vec![vec![0; 240], vec![0; 240]],
+            TxClass::Bulk,
+            None,
+            0,
+        ))
+        .unwrap();
+        assert!(q.pop(0).is_none(), "two pieces need about 3.8 s");
+        q.push(TxUnit::new(vec![vec![0; 100]], TxClass::Bulk, None, 0))
+            .unwrap();
+        assert!(matches!(q.pop(0), Some(TxNext::Frame { last: true, .. })));
     }
 }

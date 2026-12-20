@@ -139,7 +139,12 @@ impl PolicyProvider for BaselinePolicy {
             allows_encrypted,
             allows_public_broadcast: rule.allows_public_broadcast,
             station_id_required: amateur,
-            duty_cycle_cap_permille: rule.duty_cycle_cap_permille,
+            // The tighter of the profile's rule and what the link reports for its band.
+            duty_cycle_cap_permille: caps
+                .duty_cycle_permille
+                .map_or(rule.duty_cycle_cap_permille, |d| {
+                    d.min(rule.duty_cycle_cap_permille)
+                }),
             reasons,
         }
     }
@@ -185,6 +190,7 @@ mod tests {
             attestation: Attestation::Declared,
             leaf: false,
             slots: 0,
+            duty_cycle_permille: None,
         }
     }
 

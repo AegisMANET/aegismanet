@@ -186,6 +186,32 @@ pub struct LinkCapabilities {
     /// the router's "Calling channel and working slots".
     #[serde(default)]
     pub slots: u8,
+    /// The most of any hour the link may spend transmitting, in permille, where the
+    /// band it is on sets a limit (see [`srd_duty_cycle_permille`]) or the driver's
+    /// configuration does. `None`: no limit known.
+    #[serde(default)]
+    pub duty_cycle_permille: Option<u16>,
+}
+
+/// The duty-cycle limit, in permille, of a licence-free transmitter on `hz` in the
+/// 863-870 MHz short-range-device band, by the sub-bands of CEPT ERC Recommendation
+/// 70-03 Annex 1 for non-specific devices without listen-before-talk: 1 % in 865-868.6
+/// and 869.7-870 MHz, 10 % in 869.4-869.65 MHz, 0.1 % elsewhere in the band. `None`
+/// outside 863-870 MHz, where this table says nothing. The power limit of each
+/// sub-band is not checked here.
+#[must_use]
+pub fn srd_duty_cycle_permille(hz: u64) -> Option<u16> {
+    const MHZ: u64 = 1_000_000;
+    const KHZ: u64 = 1_000;
+    if !(863 * MHZ..=870 * MHZ).contains(&hz) {
+        return None;
+    }
+    Some(match hz {
+        h if (865 * MHZ..868 * MHZ + 600 * KHZ).contains(&h) => 10,
+        h if (869 * MHZ + 400 * KHZ..=869 * MHZ + 650 * KHZ).contains(&h) => 100,
+        h if (869 * MHZ + 700 * KHZ..=870 * MHZ).contains(&h) => 10,
+        _ => 1,
+    })
 }
 
 impl LinkCapabilities {
@@ -205,6 +231,24 @@ impl LinkCapabilities {
             attestation: Attestation::Reported,
             leaf: false,
             slots: 0,
+            duty_cycle_permille: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::srd_duty_cycle_permille;
+
+    #[test]
+    fn the_868_band_has_its_sub_band_limits() {
+        assert_eq!(srd_duty_cycle_permille(869_525_000), Some(100));
+        assert_eq!(srd_duty_cycle_permille(868_100_000), Some(10));
+        assert_eq!(srd_duty_cycle_permille(867_500_000), Some(10));
+        assert_eq!(srd_duty_cycle_permille(869_000_000), Some(1));
+        assert_eq!(srd_duty_cycle_permille(864_000_000), Some(1));
+        assert_eq!(srd_duty_cycle_permille(869_850_000), Some(10));
+        assert_eq!(srd_duty_cycle_permille(915_000_000), None);
+        assert_eq!(srd_duty_cycle_permille(433_775_000), None);
     }
 }

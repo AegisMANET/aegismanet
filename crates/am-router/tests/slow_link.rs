@@ -53,7 +53,7 @@ struct OnAir {
     behind: usize,
 }
 
-async fn node(tnc_port: u16) -> Node {
+async fn node(tnc_port: u16, extra: &str) -> Node {
     let mut cfg = NodeConfig::default();
     cfg.node.state_dir = std::env::temp_dir().join(format!(
         "am-slow-link-{}",
@@ -69,7 +69,7 @@ async fn node(tnc_port: u16) -> Node {
     };
     let config: toml::Table = toml::from_str(&format!(
         "profile = 'reference-node'\nmtu = {MTU}\nbitrate_bps = {BPS}\n\
-         link = {{ type = 'tcp', address = '127.0.0.1:{tnc_port}' }}\n"
+         link = {{ type = 'tcp', address = '127.0.0.1:{tnc_port}' }}\n{extra}"
     ))
     .unwrap();
     cfg.drivers.push(DriverConfig {
@@ -86,11 +86,16 @@ async fn node(tnc_port: u16) -> Node {
 
 /// Start `n` nodes on one simulated channel.
 async fn nodes(n: usize, loss: Loss) -> (Vec<Node>, Arc<Mutex<Vec<OnAir>>>) {
+    nodes_with(n, loss, "").await
+}
+
+/// Start `n` nodes on one simulated channel, with more `kiss` driver settings.
+async fn nodes_with(n: usize, loss: Loss, extra: &str) -> (Vec<Node>, Arc<Mutex<Vec<OnAir>>>) {
     let mut ns = Vec::new();
     let mut streams = Vec::new();
     for _ in 0..n {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        ns.push(node(l.local_addr().unwrap().port()).await);
+        ns.push(node(l.local_addr().unwrap().port(), extra).await);
         streams.push(l.accept().await.unwrap().0);
     }
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -498,6 +503,47 @@ async fn acks_go_between_the_pieces_of_a_long_message_and_the_tnc_stays_short() 
         assert!(q.sent > 0 && q.units == 0, "{q:?}");
     }
     drop(log);
+    for n in ns {
+        n.shutdown();
+    }
+}
+
+/// Issue 62: a duty-cycle limit is kept. At 5 permille (18 s of airtime an hour, 14.4 s
+/// of it for ordinary traffic) the first long message goes, the second waits for
+/// budget, and an SOS still goes from the share kept for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_duty_cycle_limit_holds_bulk_back_and_keeps_room_for_an_sos() {
+    let (ns, _log) = nodes_with(2, lossless(), "duty_cycle_permille = 5\n").await;
+    until("contacts", 60, || {
+        (open_contacts(&ns[0]) == 1 && open_contacts(&ns[1]) == 1).then_some(())
+    })
+    .await;
+    let u = Principal::user("u");
+    let first = ns[0].submit(&u, chat(&ns[1], 1000), None).unwrap();
+    until("first delivered", 60, || {
+        (ns[0].message(&first.id)?.state == Lifecycle::Delivered).then_some(())
+    })
+    .await;
+    ns[0].submit(&u, chat(&ns[1], 1001), None).unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut sos = chat(&ns[1], 60);
+    sos.class = MessageClass::Sos;
+    ns[0].submit(&u, sos, None).unwrap();
+    until("SOS delivered", 60, || received(&ns[1], 60).then_some(())).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(
+        !received(&ns[1], 1001),
+        "the second long message should wait for budget"
+    );
+    let q = ns[0].links()[0].queue;
+    assert_eq!(q.duty_permille, 5);
+    assert_eq!(q.air_budget_ms, 18_000);
+    assert!(q.air_used_ms <= q.air_budget_ms, "{q:?}");
+    assert!(q.air_used_ms > 10_000, "{q:?}");
+    let c = counters(&ns[0]);
+    assert!(c["held_for_airtime"].as_u64().unwrap() >= 1, "{c}");
+    let st = ns[0].forwarder_status();
+    assert_eq!(st["links"][0]["queue"]["air_budget_ms"], 18_000);
     for n in ns {
         n.shutdown();
     }
