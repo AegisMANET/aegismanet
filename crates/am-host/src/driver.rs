@@ -164,6 +164,14 @@ pub enum LinkEvent {
         /// Link quality and sender details, where the driver knows them.
         meta: FrameMeta,
     },
+    /// Made by the runtime, not a driver: a keyed unit left a link's transmit queue
+    /// and was handed to the driver.
+    Sent {
+        /// Link id.
+        id: LinkId,
+        /// The unit's key.
+        key: u64,
+    },
     /// A driver's status changed.
     Status {
         /// Driver instance name.

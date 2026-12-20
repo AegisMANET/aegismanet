@@ -131,6 +131,7 @@ use am_host::message::{
     Protection as HostProtection,
 };
 use am_host::profile::MeshMode as HostMode;
+use am_host::txq::TxClass;
 use am_host::{util, HostError, LinkId};
 use am_types::{CarrierClass, MeshMode, MessageClass, NodeId, Priority, Protection, Timestamp};
 use dtn_core::bloom::Summary;
@@ -299,6 +300,8 @@ struct LinkInfo {
     /// On radio links with a known bit rate: when the frames this router has handed
     /// to the driver should be off the air, by estimate.
     air_free_ms: u64,
+    /// The link's transmit queue, as the host last reported it.
+    queue: am_host::txq::QueueView,
 }
 
 /// Most short ids remembered per link.
@@ -426,6 +429,8 @@ struct Flight {
     delivery: bool,
     /// What went out, for a resend.
     wire: Box<WireBundle>,
+    /// Its estimated airtime, ms (0 off radio).
+    air_ms: u64,
     admit: Box<MessageRecord>,
 }
 
@@ -594,6 +599,8 @@ pub struct Router {
     /// Time of the input being handled, for frame bookkeeping.
     now_ms: u64,
     frag_msg: u32,
+    /// Estimated airtime of the last frame [`Router::send`] queued, ms (0 off radio).
+    last_air_ms: u64,
     started_ms: u64,
     last_gc_ms: u64,
     saved_seq: u32,
@@ -887,6 +894,7 @@ impl Router {
             radio: crate::radiolog::RadioLog::new(None),
             now_ms: 0,
             frag_msg: 0,
+            last_air_ms: 0,
             started_ms: now,
             last_gc_ms: now,
             saved_seq: 0,
@@ -1261,7 +1269,9 @@ impl Router {
             slots: None,
             shorts: BTreeMap::new(),
             air_free_ms: 0,
+            queue: l.queue,
         });
+        info.queue = l.queue;
         info.learn_short(self.me, 0);
         info.frequency_hz = single_frequency(&l.caps);
         let idle = crate::slots::idle_ms(l.caps.mtu, bitrate(&l.caps));
@@ -1293,6 +1303,7 @@ impl Router {
         admit: Option<MessageRecord>,
         out: &mut Vec<Action>,
     ) -> bool {
+        self.last_air_ms = 0;
         let Some(info) = self.links.get_mut(link) else {
             return false;
         };
@@ -1326,6 +1337,7 @@ impl Router {
         };
         let is_ident = matches!(body, Body::Ident { .. });
         let kind = body_kind(&body);
+        let (class, key) = tx_class_key(to, &body);
         let carrier = info.carrier;
         // Version 3: short ids where they are unambiguous on this link, and our key left
         // out of our own bundles to a peer that has it (a leaf link gets full frames).
@@ -1365,6 +1377,9 @@ impl Router {
                 .map(|p| airtime_ms(p.len(), info.bitrate_bps))
                 .sum();
             info.air_free_ms = info.air_free_ms.max(self.now_ms) + air;
+            self.last_air_ms = air;
+        } else {
+            self.last_air_ms = 0;
         }
         if crate::radiolog::is_radio(carrier) {
             let bytes = pieces.iter().map(Vec::len).sum();
@@ -1372,15 +1387,16 @@ impl Router {
             self.radio
                 .sent(self.now_ms, link, carrier, peer, kind, bytes);
         }
-        for p in pieces {
-            self.stats.frames_out += 1;
-            self.stats.bytes_out += p.len() as u64;
-            out.push(Action::Transmit {
-                link: link.clone(),
-                frame: p,
-                message: admit.clone(),
-            });
-        }
+        self.stats.frames_out += pieces.len() as u64;
+        self.stats.bytes_out += pieces.iter().map(|p| p.len() as u64).sum::<u64>();
+        // The pieces go out as one unit, so a frame is never half sent (issue 63).
+        out.push(Action::Transmit {
+            link: link.clone(),
+            frames: pieces,
+            message: admit,
+            class,
+            key,
+        });
         true
     }
 
@@ -2105,6 +2121,11 @@ impl Router {
         let Some(flight) = c.flight.take() else {
             return;
         };
+        // A resend still waiting in the link's queue is not needed any more.
+        out.push(Action::Withdraw {
+            link: c.link.clone(),
+            key: bundle_tx_key(peer.0, &flight.wire),
+        });
         let ok = status.taken();
         if ok && crate::radiolog::is_radio(key.1) {
             self.radio.confirmed(now, peer);
@@ -2824,6 +2845,39 @@ impl Router {
         (off_air + ack + allowance).max(floor)
     }
 
+    /// A bundle in flight left the link's queue just now: its ack is due no sooner than
+    /// its airtime, the ack's and the allowance from now (issue 63). Only ever moves the
+    /// deadline later, so a long wait in the queue does not count against the peer.
+    fn on_sent(&mut self, link: &LinkId, key: u64, now: u64) {
+        let Some(bitrate) = self
+            .links
+            .get(link)
+            .filter(|l| crate::radiolog::is_radio(l.carrier) && l.bitrate_bps > 0)
+            .map(|l| l.bitrate_bps)
+        else {
+            return;
+        };
+        let Some(f) = self.contacts.iter_mut().find_map(|((p, _), c)| {
+            (&c.link == link)
+                .then_some(())
+                .and(c.flight.as_mut())
+                .filter(|f| bundle_tx_key(p.0, &f.wire) == key)
+        }) else {
+            return;
+        };
+        // Another station's frame of at most the MTU may hold the channel before ours
+        // goes, and the peer may have up to two of its own frames committed to its
+        // driver and modem before it can send the ack.
+        let frame = self
+            .links
+            .get(link)
+            .map_or(0, |l| airtime_ms(l.mtu, bitrate));
+        let off_air = now + frame + f.air_ms;
+        let ack = 2 * frame + airtime_ms(ACK_AIR_BYTES as usize, bitrate);
+        let allowance = f.air_ms.max(2_000) << u32::from(f.sends.saturating_sub(1)).min(4);
+        f.deadline_ms = f.deadline_ms.max(off_air + ack + allowance);
+    }
+
     /// No ack before the deadline: send the bundle again in the same flight, or give
     /// the flight up after [`FLIGHT_SENDS`] sends and pause the contact.
     fn flight_timed_out(&mut self, key: (NodeId, CarrierClass), now: u64, out: &mut Vec<Action>) {
@@ -2849,12 +2903,19 @@ impl Router {
         {
             self.stats.bundle_resends += 1;
             let deadline_ms = self.ack_deadline(&link, f.sends + 1, now);
+            let air_ms = self.last_air_ms;
             if let Some(fl) = self.contacts.get_mut(&key).and_then(|c| c.flight.as_mut()) {
                 fl.sends += 1;
                 fl.deadline_ms = deadline_ms;
+                fl.air_ms = air_ms;
             }
             return;
         }
+        // A last copy still waiting in the link's queue is no use now.
+        out.push(Action::Withdraw {
+            link: link.clone(),
+            key: bundle_tx_key(key.0 .0, &f.wire),
+        });
         let Some(c) = self.contacts.get_mut(&key) else {
             return;
         };
@@ -2895,14 +2956,16 @@ impl Router {
             if c.hello_rcvd_ms.is_none() || c.flight.is_some() || (paused && c.failures == 0) {
                 continue;
             }
-            let tier = if paused {
-                Priority::Sos
-            } else {
-                Priority::Civilian
-            };
             let link = c.link.clone();
             let Some(l) = self.links.get(&link) else {
                 continue;
+            };
+            // A link whose queue is backed up takes only SOS bundles until it drains
+            // (issue 63): anything else would wait longer than its ack time-out.
+            let tier = if paused || backed_up(&l.queue) {
+                Priority::Sos
+            } else {
+                Priority::Civilian
             };
             // A backbone link carries bundles only between two serving gateways, and
             // then only what the policy sends to exits: never local traffic.
@@ -2948,6 +3011,7 @@ impl Router {
                         sends: 1,
                         delivery: offer.delivery,
                         wire,
+                        air_ms: self.last_air_ms,
                         admit: Box::new(admit),
                     });
                 }
@@ -3004,6 +3068,7 @@ impl Forwarder for Router {
             ForwarderInput::LinkDown(link) => self.link_down(link, now, &mut out),
             ForwarderInput::Tick => self.tick(now, &mut out),
             ForwarderInput::Refused { link, .. } => self.refused(link, now),
+            ForwarderInput::Sent { link, key } => self.on_sent(link, key, now),
             ForwarderInput::ProfileChanged => {}
         }
         self.pump(now, &mut out);
@@ -3299,6 +3364,62 @@ fn bitrate(caps: &am_host::caps::LinkCapabilities) -> u32 {
 }
 
 /// A frame's kind, for the radio log.
+/// Where a frame goes in the link's transmit queue, and the key under which a newer
+/// frame replaces it there (issue 63): acks and SOS bundles first, then small control
+/// frames, then responder bundles, then the rest. A resend of a bundle replaces a copy
+/// still queued; a newer hello or ident replaces an older one.
+fn tx_class_key(to: [u8; 16], body: &Body) -> (TxClass, Option<u64>) {
+    match body {
+        Body::Ack { .. } => (TxClass::Urgent, None),
+        Body::Bundle(b) => {
+            let class = match b.tier {
+                t if t == Priority::Sos as u8 => TxClass::Urgent,
+                t if t == Priority::Responder as u8 => TxClass::Priority,
+                _ => TxClass::Bulk,
+            };
+            (class, Some(bundle_tx_key(to, b)))
+        }
+        Body::Hello(h) => (
+            TxClass::Control,
+            Some(tx_key(b"hello", &to, &[u8::from(h.public.is_some())])),
+        ),
+        Body::Ident { .. } => (TxClass::Control, Some(tx_key(b"ident", &to, &[]))),
+        Body::Name(_) | Body::Qsy { .. } | Body::NeedKey { .. } | Body::Frag { .. } => {
+            (TxClass::Control, None)
+        }
+        Body::Beacon(_) | Body::Gateway(_) => (TxClass::Bulk, None),
+    }
+}
+
+/// Queued airtime past which a link takes only SOS bundles, ms.
+const BACKED_UP_AIR_MS: u64 = 10_000;
+/// Queued units past which a link without a known bit rate takes only SOS bundles.
+const BACKED_UP_UNITS: usize = 256;
+
+/// Whether a link's transmit queue is too long to offer it more ordinary bundles.
+const fn backed_up(q: &am_host::txq::QueueView) -> bool {
+    q.air_ms > BACKED_UP_AIR_MS || q.units > BACKED_UP_UNITS
+}
+
+/// The transmit-queue key of bundle `b` sent to `to`.
+fn bundle_tx_key(to: [u8; 16], b: &WireBundle) -> u64 {
+    tx_key(
+        b"bundle",
+        &to,
+        &[&b.public[..], &b.seq.to_be_bytes()].concat(),
+    )
+}
+
+/// FNV-1a over a tag, a station and some bytes.
+fn tx_key(tag: &[u8], to: &[u8; 16], extra: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in tag.iter().chain(to).chain(extra) {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 const fn body_kind(b: &Body) -> &'static str {
     match b {
         Body::Ident { .. } => "ident",

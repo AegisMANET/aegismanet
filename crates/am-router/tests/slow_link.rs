@@ -21,7 +21,9 @@ use tokio::net::TcpListener;
 const BPS: u64 = 1200;
 const MTU: usize = 240;
 const TXDELAY_MS: u64 = 300;
+const K_HELLO: u8 = 2;
 const K_ACK: u8 = 4;
+const K_FRAG: u8 = 5;
 
 /// What becomes of a frame after its airtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +49,8 @@ struct OnAir {
     from: usize,
     kind: u8,
     dropped: bool,
+    /// Frames still waiting in the sending TNC behind this one when it went on air.
+    behind: usize,
 }
 
 async fn node(tnc_port: u16) -> Node {
@@ -138,6 +142,7 @@ fn air(streams: Vec<tokio::net::TcpStream>, log: Arc<Mutex<Vec<OnAir>>>, loss: L
             let mut sent_of_kind = [0usize; 16];
             while let Some(f) = rx.recv().await {
                 let guard = channel.lock().await;
+                let behind = rx.len();
                 let air_ms = TXDELAY_MS + (f.len() as u64 + 2) * 8 * 1000 / BPS;
                 tokio::time::sleep(Duration::from_millis(air_ms)).await;
                 drop(guard);
@@ -149,6 +154,7 @@ fn air(streams: Vec<tokio::net::TcpStream>, log: Arc<Mutex<Vec<OnAir>>>, loss: L
                     from: i,
                     kind,
                     dropped: fate == Fate::Lost,
+                    behind,
                 });
                 let delay = match fate {
                     Fate::Lost => continue,
@@ -352,14 +358,19 @@ async fn a_flight_with_no_acks_is_given_up_then_settled() {
 /// the ack when it comes, shows the message as delivered and does not send it again.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ack_after_the_flight_was_given_up_is_taken() {
-    // The first ack arrives 22 s late, after the third send's time-out (about 21 s
-    // after the first send) and before the pause that follows ends (6 s); the acks of
-    // the two resends are lost.
+    // The first ack arrives 48 s late: after the third send's time-out (about 40 s
+    // after the first send, each deadline counted from when the copy left the queue)
+    // and while the bundle is held back on the contact (30 s); the acks of the two
+    // resends are lost. The receiver's hellos are lost too once the message is sent,
+    // so that only the late ack can settle it.
+    let quiet = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let q = quiet.clone();
     let (ns, _log) = nodes(
         2,
-        Arc::new(|from, kind, nth, _| match (from, kind, nth) {
-            (1, K_ACK, 0) => Fate::Late(22_000),
+        Arc::new(move |from, kind, nth, _| match (from, kind, nth) {
+            (1, K_ACK, 0) => Fate::Late(48_000),
             (1, K_ACK, 1 | 2) => Fate::Lost,
+            (1, K_HELLO, _) if q.load(std::sync::atomic::Ordering::Relaxed) => Fate::Lost,
             _ => Fate::Arrives,
         }),
     )
@@ -368,6 +379,7 @@ async fn an_ack_after_the_flight_was_given_up_is_taken() {
         (open_contacts(&ns[0]) == 1 && open_contacts(&ns[1]) == 1).then_some(())
     })
     .await;
+    quiet.store(true, std::sync::atomic::Ordering::Relaxed);
     let rec = ns[0]
         .submit(&Principal::user("u"), chat(&ns[1], 100), None)
         .unwrap();
@@ -424,6 +436,68 @@ async fn a_stuck_bundle_does_not_block_the_next() {
     assert_eq!(held[0]["failures"], 1);
     assert_eq!(held[0]["refused"], false);
     assert!(!received(&ns[1], 100));
+    for n in ns {
+        n.shutdown();
+    }
+}
+
+/// Issue 63: frames wait in the node's own queue, in priority order, and not in the
+/// TNC. Node 1 sends a long message (five pieces, about 10 s on air) and node 0 a short
+/// one while it is going out. Node 1's ack for the short one goes out between the
+/// pieces of its own message instead of after them, no flight times out, and neither
+/// TNC ever holds more than about two frames.
+#[tokio::test(flavor = "multi_thread")]
+async fn acks_go_between_the_pieces_of_a_long_message_and_the_tnc_stays_short() {
+    let (ns, log) = nodes(2, lossless()).await;
+    until("contacts", 60, || {
+        (open_contacts(&ns[0]) == 1 && open_contacts(&ns[1]) == 1).then_some(())
+    })
+    .await;
+    let u = Principal::user("u");
+    ns[1].submit(&u, chat(&ns[0], 1000), None).unwrap();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    ns[0].submit(&u, chat(&ns[1], 100), None).unwrap();
+    until("all delivered", 90, || {
+        (received(&ns[1], 100) && received(&ns[0], 1000)).then_some(())
+    })
+    .await;
+    // The last ack may still be on its way.
+    until("acked", 30, || {
+        ns.iter()
+            .all(|n| {
+                n.messages(&Query::default())
+                    .iter()
+                    .all(|m| m.flow != Flow::Outbound || m.state == Lifecycle::Delivered)
+            })
+            .then_some(())
+    })
+    .await;
+    for n in &ns {
+        let c = counters(n);
+        assert_eq!(c["ack_timeouts"], 0, "{c}");
+        assert_eq!(c["bundle_resends"], 0, "{c}");
+    }
+    let log = log.lock().unwrap();
+    let first_ack = log
+        .iter()
+        .position(|e| e.from == 1 && e.kind == K_ACK)
+        .unwrap();
+    let pieces_after = log[first_ack..]
+        .iter()
+        .filter(|e| e.from == 1 && e.kind == K_FRAG)
+        .count();
+    assert!(
+        pieces_after >= 2,
+        "node 1's ack should not wait for its whole message: {:?}",
+        log.iter().map(|e| (e.from, e.kind)).collect::<Vec<_>>()
+    );
+    let behind = log.iter().map(|e| e.behind).max().unwrap_or(0);
+    assert!(behind <= 2, "frames waiting in a TNC: {behind}");
+    for n in &ns {
+        let q = n.links()[0].queue;
+        assert!(q.sent > 0 && q.units == 0, "{q:?}");
+    }
+    drop(log);
     for n in ns {
         n.shutdown();
     }

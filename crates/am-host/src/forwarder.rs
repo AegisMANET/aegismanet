@@ -24,6 +24,8 @@ pub struct LinkView {
     pub caps: LinkCapabilities,
     /// Current legal envelope.
     pub envelope: Envelope,
+    /// What is waiting in the link's transmit queue.
+    pub queue: crate::txq::QueueView,
 }
 
 /// What the forwarder can see when it handles an input.
@@ -66,27 +68,51 @@ pub enum ForwarderInput<'a> {
     /// The mode profile changed (also after the policy changed).
     ProfileChanged,
     /// The runtime did not send a frame the forwarder asked for: the envelope or the
-    /// policy refused it, it was larger than the MTU, or the link was busy.
+    /// policy refused it, it was larger than the MTU, or the link's queue was full.
     Refused {
         /// Link.
         link: &'a LinkId,
         /// Why.
         reason: &'a str,
     },
+    /// A keyed [`Action::Transmit`] left the link's queue and was handed to the driver.
+    /// A paced radio driver puts it on air within about one frame's airtime.
+    Sent {
+        /// Link.
+        link: &'a LinkId,
+        /// The unit's key.
+        key: u64,
+    },
 }
 
 /// What a forwarder asks the runtime to do.
 #[derive(Debug, Clone)]
 pub enum Action {
-    /// Send a frame. The runtime drops it if the link's envelope refuses it or, when
-    /// `message` is given, if the policy does not admit that message to the link.
+    /// Queue frames on a link. They go out together, in order, with nothing between
+    /// them (the pieces of one fragmented frame), or not at all. The runtime drops them
+    /// if the link's envelope refuses them, when `message` is given if the policy does
+    /// not admit that message to the link, or if the link's queue is too full for
+    /// `class`.
     Transmit {
         /// Link.
         link: LinkId,
-        /// Bytes.
-        frame: Vec<u8>,
-        /// The message the frame carries, for admission and lifecycle.
+        /// The frames, each within the link's MTU.
+        frames: Vec<Vec<u8>>,
+        /// The message the frames carry, for admission and lifecycle.
         message: Option<Box<MessageRecord>>,
+        /// How urgent: the queue sends urgent units first.
+        class: crate::txq::TxClass,
+        /// A unit still queued with the same key is replaced by this one. Keyed units
+        /// are reported with [`ForwarderInput::Sent`] when they leave the queue.
+        key: Option<u64>,
+    },
+    /// Take the unit with this key out of the link's queue, if it is still there (for
+    /// example a resend whose ack came in the meantime).
+    Withdraw {
+        /// Link.
+        link: LinkId,
+        /// Key.
+        key: u64,
     },
     /// Move a link to working slot `slot` (0: its calling channel), after the frames
     /// already given for it. Only for links whose capabilities offer slots.
@@ -238,8 +264,10 @@ impl FloodTest {
             .filter(|l| Some(&l.id) != except && l.envelope.may_transmit)
             .map(|l| Action::Transmit {
                 link: l.id.clone(),
-                frame: frame.clone(),
+                frames: vec![frame.clone()],
                 message: Some(rec.clone()),
+                class: crate::txq::TxClass::Bulk,
+                key: None,
             })
             .collect()
     }

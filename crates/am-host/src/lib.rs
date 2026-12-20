@@ -43,6 +43,7 @@ pub mod qr;
 pub mod registry;
 pub mod sim;
 pub mod store;
+pub mod txq;
 pub mod util;
 pub mod vault;
 pub mod wire;
