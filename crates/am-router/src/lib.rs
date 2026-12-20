@@ -20,6 +20,7 @@
 
 pub mod radiolog;
 pub mod router;
+pub mod slots;
 pub mod wire;
 
 use std::collections::BTreeMap;

@@ -26,6 +26,23 @@ pub type LinkId = String;
 /// Frames to send on a link.
 pub type FrameSender = mpsc::Sender<Vec<u8>>;
 
+/// A command from the runtime to a link, alongside its frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkControl {
+    /// Move to working slot `slot` (0: the calling channel) once the driver has taken
+    /// `after_frames` frames from the link's [`FrameSender`] since the link came up, so
+    /// frames queued before the command still go out where they were meant to.
+    Tune {
+        /// Slot, 0 for the calling channel.
+        slot: u8,
+        /// Frames the runtime had queued on the link when it gave the command.
+        after_frames: u64,
+    },
+}
+
+/// Where a link takes [`LinkControl`] commands.
+pub type ControlSender = mpsc::Sender<LinkControl>;
+
 /// Driver lifecycle state, as shown to the operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -129,6 +146,9 @@ pub enum LinkEvent {
         caps: LinkCapabilities,
         /// Where to put frames to send.
         tx: FrameSender,
+        /// Where to send link commands, for links that take any (a radio with working
+        /// slots).
+        control: Option<ControlSender>,
     },
     /// A link went away.
     Down {
@@ -182,6 +202,17 @@ impl LinkSink {
 
     /// Report a link up; returns its id.
     pub async fn up(&self, local: &str, caps: LinkCapabilities, tx: FrameSender) -> LinkId {
+        self.up_with_control(local, caps, tx, None).await
+    }
+
+    /// Report a link up that also takes [`LinkControl`] commands; returns its id.
+    pub async fn up_with_control(
+        &self,
+        local: &str,
+        caps: LinkCapabilities,
+        tx: FrameSender,
+        control: Option<ControlSender>,
+    ) -> LinkId {
         let id = self.link_id(local);
         let _ = self
             .tx
@@ -189,6 +220,7 @@ impl LinkSink {
                 id: id.clone(),
                 caps,
                 tx,
+                control,
             })
             .await;
         id

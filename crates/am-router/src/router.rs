@@ -48,6 +48,16 @@
 //! Faster idents cost delivery on duty-cycled radios, so there is no emergency
 //! speed-up.
 //!
+//! ## Calling channel and working slots
+//!
+//! On a radio link whose driver can retune (it reports `slots` in its capabilities,
+//! for example a KISS TNC with a rig under `rigctld` or FLRig and `slots_hz` set), the
+//! driver's frequency is a calling channel. A bundle for one neighbour is not sent
+//! there: the router proposes a working slot to it (a `Qsy` frame), both move once it
+//! accepts, exchange, and return when the exchange goes quiet or after a minute. Frames
+//! for other nodes wait meanwhile; a neighbour that does not answer gets its bundles on
+//! the calling channel. See [`crate::slots`] for the rules.
+//!
 //! ## Radio log
 //!
 //! On licence-free and amateur links the router keeps a log of the stations it worked
@@ -274,7 +284,12 @@ struct LinkInfo {
     /// The one frequency the driver reports for this link, if it reports exactly one
     /// (a radio tuned to a channel), for the radio log's contact export.
     frequency_hz: Option<u64>,
+    /// Calling channel and working slots, on radio links whose driver offers slots.
+    slots: Option<crate::slots::Slots<HeldFrame>>,
 }
+
+/// A frame kept back by the slot logic: its body and the message it carries.
+type HeldFrame = (Body, Option<MessageRecord>);
 
 /// The single frequency a link is on, if its capabilities name exactly one.
 fn single_frequency(caps: &am_host::caps::LinkCapabilities) -> Option<u64> {
@@ -1092,8 +1107,19 @@ impl Router {
             leaf: l.caps.leaf,
             names: carries_names(&l.caps),
             frequency_hz: single_frequency(&l.caps),
+            slots: None,
         });
         info.frequency_hz = single_frequency(&l.caps);
+        let idle = crate::slots::idle_ms(l.caps.mtu, bitrate(&l.caps));
+        if l.caps.slots == 0 || !crate::radiolog::is_radio(core_carrier(l.caps.carrier)) {
+            info.slots = None;
+        } else if let Some(sl) = info.slots.as_mut() {
+            sl.set_count(l.caps.slots, idle);
+        } else {
+            let seed = u64::from(self.session)
+                ^ u64::from_be_bytes(self.me.0[..8].try_into().unwrap_or_default());
+            info.slots = Some(crate::slots::Slots::new(self.me, l.caps.slots, idle, seed));
+        }
         info.carrier = core_carrier(l.caps.carrier);
         info.leaf = l.caps.leaf;
         info.names = carries_names(&l.caps);
@@ -1113,12 +1139,37 @@ impl Router {
         admit: Option<MessageRecord>,
         out: &mut Vec<Action>,
     ) -> bool {
-        let Some(info) = self.links.get(link) else {
+        let Some(info) = self.links.get_mut(link) else {
             return false;
         };
         if !info.may_transmit {
             return false;
         }
+        let now = self.now_ms;
+        let peer_to = (to != EVERYONE).then_some(NodeId(to));
+        if let Some(sl) = info.slots.as_mut() {
+            let bulk = matches!(body, Body::Bundle(_));
+            match sl.gate(now, peer_to, bulk) {
+                crate::slots::Gate::Now => sl.sent(now, peer_to),
+                crate::slots::Gate::Hold => {
+                    sl.hold(crate::slots::Held {
+                        to: peer_to,
+                        frame: (body, admit),
+                    });
+                    return true;
+                }
+                crate::slots::Gate::Ask(slot) => {
+                    sl.hold(crate::slots::Held {
+                        to: peer_to,
+                        frame: (body, admit),
+                    });
+                    return self.send(link, to, Body::Qsy { slot, ok: false }, None, out);
+                }
+            }
+        }
+        let Some(info) = self.links.get(link) else {
+            return false;
+        };
         let is_ident = matches!(body, Body::Ident { .. });
         let kind = body_kind(&body);
         let carrier = info.carrier;
@@ -1414,6 +1465,18 @@ impl Router {
         if f.from == self.me.0 {
             return;
         }
+        let qsy = match f.body {
+            Body::Qsy { slot, ok } => Some((slot, ok)),
+            _ => None,
+        };
+        let effects = self
+            .links
+            .get_mut(link)
+            .and_then(|l| l.slots.as_mut())
+            .map(|sl| sl.heard(now, NodeId(f.from), f.to == self.me.0, qsy));
+        if let Some(e) = effects {
+            self.slot_effects(link, e, out);
+        }
         // Pieces are logged once, as the whole frame, when they are joined; pieces of
         // frames for other nodes are logged as they are overheard.
         let overheard = f.to != EVERYONE && f.to != self.me.0;
@@ -1487,6 +1550,8 @@ impl Router {
             Body::Name(n) => self.on_name(peer, &n, now),
             Body::Beacon(b) => self.on_beacon(peer, &b, now, out),
             Body::Gateway(b) => self.on_gateway_record(peer, b, now, out),
+            // Handled by the slot logic above.
+            Body::Qsy { .. } => {}
             Body::Bundle(b) => self.on_bundle(peer, carrier, link, *b, now, out),
             Body::Ack { src, seq, status } => {
                 self.on_ack(
@@ -1962,8 +2027,56 @@ impl Router {
 
     // ---- periodic work -------------------------------------------------------------
 
+    /// Carry out what the slot logic decided for `link`.
+    fn slot_effects(
+        &mut self,
+        link: &LinkId,
+        effects: Vec<crate::slots::Effect>,
+        out: &mut Vec<Action>,
+    ) {
+        use crate::slots::Effect;
+        for e in effects {
+            match e {
+                Effect::Say { to, slot, ok } => {
+                    self.send(link, to.0, Body::Qsy { slot, ok }, None, out);
+                }
+                Effect::Tune(slot) => out.push(Action::Tune {
+                    link: link.clone(),
+                    slot,
+                }),
+                Effect::Flush => {
+                    let held = self
+                        .links
+                        .get_mut(link)
+                        .and_then(|l| l.slots.as_mut())
+                        .map(crate::slots::Slots::take_held)
+                        .unwrap_or_default();
+                    for h in held {
+                        let (body, admit) = h.frame;
+                        self.send(link, h.to.map_or(EVERYONE, |n| n.0), body, admit, out);
+                    }
+                }
+            }
+        }
+    }
+
     fn tick(&mut self, now: u64, out: &mut Vec<Action>) {
         self.radio.save(now, false);
+        let slotted: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.slots.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for link in slotted {
+            let e = self
+                .links
+                .get_mut(&link)
+                .and_then(|l| l.slots.as_mut())
+                .map(|sl| sl.tick(now))
+                .unwrap_or_default();
+            self.slot_effects(&link, e, out);
+        }
         let mut expired = 0;
         self.engine.tick(ts(now), |_| expired += 1);
         self.stats.expired_dropped += expired;
@@ -2536,6 +2649,11 @@ impl Forwarder for Router {
                     "bitrate_bps": (l.bitrate_bps > 0).then_some(l.bitrate_bps),
                     "frequency_hz": l.frequency_hz,
                     "interface": l.interface,
+                    // Working slots: how many, where the link is (0: calling channel),
+                    // and the neighbour it is on a slot with.
+                    "slots": l.slots.as_ref().map(crate::slots::Slots::count),
+                    "slot": l.slots.as_ref().map(crate::slots::Slots::here),
+                    "slot_peer": l.slots.as_ref().and_then(crate::slots::Slots::pair).map(hex),
                     // Largest message offered here now (SOS excepted); null: no cap.
                     "size_cap_bytes": caps
                         .rule(mode, l.carrier, Priority::Civilian)
@@ -2744,6 +2862,7 @@ const fn body_kind(b: &Body) -> &'static str {
         Body::Name(_) => "name",
         Body::Beacon(_) => "beacon",
         Body::Gateway(_) => "gateway",
+        Body::Qsy { .. } => "qsy",
     }
 }
 

@@ -21,5 +21,6 @@ toml = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+am-transport-kiss = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 ed25519-dalek = { workspace = true }

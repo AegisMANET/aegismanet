@@ -181,6 +181,11 @@ pub struct LinkCapabilities {
     /// protocol, so the node opens and keeps the contact for it.
     #[serde(default)]
     pub leaf: bool,
+    /// Working slots the driver can move to besides the calling channel (slot 0), on
+    /// the router's [`crate::forwarder::Action::Tune`]; 0 for one shared channel. See
+    /// the router's "Calling channel and working slots".
+    #[serde(default)]
+    pub slots: u8,
 }
 
 impl LinkCapabilities {
@@ -199,6 +204,7 @@ impl LinkCapabilities {
             station_id: false,
             attestation: Attestation::Reported,
             leaf: false,
+            slots: 0,
         }
     }
 }

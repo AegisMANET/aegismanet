@@ -88,6 +88,14 @@ pub enum Action {
         /// The message the frame carries, for admission and lifecycle.
         message: Option<Box<MessageRecord>>,
     },
+    /// Move a link to working slot `slot` (0: its calling channel), after the frames
+    /// already given for it. Only for links whose capabilities offer slots.
+    Tune {
+        /// Link.
+        link: LinkId,
+        /// Slot.
+        slot: u8,
+    },
     /// Store a message received for this node or one of its groups.
     Deliver(Box<MessageRecord>),
     /// Change a stored message's state (for example on a delivery receipt).

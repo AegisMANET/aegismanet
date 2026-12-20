@@ -1,0 +1,519 @@
+//! Calling channel and working slots (issue 36), per radio link.
+//!
+//! A radio link whose driver can retune (its capabilities offer `slots`) has a calling
+//! channel, slot 0, where idents, hellos, acks and proposals go, and a few working
+//! slots. When this node has a bundle for one neighbour, it proposes a slot to it on
+//! the calling channel ([`Body::Qsy`](crate::wire::Body::Qsy)); once the neighbour
+//! accepts, both move there, exchange, and come back when the exchange goes quiet or
+//! has held the slot long enough. The simulator showed that a pair should stick to the
+//! slot it used last and send its hellos there (docs/testing/sticky-slots-ham-density.md),
+//! so that is what this does.
+//!
+//! - **Picking a slot:** the slot last used with that neighbour, unless a proposal or
+//!   acceptance overheard on the calling channel says another pair holds it; then a
+//!   free slot, starting from a random one.
+//! - **While on a slot:** frames for the neighbour and frames for everyone go out
+//!   there; frames for other nodes wait until the pair returns.
+//! - **No answer:** after [`ASK_MS`] the frames go out on the calling channel after
+//!   all, and the neighbour is not asked again for [`NO_QSY_MS`] (it may run a router
+//!   that predates slots, which drops the proposal as an unknown frame kind).
+//! - **Back:** after [`idle_ms`] without a frame either way, or [`HOLD_MS`] on the
+//!   slot, the node says so on the slot and returns; the neighbour returns on that
+//!   word or on its own timer.
+//!
+//! This module only decides. The router sends the frames and the driver retunes
+//! ([`am_host::forwarder::Action::Tune`]). Slots are fixed channels from the driver's
+//! configuration, chosen by listening, not a hopping pattern.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use am_types::NodeId;
+
+/// How long to wait for an answer to a proposal.
+pub const ASK_MS: u64 = 15_000;
+/// How long a neighbour that did not answer is not asked again.
+pub const NO_QSY_MS: u64 = 10 * 60_000;
+/// Longest a pair holds a slot in one go: well inside the time after which a silent
+/// contact is dropped (three 30 s hello refreshes and 10 s), since other neighbours
+/// hear nothing from this node meanwhile.
+pub const HOLD_MS: u64 = 60_000;
+/// How long an overheard proposal or acceptance marks a slot busy.
+pub const BUSY_MS: u64 = HOLD_MS;
+/// Most frames waiting for a slot exchange or for the return to the calling channel.
+pub const HELD: usize = 64;
+
+/// How long a pair stays on its slot with nothing sent or heard: eight full frames at
+/// the link's rate, at least 20 s (a 1200 bit/s channel with 240-byte frames).
+#[must_use]
+pub fn idle_ms(mtu: usize, bitrate_bps: u32) -> u64 {
+    let frame_ms = if bitrate_bps == 0 {
+        0
+    } else {
+        (mtu as u64 * 8 * 1000) / u64::from(bitrate_bps)
+    };
+    (8 * frame_ms).max(20_000)
+}
+
+/// What the router should do with a frame it wants to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// Send it now, where the link is.
+    Now,
+    /// Keep it (see [`Slots::hold`]) and try again after the next change.
+    Hold,
+    /// Keep it, and propose `slot` to the frame's recipient on the calling channel.
+    Ask(u8),
+}
+
+/// What the router should do after an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Send a `Qsy` frame to `to`.
+    Say {
+        /// Recipient.
+        to: NodeId,
+        /// Slot named.
+        slot: u8,
+        /// Acceptance.
+        ok: bool,
+    },
+    /// Retune the link.
+    Tune(u8),
+    /// Offer the held frames again.
+    Flush,
+}
+
+/// A frame waiting for a slot exchange or for the return to the calling channel,
+/// kept in whatever form the router sends it from.
+#[derive(Debug, Clone)]
+pub struct Held<T> {
+    /// Recipient (`None`: everyone).
+    pub to: Option<NodeId>,
+    /// The frame.
+    pub frame: T,
+}
+
+/// Slot state for one link.
+#[derive(Debug)]
+pub struct Slots<T> {
+    me: NodeId,
+    count: u8,
+    idle_ms: u64,
+    /// Where the link is: 0, or the slot of the current pair.
+    here: u8,
+    /// The neighbour this node is on a slot with, since when, and the last frame
+    /// either way.
+    pair: Option<(NodeId, u64, u64)>,
+    /// An open proposal: to whom, which slot, when.
+    asking: Option<(NodeId, u8, u64)>,
+    /// The slot last used with each neighbour.
+    sticky: BTreeMap<NodeId, u8>,
+    /// Neighbours that did not answer, until when.
+    no_qsy: BTreeMap<NodeId, u64>,
+    /// Slots other pairs hold, until when (index 0 unused).
+    busy: Vec<u64>,
+    held: VecDeque<Held<T>>,
+    rng: u64,
+}
+
+impl<T> Slots<T> {
+    /// State for this node (`me`) on a link with `count` working slots (1 or more) and
+    /// the given idle time.
+    #[must_use]
+    pub fn new(me: NodeId, count: u8, idle_ms: u64, seed: u64) -> Self {
+        Self {
+            me,
+            count,
+            idle_ms,
+            here: 0,
+            pair: None,
+            asking: None,
+            sticky: BTreeMap::new(),
+            no_qsy: BTreeMap::new(),
+            busy: vec![0; usize::from(count) + 1],
+            held: VecDeque::new(),
+            rng: seed | 1,
+        }
+    }
+
+    /// Change the number of slots (the driver reported new capabilities). Anything in
+    /// progress carries on if its slot still exists.
+    pub fn set_count(&mut self, count: u8, idle_ms: u64) {
+        self.count = count;
+        self.idle_ms = idle_ms;
+        self.busy.resize(usize::from(count) + 1, 0);
+        self.sticky.retain(|_, s| *s <= count);
+    }
+
+    /// Working slots.
+    #[must_use]
+    pub const fn count(&self) -> u8 {
+        self.count
+    }
+
+    /// Where the link is now: 0 for the calling channel.
+    #[must_use]
+    pub const fn here(&self) -> u8 {
+        self.here
+    }
+
+    /// The neighbour this node is on a slot with.
+    #[must_use]
+    pub fn pair(&self) -> Option<NodeId> {
+        self.pair.map(|p| p.0)
+    }
+
+    /// Frames waiting.
+    #[must_use]
+    pub fn held_count(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Decide about a frame to `to` (`None`: everyone). `bulk` frames (bundles and
+    /// their pieces) are worth moving for; others go on the calling channel.
+    pub fn gate(&mut self, now: u64, to: Option<NodeId>, bulk: bool) -> Gate {
+        if let Some((p, _, _)) = self.pair {
+            return if to.is_none() || to == Some(p) {
+                Gate::Now
+            } else {
+                Gate::Hold
+            };
+        }
+        let Some(peer) = to else { return Gate::Now };
+        if !bulk {
+            return Gate::Now;
+        }
+        if let Some((p, _, _)) = self.asking {
+            // One proposal at a time; frames for that neighbour wait for its answer,
+            // others go now.
+            return if p == peer { Gate::Hold } else { Gate::Now };
+        }
+        if self.no_qsy.get(&peer).is_some_and(|&t| now < t) {
+            return Gate::Now;
+        }
+        let slot = self.pick(now, peer);
+        self.asking = Some((peer, slot, now));
+        Gate::Ask(slot)
+    }
+
+    /// Keep a frame the gate held. The oldest goes if too many wait; it is returned.
+    pub fn hold(&mut self, h: Held<T>) -> Option<Held<T>> {
+        self.held.push_back(h);
+        (self.held.len() > HELD)
+            .then(|| self.held.pop_front())
+            .flatten()
+    }
+
+    /// Take the held frames, to offer them to [`Slots::gate`] again.
+    pub fn take_held(&mut self) -> Vec<Held<T>> {
+        self.held.drain(..).collect()
+    }
+
+    fn pick(&mut self, now: u64, peer: NodeId) -> u8 {
+        let free = |s: u8, busy: &[u64]| busy[usize::from(s)] <= now;
+        if let Some(&s) = self.sticky.get(&peer) {
+            if s >= 1 && s <= self.count && free(s, &self.busy) {
+                return s;
+            }
+        }
+        // xorshift: only to spread pairs over the slots.
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        let n = self.count.max(1);
+        let off = (self.rng % u64::from(n)) as u8;
+        let at = |i: u8| 1 + (off + i) % n;
+        (0..n)
+            .map(at)
+            .find(|&s| free(s, &self.busy))
+            .unwrap_or_else(|| at(0))
+    }
+
+    /// A frame came from `from`; `to_me` when it was addressed to this node. `qsy` is
+    /// its `Qsy` body, if it was one.
+    pub fn heard(
+        &mut self,
+        now: u64,
+        from: NodeId,
+        to_me: bool,
+        qsy: Option<(u8, bool)>,
+    ) -> Vec<Effect> {
+        if let Some((p, since, _)) = self.pair {
+            if p == from {
+                self.pair = Some((p, since, now));
+            }
+        }
+        let Some((slot, ok)) = qsy else {
+            return Vec::new();
+        };
+        if !to_me {
+            // Another pair is moving: keep off its slot for a while.
+            if (1..=self.count).contains(&slot) && self.here == 0 {
+                self.busy[usize::from(slot)] = now + BUSY_MS;
+            }
+            return Vec::new();
+        }
+        match (slot, ok) {
+            // "Done" or "not now".
+            (0, _) => {
+                if self.pair.is_some_and(|p| p.0 == from) {
+                    return self.back();
+                }
+                if self.asking.is_some_and(|a| a.0 == from) {
+                    self.asking = None;
+                    return vec![Effect::Flush];
+                }
+                Vec::new()
+            }
+            // Our proposal accepted.
+            (s, true) => match self.asking {
+                Some((p, want, _)) if p == from && want == s && self.pair.is_none() => {
+                    self.asking = None;
+                    self.join(now, from, s);
+                    vec![Effect::Tune(s), Effect::Flush]
+                }
+                _ => Vec::new(),
+            },
+            // A proposal to us.
+            (s, false) => {
+                if s > self.count || self.pair.is_some() {
+                    return vec![Effect::Say {
+                        to: from,
+                        slot: 0,
+                        ok: false,
+                    }];
+                }
+                if let Some((p, _, _)) = self.asking {
+                    // Both asked each other at once: the lower node id's proposal
+                    // wins, so the higher one accepts and the lower one waits for that.
+                    if p == from && self.me.0 < from.0 {
+                        return Vec::new();
+                    }
+                    if p != from {
+                        return vec![Effect::Say {
+                            to: from,
+                            slot: 0,
+                            ok: false,
+                        }];
+                    }
+                    self.asking = None;
+                }
+                self.join(now, from, s);
+                vec![
+                    Effect::Say {
+                        to: from,
+                        slot: s,
+                        ok: true,
+                    },
+                    Effect::Tune(s),
+                    Effect::Flush,
+                ]
+            }
+        }
+    }
+
+    /// A frame went to `to` (`None`: everyone).
+    pub fn sent(&mut self, now: u64, to: Option<NodeId>) {
+        if let Some((p, since, _)) = self.pair {
+            if to == Some(p) {
+                self.pair = Some((p, since, now));
+            }
+        }
+    }
+
+    fn join(&mut self, now: u64, peer: NodeId, slot: u8) {
+        self.here = slot;
+        self.pair = Some((peer, now, now));
+        self.sticky.insert(peer, slot);
+    }
+
+    fn back(&mut self) -> Vec<Effect> {
+        self.here = 0;
+        self.pair = None;
+        vec![Effect::Tune(0), Effect::Flush]
+    }
+
+    /// Time passes: unanswered proposals give up, quiet or long pairs return.
+    pub fn tick(&mut self, now: u64) -> Vec<Effect> {
+        let mut out = Vec::new();
+        if let Some((p, _, at)) = self.asking {
+            if now.saturating_sub(at) >= ASK_MS {
+                self.asking = None;
+                self.no_qsy.insert(p, now + NO_QSY_MS);
+                out.push(Effect::Flush);
+            }
+        }
+        if let Some((p, since, last)) = self.pair {
+            if now.saturating_sub(last) >= self.idle_ms || now.saturating_sub(since) >= HOLD_MS {
+                out.push(Effect::Say {
+                    to: p,
+                    slot: 0,
+                    ok: false,
+                });
+                out.extend(self.back());
+            }
+        }
+        self.no_qsy.retain(|_, t| *t > now);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: NodeId = NodeId([1; 16]);
+    const B: NodeId = NodeId([2; 16]);
+    const C: NodeId = NodeId([3; 16]);
+
+    fn slots(me: NodeId) -> Slots<&'static str> {
+        Slots::new(me, 4, 20_000, 7)
+    }
+
+    #[test]
+    fn a_pair_moves_exchanges_and_comes_back() {
+        let mut a = slots(A);
+        let mut b = slots(B);
+        // A has a bundle for B: it asks, holding the bundle.
+        let Gate::Ask(s) = a.gate(0, Some(B), true) else {
+            panic!("should ask")
+        };
+        assert!((1..=4).contains(&s));
+        assert!(a
+            .hold(Held {
+                to: Some(B),
+                frame: "bundle"
+            })
+            .is_none());
+        // Small frames and frames for others still go on the calling channel.
+        assert_eq!(a.gate(0, Some(B), false), Gate::Now);
+        assert_eq!(a.gate(0, Some(C), true), Gate::Now);
+        // B accepts and moves.
+        let e = b.heard(100, A, true, Some((s, false)));
+        assert_eq!(
+            e,
+            vec![
+                Effect::Say {
+                    to: A,
+                    slot: s,
+                    ok: true
+                },
+                Effect::Tune(s),
+                Effect::Flush
+            ]
+        );
+        assert_eq!(b.here(), s);
+        // A hears the acceptance, moves and sends what it held.
+        assert_eq!(
+            a.heard(200, B, true, Some((s, true))),
+            vec![Effect::Tune(s), Effect::Flush]
+        );
+        assert_eq!(a.take_held().len(), 1);
+        assert_eq!(a.gate(200, Some(B), true), Gate::Now);
+        assert_eq!(
+            a.gate(200, None, false),
+            Gate::Now,
+            "hellos and idents go on the slot"
+        );
+        assert_eq!(a.gate(200, Some(C), false), Gate::Hold, "others wait");
+        // Quiet: A says done and returns; B returns on that word.
+        a.sent(1_000, Some(B));
+        assert!(a.tick(15_000).is_empty());
+        let e = a.tick(21_000);
+        assert_eq!(
+            e[0],
+            Effect::Say {
+                to: B,
+                slot: 0,
+                ok: false
+            }
+        );
+        assert_eq!(&e[1..], &[Effect::Tune(0), Effect::Flush]);
+        assert_eq!(a.here(), 0);
+        assert_eq!(
+            b.heard(21_100, A, true, Some((0, false))),
+            vec![Effect::Tune(0), Effect::Flush]
+        );
+        // Sticky: next time A proposes the same slot.
+        assert_eq!(a.gate(30_000, Some(B), true), Gate::Ask(s));
+    }
+
+    #[test]
+    fn no_answer_falls_back_to_the_calling_channel() {
+        let mut a = slots(A);
+        assert!(matches!(a.gate(0, Some(B), true), Gate::Ask(_)));
+        assert_eq!(a.gate(1, Some(B), true), Gate::Hold);
+        assert_eq!(a.tick(ASK_MS), vec![Effect::Flush]);
+        // Not asked again for a while: frames go on the calling channel.
+        assert_eq!(a.gate(ASK_MS + 1, Some(B), true), Gate::Now);
+        assert!(matches!(
+            a.gate(ASK_MS + NO_QSY_MS + 1, Some(B), true),
+            Gate::Ask(_)
+        ));
+    }
+
+    #[test]
+    fn overheard_moves_mark_slots_busy() {
+        let mut a = Slots::<()>::new(A, 2, 20_000, 3);
+        a.heard(0, B, false, Some((1, true)));
+        a.heard(0, C, false, Some((2, false)));
+        // Both busy: it still has to pick one.
+        assert!(matches!(a.gate(1, Some(B), true), Gate::Ask(1 | 2)));
+        let mut a = Slots::<()>::new(A, 2, 20_000, 3);
+        a.heard(0, B, false, Some((1, true)));
+        assert_eq!(a.gate(1, Some(C), true), Gate::Ask(2));
+    }
+
+    #[test]
+    fn crossing_proposals_settle_on_the_lower_id() {
+        let mut a = slots(A);
+        let mut b = slots(B);
+        let Gate::Ask(sa) = a.gate(0, Some(B), true) else {
+            panic!()
+        };
+        let Gate::Ask(sb) = b.gate(0, Some(A), true) else {
+            panic!()
+        };
+        // A (lower) ignores B's proposal; B accepts A's.
+        assert!(a.heard(10, B, true, Some((sb, false))).is_empty());
+        let e = b.heard(10, A, true, Some((sa, false)));
+        assert_eq!(
+            e[0],
+            Effect::Say {
+                to: A,
+                slot: sa,
+                ok: true
+            }
+        );
+        assert_eq!(
+            a.heard(20, B, true, Some((sa, true))),
+            vec![Effect::Tune(sa), Effect::Flush]
+        );
+        assert_eq!((a.here(), b.here()), (sa, sa));
+    }
+
+    #[test]
+    fn a_busy_node_declines() {
+        let mut b = slots(B);
+        b.heard(0, A, true, Some((1, false)));
+        assert_eq!(
+            b.heard(1, C, true, Some((2, false))),
+            vec![Effect::Say {
+                to: C,
+                slot: 0,
+                ok: false
+            }]
+        );
+        let mut c = slots(C);
+        assert!(matches!(c.gate(0, Some(B), true), Gate::Ask(_)));
+        assert_eq!(c.heard(5, B, true, Some((0, false))), vec![Effect::Flush]);
+        assert_eq!(c.here(), 0);
+    }
+
+    #[test]
+    fn idle_time_scales_with_the_link() {
+        assert_eq!(idle_ms(240, 1200), 20_000);
+        assert_eq!(idle_ms(240, 300), 51_200);
+        assert_eq!(idle_ms(240, 0), 20_000);
+    }
+}

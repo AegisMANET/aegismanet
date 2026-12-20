@@ -5,7 +5,7 @@ use std::time::Duration;
 use am_host::caps::{
     Attestation, CarrierClass, Certification, Direction, InterfaceKind, LinkCapabilities, Tuning,
 };
-use am_host::driver::{parse_config, Driver, DriverContext, DriverState, FrameMeta};
+use am_host::driver::{parse_config, Driver, DriverContext, DriverState, FrameMeta, LinkControl};
 use am_host::HostError;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -105,6 +105,10 @@ impl KissDriver {
                 "rig control needs frequency_hz: the frequency the radio should be on".into(),
             ));
         }
+        if let (Some(r), Some(hz)) = (&cfg.rig, cfg.frequency_hz) {
+            r.check_slots(hz)
+                .map_err(|e| HostError::Config(format!("rig: {e}")))?;
+        }
         let callsign = match &cfg.callsign {
             Some(c) => Some(
                 Address::parse(c)
@@ -113,6 +117,14 @@ impl KissDriver {
             None => None,
         };
         Ok(Box::new(Self { cfg, callsign }))
+    }
+
+    /// Working slots the rig configuration offers.
+    fn slot_count(&self) -> u8 {
+        self.cfg
+            .rig
+            .as_ref()
+            .map_or(0, |r| u8::try_from(r.slots_hz.len()).unwrap_or(0))
     }
 
     /// The capabilities this configuration reports.
@@ -144,6 +156,7 @@ impl KissDriver {
                 station_id: self.callsign.is_some(),
                 attestation: Attestation::Declared,
                 leaf: false,
+                slots: self.slot_count(),
             },
             RadioProfile::ReferenceNode => LinkCapabilities {
                 interface: InterfaceKind::AttachedRadio,
@@ -157,6 +170,7 @@ impl KissDriver {
                 station_id: false,
                 attestation: Attestation::Declared,
                 leaf: false,
+                slots: self.slot_count(),
             },
         }
     }
@@ -278,13 +292,43 @@ impl KissDriver {
             }
         }
         let mut refused = false;
-        let id = ctx.sink.up("radio", caps, tx).await;
+        let (ctl_tx, mut ctl) = mpsc::channel::<LinkControl>(8);
+        let control = (caps.slots > 0 && guard.is_some()).then_some(ctl_tx);
+        let bitrate = caps.bitrate_bps.unwrap_or(1200).max(1);
+        let id = ctx.sink.up_with_control("radio", caps, tx, control).await;
         let mut dec = kiss::Decoder::new(mtu + 32);
         let mut buf = vec![0u8; 4096];
+        // Frames taken from the runtime, a retune waiting for its turn, and when the
+        // TNC should be done sending what it was given.
+        let mut taken: u64 = 0;
+        let mut pending: Option<(u8, u64)> = None;
+        let mut on_air_until = tokio::time::Instant::now();
         loop {
+            if let Some((slot, _)) = pending.filter(|p| taken >= p.1) {
+                pending = None;
+                if let (Some(g), Some(calling)) = (guard.as_mut(), self.cfg.frequency_hz) {
+                    if let Some(hz) = g.slot_hz(calling, slot) {
+                        // Never retune mid-transmission: wait out what the TNC was
+                        // given, then for the PTT to drop.
+                        tokio::time::sleep_until(on_air_until).await;
+                        g.wait_unkeyed().await;
+                        match g.retune(hz).await {
+                            Ok(()) => tracing::debug!(slot, hz, "retuned"),
+                            Err(e) => tracing::warn!(slot, hz, error = %e, "could not retune"),
+                        }
+                        tokio::time::sleep(g.settle()).await;
+                    }
+                }
+            }
+            let take = pending.is_none_or(|p| taken < p.1);
             tokio::select! {
+                biased;
                 () = ctx.cancel.cancelled() => break,
-                Some(frame) = out.recv() => {
+                Some(LinkControl::Tune { slot, after_frames }) = ctl.recv() => {
+                    pending = Some((slot, after_frames));
+                }
+                Some(frame) = out.recv(), if take => {
+                    taken += 1;
                     if !can_tx || frame.len() > mtu {
                         continue;
                     }
@@ -311,9 +355,13 @@ impl KissDriver {
                         (RadioProfile::AmateurTnc, None) => continue,
                         (RadioProfile::ReferenceNode, _) => frame,
                     };
-                    if wr.write_all(&kiss::encode(self.cfg.port, &payload)).await.is_err() {
+                    let bytes = kiss::encode(self.cfg.port, &payload);
+                    if wr.write_all(&bytes).await.is_err() {
                         break;
                     }
+                    // Airtime of this frame plus a generous key-up allowance.
+                    let air = Duration::from_millis(bytes.len() as u64 * 8 * 1000 / bitrate + 500);
+                    on_air_until = on_air_until.max(tokio::time::Instant::now()) + air;
                 }
                 n = rd.read(&mut buf) => {
                     let n = match n {

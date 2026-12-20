@@ -315,6 +315,7 @@ dependencies = [
  "am-crypto",
  "am-geo",
  "am-host",
+ "am-transport-kiss",
  "am-types",
  "dtn-core",
  "ed25519-dalek",
