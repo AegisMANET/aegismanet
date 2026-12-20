@@ -226,6 +226,7 @@ pub fn router(st: AppState) -> Router {
     Router::new()
         .route("/", get(ui::index))
         .route("/app.js", get(ui::script))
+        .route("/world.json", get(ui::world))
         .nest("/api/v1", api)
         .layer(middleware::from_fn_with_state(st.clone(), guard))
         .with_state(st)

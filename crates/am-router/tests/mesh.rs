@@ -521,3 +521,107 @@ async fn beacons_cross_the_mesh_hop_by_hop() {
         n.shutdown();
     }
 }
+
+/// A signed gateway record from a made-up gateway near Valencia, dated now.
+fn gateway_record(seed: u8, seq: u64) -> Vec<u8> {
+    use ed25519_dalek::Signer as _;
+    let k = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+    let now = u32::try_from(am_host::util::now_ms() / 60_000).unwrap();
+    let home = am_geo::Cell::from_lat_lng(39.47, -0.38, am_geo::Cell::AREA_RES).unwrap();
+    am_catalog::RecordBody {
+        key: k.verifying_key().to_bytes(),
+        seq,
+        issued: now,
+        expires: now + 30,
+        home,
+        regions: vec![home.parent(am_geo::Cell::REGION_RES).unwrap()],
+        egress: am_catalog::Egress::LICENCE_FREE,
+        reach: am_catalog::Reach::default(),
+        endpoints: vec![b"[2001:db8::7]:7400".to_vec()],
+        credential: Vec::new(),
+    }
+    .sign(|m| k.sign(m).to_bytes())
+    .unwrap()
+    .encode()
+}
+
+fn map_ids(n: &Node) -> Vec<String> {
+    status(n)["backbone"]["map"]["gateways"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|g| g["node_id"].as_str().unwrap().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gateway_map_crosses_local_links_only() {
+    // gw - lan - n1 on a local link; n1 - radio - n2 on a long-range radio channel.
+    let lan = unique("map-lan");
+    let air = unique("map-air");
+    let gw = node(&[&lan], "gateway = true").await;
+    {
+        let d = gw.gateway();
+        let mut g = d.lock().unwrap();
+        g.driver = true;
+        g.records = vec![
+            am_host::gateway::SharedRecord {
+                bytes: gateway_record(7, 1),
+                org: Some([1, 2, 3, 4]),
+            },
+            // Forged: a bad signature never reaches the map.
+            am_host::gateway::SharedRecord {
+                bytes: {
+                    let mut b = gateway_record(8, 1);
+                    let n = b.len();
+                    b[n - 1] ^= 1;
+                    b
+                },
+                org: None,
+            },
+        ];
+    }
+    let n1 = node(&[&lan], "").await;
+    let radio = DriverConfig {
+        name: "lora".into(),
+        kind: "sim".into(),
+        enabled: true,
+        config: toml::from_str(&format!("medium = '{air}'\ncarrier = 'licence-free'")).unwrap(),
+    };
+    n1.add_driver(radio.clone()).unwrap();
+    let n2 = node(&[], "").await;
+    n2.add_driver(radio).unwrap();
+    let id = {
+        let k = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        am_host::util::hex(&k.verifying_key().to_bytes()[..16])
+    };
+    // The gateway's own map is its catalog, credentials included.
+    let m = until("map at the gateway", || {
+        let s = status(&gw);
+        (s["backbone"]["map"]["gateways"].as_array()?.len() == 1).then_some(s)
+    })
+    .await;
+    let g = &m["backbone"]["map"];
+    assert_eq!(g["source"], "catalog");
+    assert_eq!(g["gateways"][0]["node_id"], id.as_str());
+    assert_eq!(g["gateways"][0]["org"], "01020304");
+    let region = g["gateways"][0]["regions"][0].as_str().unwrap();
+    assert_eq!(g["outlines"][region].as_array().unwrap().len(), 6);
+    // The node on the LAN learns it, without the credential check.
+    until("map over the LAN", || {
+        (map_ids(&n1) == [id.clone()]).then_some(())
+    })
+    .await;
+    let s = status(&n1);
+    assert_eq!(s["backbone"]["map"]["source"], "neighbours");
+    assert_eq!(s["backbone"]["map"]["gateways"][0]["org"], Value::Null);
+    // The radio neighbour never does.
+    until("radio contact", || (open_contacts(&n2) == 1).then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(map_ids(&n2).is_empty());
+    for n in [gw, n1, n2] {
+        n.shutdown();
+    }
+}

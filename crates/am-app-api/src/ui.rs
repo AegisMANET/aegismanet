@@ -6,6 +6,11 @@ use axum::response::IntoResponse;
 
 const PAGE: &str = include_str!("../ui/index.html");
 const SCRIPT: &str = include_str!("../ui/app.js");
+/// World land outline and country borders for the gateway map: Natural Earth 1:50m
+/// (public domain, <https://www.naturalearthdata.com>), simplified to about 2 km and
+/// delta-encoded by `tools/world-outline/pack.py`. Bundled so that the map needs no map
+/// service.
+const WORLD: &str = include_str!("../ui/world.json");
 
 pub async fn index() -> impl IntoResponse {
     (
@@ -28,5 +33,15 @@ pub async fn script() -> impl IntoResponse {
             (header::CACHE_CONTROL, "no-store"),
         ],
         SCRIPT,
+    )
+}
+
+pub async fn world() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        WORLD,
     )
 }
