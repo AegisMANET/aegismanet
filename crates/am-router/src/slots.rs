@@ -20,6 +20,12 @@
 //! - **Back:** after [`idle_ms`] without a frame either way, or [`HOLD_MS`] on the
 //!   slot, the node says so on the slot and returns; the neighbour returns on that
 //!   word or on its own timer.
+//! - **Calling channel first:** after a stint on a slot the node turns down
+//!   proposals for half as long as the stint lasted, so that proposals, however
+//!   many, keep it on the calling channel at least a third of the time (issue 67).
+//!   Its own proposals are not held back. Proposals and acceptances to this node
+//!   count only when sealed by their sender; the router checks that before they get
+//!   here. An overheard one only marks a slot busy for [`BUSY_MS`].
 //!
 //! This module only decides. The router sends the frames and the driver retunes
 //! ([`am_host::forwarder::Action::Tune`]). Slots are fixed channels from the driver's
@@ -114,6 +120,8 @@ pub struct Slots<T> {
     busy: Vec<u64>,
     held: VecDeque<Held<T>>,
     rng: u64,
+    /// Proposals are turned down until then: a stint on a slot ended recently.
+    calling_until: u64,
 }
 
 impl<T> Slots<T> {
@@ -133,6 +141,7 @@ impl<T> Slots<T> {
             busy: vec![0; usize::from(count) + 1],
             held: VecDeque::new(),
             rng: seed | 1,
+            calling_until: 0,
         }
     }
 
@@ -257,7 +266,7 @@ impl<T> Slots<T> {
             // "Done" or "not now".
             (0, _) => {
                 if self.pair.is_some_and(|p| p.0 == from) {
-                    return self.back();
+                    return self.back(now);
                 }
                 if self.asking.is_some_and(|a| a.0 == from) {
                     self.asking = None;
@@ -276,7 +285,7 @@ impl<T> Slots<T> {
             },
             // A proposal to us.
             (s, false) => {
-                if s > self.count || self.pair.is_some() {
+                if s > self.count || self.pair.is_some() || now < self.calling_until {
                     return vec![Effect::Say {
                         to: from,
                         slot: 0,
@@ -327,7 +336,10 @@ impl<T> Slots<T> {
         self.sticky.insert(peer, slot);
     }
 
-    fn back(&mut self) -> Vec<Effect> {
+    fn back(&mut self, now: u64) -> Vec<Effect> {
+        if let Some((_, since, _)) = self.pair {
+            self.calling_until = now + now.saturating_sub(since) / 2;
+        }
         self.here = 0;
         self.pair = None;
         vec![Effect::Tune(0), Effect::Flush]
@@ -350,7 +362,7 @@ impl<T> Slots<T> {
                     slot: 0,
                     ok: false,
                 });
-                out.extend(self.back());
+                out.extend(self.back(now));
             }
         }
         self.no_qsy.retain(|_, t| *t > now);
@@ -508,6 +520,35 @@ mod tests {
         assert!(matches!(c.gate(0, Some(B), true), Gate::Ask(_)));
         assert_eq!(c.heard(5, B, true, Some((0, false))), vec![Effect::Flush]);
         assert_eq!(c.here(), 0);
+    }
+
+    #[test]
+    fn after_a_stint_on_a_slot_proposals_wait_half_as_long() {
+        let mut b = slots(B);
+        let no = |to| {
+            vec![Effect::Say {
+                to,
+                slot: 0,
+                ok: false,
+            }]
+        };
+        // A takes B to slot 1 at 0, and B comes back at its hold limit.
+        assert_eq!(b.heard(0, A, true, Some((1, false))).len(), 3);
+        b.heard(HOLD_MS - 1, A, true, None);
+        assert!(b.tick(HOLD_MS).contains(&Effect::Tune(0)));
+        // Proposals from anyone are turned down for half the stint...
+        assert_eq!(b.heard(HOLD_MS + 1, A, true, Some((1, false))), no(A));
+        assert_eq!(
+            b.heard(HOLD_MS + HOLD_MS / 2 - 1, C, true, Some((2, false))),
+            no(C)
+        );
+        // ...and taken after that.
+        assert_eq!(
+            b.heard(HOLD_MS + HOLD_MS / 2, C, true, Some((2, false)))
+                .len(),
+            3
+        );
+        assert_eq!(b.here(), 2);
     }
 
     #[test]

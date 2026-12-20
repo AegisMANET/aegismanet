@@ -510,8 +510,9 @@ async fn a_short_chat_fits_one_radio_frame() {
         .filter(|e| e["dir"] == "sent" && e["kind"] == "ack")
         .map(|e| e["bytes"].as_u64().unwrap())
         .collect();
+    // Header, bundle id and status, then the seal: a counter and an 8-byte tag.
     assert!(
-        !acks.is_empty() && acks.iter().all(|n| *n <= 32),
+        !acks.is_empty() && acks.iter().all(|n| *n <= 32 + 1 + 8),
         "{acks:?}"
     );
     a.shutdown();
@@ -761,4 +762,102 @@ async fn the_status_page_gets_the_gateway_ticket() {
     gw.gateway().lock().unwrap().ticket = "aegisgw1:test".into();
     assert_eq!(status(&gw)["backbone"]["ticket"], "aegisgw1:test");
     gw.shutdown();
+}
+
+fn node_id(n: &Node) -> [u8; 16] {
+    let h = n.node_id();
+    let mut id = [0u8; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap();
+    }
+    id
+}
+
+/// Issue 67: hellos and acks are sealed by their sender. A frame replayed on the air
+/// is taken once, and an ack that does not carry the receiver's seal (sent bare,
+/// sealed with another station's key, or signed by another station) does not end a
+/// flight: the sender keeps its copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_and_forged_contact_frames_are_ignored() {
+    use am_router::wire::{AckStatus, Body, Enc, Frame, Seal, Sealing, SEALED};
+    let m = unique("forge");
+    let (air, mut rx) = am_host::sim::tap(&m);
+    let a = node(&[&m], "").await;
+    let b = node(&[&m], "").await;
+    let (ida, idb) = (node_id(&a), node_id(&b));
+    until("contacts", || {
+        (open_contacts(&a) == 1 && open_contacts(&b) == 1).then_some(())
+    })
+    .await;
+    // Record b's sealed frames to a, and play one back.
+    let mut from_b = Vec::new();
+    while let Ok((_, f)) = rx.try_recv() {
+        if f.get(3).is_some_and(|k| k & SEALED != 0)
+            && Frame::decode(&f).is_some_and(|g| g.to[..4] == ida[..4] && g.from[..4] == idb[..4])
+        {
+            from_b.push(f);
+        }
+    }
+    let replay = from_b.pop().expect("b sent a sealed frame to a");
+    let replays = || status(&a)["counters"]["replays_dropped"].as_u64().unwrap();
+    let before = replays();
+    air.send((0, replay)).unwrap();
+    until("replay dropped", || (replays() > before).then_some(())).await;
+
+    // b goes away; a's message to it waits for an ack that does not come.
+    b.shutdown();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while rx.try_recv().is_ok() {}
+    let rec = a
+        .submit(&Principal::user("alice"), to_node(&b, "for b"), None)
+        .unwrap();
+    let seq = until("bundle on air", || loop {
+        match rx.try_recv() {
+            // Its key is left out, so without a's key it reads as needing one.
+            Ok((_, f)) => match Frame::decode(&f).map(|g| g.body) {
+                Some(Body::Bundle(w)) => return Some(w.seq),
+                Some(Body::NeedKey { seq }) => return Some(seq),
+                _ => {}
+            },
+            Err(_) => return None,
+        }
+    })
+    .await;
+    let ack = Frame {
+        from: idb,
+        to: ida,
+        body: Body::Ack {
+            src: ida,
+            seq,
+            status: AckStatus::Accepted,
+            have: None,
+            sig: None,
+        },
+    };
+    let mallory = am_crypto::NodeKey::from_seed(&[99; 32]);
+    let with_a = mallory
+        .pair_key(&am_crypto::NodeKey::from_seed(&[98; 32]).public())
+        .unwrap();
+    let dropped = || status(&a)["counters"]["unsealed_dropped"].as_u64().unwrap();
+    let before = dropped();
+    for (i, seal) in [None, Some(Seal::Mac(&with_a)), Some(Seal::Sign(&mallory))]
+        .into_iter()
+        .enumerate()
+    {
+        let sealing = seal.map(|seal| Sealing {
+            seal,
+            session: 1,
+            counter: 1_000 + i as u64,
+        });
+        air.send((0, ack.encode_sealed(Enc::default(), sealing.as_ref())))
+            .unwrap();
+    }
+    until("forged acks dropped", || {
+        (dropped() >= before + 3).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_ne!(a.message(&rec.id).unwrap().state, Lifecycle::Delivered);
+    assert_eq!(held(&a), 1, "a keeps its copy");
+    a.shutdown();
 }

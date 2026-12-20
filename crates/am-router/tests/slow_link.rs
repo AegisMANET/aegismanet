@@ -105,9 +105,10 @@ async fn nodes_with(n: usize, loss: Loss, extra: &str) -> (Vec<Node>, Arc<Mutex<
     (ns, log)
 }
 
-/// Router frame kind of a KISS data frame (port byte, then the router frame).
+/// Router frame kind of a KISS data frame (port byte, then the router frame), without
+/// the long-ids and sealed bits.
 fn kind_of(kiss: &[u8]) -> u8 {
-    kiss.get(4).map_or(0, |k| k & 0x7f)
+    kiss.get(4).map_or(0, |k| k & 0x3f)
 }
 
 fn air(streams: Vec<tokio::net::TcpStream>, log: Arc<Mutex<Vec<OnAir>>>, loss: Loss) {
