@@ -236,6 +236,41 @@ pub async fn router(State(st): State<AppState>, h: HeaderMap) -> R {
 }
 
 #[derive(Deserialize)]
+pub struct PointQuery {
+    lat: f64,
+    lng: f64,
+}
+
+/// The H3 cells at a point, for addressing area messages from the gateway map: the
+/// area cell (resolution 5, about 17 km) and the region (resolution 3, about 120 km),
+/// each with its outline, and the Maidenhead locator.
+pub async fn geo_cell(State(st): State<AppState>, h: HeaderMap, Q(q): Q<PointQuery>) -> R {
+    use am_geo::Cell;
+    principal(&st, &h)?;
+    if !((-90.0..=90.0).contains(&q.lat) && (-180.0..=180.0).contains(&q.lng)) {
+        return Err(ApiError::bad("latitude or longitude out of range"));
+    }
+    let cell = |res: u8| -> Result<Value, ApiError> {
+        let c = Cell::from_lat_lng(q.lat, q.lng, res)
+            .map_err(|_| ApiError::bad("latitude or longitude out of range"))?;
+        let (lat, lng) = c.center();
+        Ok(json!({
+            "cell": format!("{:x}", c.to_u64()),
+            "center": [lat, lng],
+            "area_km2": c.area_km2().round(),
+            "outline": c.boundary().iter().map(|(a, o)| [*a, *o]).collect::<Vec<_>>(),
+        }))
+    };
+    Ok(Json(json!({
+        "lat": q.lat,
+        "lng": q.lng,
+        "area": cell(Cell::AREA_RES)?,
+        "region": cell(Cell::REGION_RES)?,
+        "maidenhead": am_geo::maidenhead(q.lat, q.lng, 3).ok(),
+    })))
+}
+
+#[derive(Deserialize)]
 pub struct LogQuery {
     limit: Option<usize>,
 }

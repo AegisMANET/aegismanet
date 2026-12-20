@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 am-host = { workspace = true }
 am-forms = { workspace = true, features = ["std"] }
+am-geo = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

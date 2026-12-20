@@ -51,6 +51,7 @@ name = "am-app-api"
 version = "0.1.0"
 dependencies = [
  "am-forms",
+ "am-geo",
  "am-host",
  "axum",
  "base64 0.23.1",

@@ -155,6 +155,9 @@ function svg(tag, attrs = {}, ...kids) {
   return e;
 }
 const EGRESS = [[1, "licence-free"], [2, "amateur"], [4, "bridge"]];
+// am_catalog::Reach flags, from the gateway's own dial-back check.
+const REACH = [[1, "IPv6 open"], [2, "IPv6 behind a firewall (rendezvous)"], [4, "public IPv4"], [8, "IPv4 port-mapped"], [16, "IPv4 behind NAT"], [32, "via a relay"]];
+const reachText = (b) => (b ? REACH.filter(([f]) => b & f).map(([, t]) => t).join(", ") : "not checked yet");
 const egressText = (b) => EGRESS.filter(([f]) => b & f).map(([, t]) => t).join(", ") || "none";
 // One colour per organisation, from its id; grey when none was checked.
 function orgColour(org) {
@@ -162,6 +165,35 @@ function orgColour(org) {
   let h = 0;
   for (const ch of org) h = (h * 31 + ch.charCodeAt(0)) % 360;
   return "hsl(" + h + " 70% 45%)";
+}
+// What a click on the gateway map shows: the cells at that point, each with buttons to
+// copy its id or address a message to it, and the gateway's details if one was clicked.
+let composeTo = null; // { kind, to } for the Messages page to start with
+function composeMessage(kind, to) { composeTo = { kind, to }; show("messages"); }
+function cellRow(label, c, what) {
+  return [label, el("span", {}, el("code", {}, c.cell), " ",
+    el("button", { class: "act", on: { click: () => copyText(c.cell, "the cell id") } }, "Copy"), " ",
+    el("button", { class: "act", on: { click: () => composeMessage("area", c.cell) } }, "Message " + what),
+    el("span", { class: "muted" }, " about " + c.area_km2.toLocaleString() + " km\u00b2"))];
+}
+function cellInfo(c, g, source) {
+  const rows = [
+    ["Point", c.lat.toFixed(4) + ", " + c.lng.toFixed(4) + (c.maidenhead ? " (" + c.maidenhead + ")" : "")],
+    cellRow("Area cell (H3 res 5)", c.area, "this area"),
+    cellRow("Region (H3 res 3)", c.region, "this region"),
+  ];
+  const parts = [el("h4", {}, g ? "Gateway " + (nodeNames[g.node_id] || shortId(g.node_id)) + (g.me ? " (this gateway)" : "") : "Selected point"),
+    el("p", { class: "muted" }, g ? "The cells are the gateway's home cell (where it is, to about 17 km) and its region." : "The filled hexagon is the area cell; the dashed one its region. A message to a cell reaches every node inside it.")];
+  if (g) rows.push(
+    ["Node id", el("span", {}, el("code", {}, g.node_id), " ",
+      el("button", { class: "act", on: { click: () => copyText(g.node_id, "the node id") } }, "Copy"), " ",
+      el("button", { class: "act", on: { click: () => composeMessage("node", g.node_id) } }, "Message this gateway"))],
+    ["Serves", g.regions.map((r) => el("code", {}, r)).flatMap((e, i) => (i ? [", ", e] : [e]))],
+    ["Radio out", egressText(g.egress)],
+    ["Reachable", reachText(g.reach)],
+    ["Organisation", g.org ? el("code", {}, g.org) : el("span", { class: "muted" }, source === "catalog" ? "none checked" : "not checked here")],
+    ["Record expires in", g.expires_in_min + " min"]);
+  return el("div", {}, ...parts, table(["", ""], rows));
 }
 function gatewayMap(map) {
   const gws = map.gateways || [];
@@ -215,11 +247,32 @@ function gatewayMap(map) {
     const tip = (name ? name + " " : "") + shortId(g.node_id) + (g.me ? " (this gateway)" : "") +
       "\nRadio out: " + egressText(g.egress) + "\nOrganisation: " + (g.org || (map.source === "catalog" ? "none checked" : "not checked here")) +
       "\nServes " + g.regions.length + " region" + (g.regions.length === 1 ? "" : "s") + "\nRecord expires in " + g.expires_in_min + " min";
-    layer.append(svg("polygon", { points: pts(out[g.home_outline] || []), fill: col, "fill-opacity": g.me ? "0.9" : "0.6", stroke: g.me ? "currentColor" : col, class: "gw-line" },
-      svg("title", {}, tip)));
+    const home = svg("polygon", { points: pts(out[g.home_outline] || []), fill: col, "fill-opacity": g.me ? "0.9" : "0.6", stroke: g.me ? "currentColor" : col, class: "gw-line", style: "cursor: pointer" },
+      svg("title", {}, tip));
+    home.gateway = g;
+    layer.append(home);
   }
+  const picked = svg("g");
   const map_ = svg("svg", { viewBox: vb.join(" "), role: "img", "aria-label": "Map of " + gws.length + " gateways and their regions",
-    style: "width: 100%; max-width: 48rem; height: 28rem; border: 1px solid var(--b); border-radius: 8px; touch-action: none; cursor: grab" }, base, layer);
+    style: "width: 100%; max-width: 48rem; height: 28rem; border: 1px solid var(--b); border-radius: 8px; touch-action: none; cursor: grab" }, base, layer, picked);
+  const info = el("div", {}, el("p", { class: "muted" }, "Click the map for the H3 cells there, to address a message to that area; click a gateway's small hexagon for its details."));
+  // A click (not a drag): the cells at that point from the node, and the gateway if one was hit.
+  const pick = async (e, g) => {
+    const p = map_.createSVGPoint(); p.x = e.clientX; p.y = e.clientY;
+    const q = p.matrixTransform(map_.getScreenCTM().inverse());
+    const [lat, lng] = g ? g.center : [-q.y, q.x / k];
+    let c;
+    try { c = await api("GET", "/geo/cell?lat=" + lat.toFixed(5) + "&lng=" + lng.toFixed(5)); } catch (err) { showErr(err.message); return; }
+    picked.replaceChildren(svg("polygon", { points: pts(c.region.outline), fill: "none", stroke: "currentColor", "stroke-width": sw(), "stroke-dasharray": (vb[2] / 120).toFixed(4) }),
+      svg("polygon", { points: pts(c.area.outline), fill: "currentColor", "fill-opacity": "0.25", stroke: "currentColor", "stroke-width": sw() }));
+    info.replaceChildren(cellInfo(c, g, map.source));
+  };
+  map_.addEventListener("click", (e) => {
+    if (moved) return;
+    let t = e.target;
+    while (t && t !== map_ && !t.gateway) t = t.parentNode;
+    pick(e, t && t.gateway);
+  });
   const apply = () => {
     map_.setAttribute("viewBox", vb.join(" "));
     for (const e of layer.querySelectorAll(".gw-line")) e.setAttribute("stroke-width", sw());
@@ -234,16 +287,18 @@ function gatewayMap(map) {
     vb = [vb[0] + (vb[2] - w) * fx, vb[1] + (vb[3] - h) * fy, w, h];
     apply();
   }, { passive: false });
-  let drag = null;
-  map_.addEventListener("pointerdown", (e) => { drag = [e.clientX, e.clientY, vb[0], vb[1]]; map_.setPointerCapture(e.pointerId); });
+  let drag = null, moved = false;
+  map_.addEventListener("pointerdown", (e) => { drag = [e.clientX, e.clientY, vb[0], vb[1]]; moved = false; });
   map_.addEventListener("pointermove", (e) => {
     if (!drag) return;
+    if (!moved && Math.hypot(e.clientX - drag[0], e.clientY - drag[1]) < 4) return;
+    if (!moved) { moved = true; map_.setPointerCapture(e.pointerId); }
     const r = map_.getBoundingClientRect();
     const s = Math.max(vb[2] / r.width, vb[3] / r.height);
     vb = [drag[2] - (e.clientX - drag[0]) * s, drag[3] - (e.clientY - drag[1]) * s, vb[2], vb[3]];
     map_.setAttribute("viewBox", vb.join(" "));
   });
-  map_.addEventListener("pointerup", () => { if (drag) { drag = null; drawBase(); } });
+  map_.addEventListener("pointerup", () => { if (drag) { drag = null; if (moved) drawBase(); } });
   apply();
   loadWorld().then(drawBase).catch((e) => console.warn(e));
   const rows = gws.slice().sort((a, b) => (b.me - a.me) || a.node_id.localeCompare(b.node_id)).map((g) => [
@@ -252,7 +307,8 @@ function gatewayMap(map) {
     g.expires_in_min + " min"]);
   return el("div", {}, intro, map_,
     el("div", {}, el("button", { class: "act", on: { click: () => { vb = fit.slice(); apply(); } } }, "Fit gateways"),
-      el("span", { class: "muted" }, " Scroll to zoom, drag to move. Hover a small hexagon for details.")),
+      el("span", { class: "muted" }, " Scroll to zoom, drag to move, click for cells and details.")),
+    info,
     table(["Gateway", "Radio out", "Regions", "Organisation", "Record expires in"], rows));
 }
 let refreshTimer = null;
@@ -918,6 +974,7 @@ const views = {
     const kind = el("select", {}, ["node", "channel", "area", "role", "neighbourhood"].map((x) => el("option", {}, x)));
     const to = el("input", { placeholder: "node id / channel / H3 cell / role / hops", size: 36 });
     const body = el("textarea", { placeholder: "Message" });
+    if (composeTo) { kind.value = composeTo.kind; to.value = composeTo.to; composeTo = null; }
     const destination = () => {
       const k = kind.value, t = to.value.trim();
       return k === "node" ? { kind: k, id: t } : k === "channel" ? { kind: k, name: t } : k === "area" ? { kind: k, cell: t }
