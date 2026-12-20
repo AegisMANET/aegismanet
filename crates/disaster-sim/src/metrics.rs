@@ -259,6 +259,12 @@ pub struct Counters {
     /// Airtime on working slots, ms.
     #[serde(default)]
     pub ch_slot_airtime_ms: u64,
+    /// Per radio (scenario order): data frames delivered over it.
+    #[serde(default)]
+    pub frames_by_radio: Vec<u64>,
+    /// Per radio: data frames lost to collisions or a deaf receiver.
+    #[serde(default)]
+    pub ch_lost_by_radio: Vec<u64>,
     /// Transient nodes that arrived.
     pub arrivals: u64,
     /// Nodes that left for good (transients and evacuees).
