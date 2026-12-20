@@ -62,6 +62,38 @@
 //! times at most; a station that never answers stays heard-only until it is heard
 //! again after the back-off. Faster links keep the per-contact hellos.
 //!
+//! ## Sealed frames
+//!
+//! Bundles, cancels, names, beacons and gateway records are signed by whoever made
+//! them. The frames that drive a contact (`Hello`, `Ack`, `Qsy`) are sealed by their
+//! sender (issue 67), on every link but leaf links, so that no one else can end a
+//! flight with a false ack, tell a node that a neighbour holds everything, or send it
+//! off the calling channel:
+//!
+//! - **Frames to one station** carry an 8-byte tag under the key the two share
+//!   ([`am_crypto::NodeKey::pair_key`], from their node keys; nothing goes on the air
+//!   to agree it) and a counter: 9 or 10 bytes. A sender that does not hold the
+//!   recipient's key yet signs instead.
+//! - **Hellos to everyone** (on shared radio channels) are signed: 64 bytes and the
+//!   counter. The hello interval follows the hello's size, so this costs fewer
+//!   hellos, not more airtime.
+//! - **Checking.** A hello is checked in the session it names and is the only frame
+//!   that moves a station to a new session; acks and slot moves are checked in the
+//!   session of its last hello. A counter is taken once, and up to 63 back of the
+//!   highest seen (a queue lets acks pass hellos). Frames that fail are dropped and
+//!   counted (`unsealed_dropped`, `replays_dropped`).
+//! - **What counts as hearing a station.** Only a sealed frame keeps its contact
+//!   alive or moves it to a better link. An `Ident` is not sealed: a session in it
+//!   that differs from the station's hello only brings our next hello forward, and
+//!   the station, if it really restarted, opens the contact again with a sealed hello.
+//! - **Limits.** An overheard slot move cannot be checked by a third station; it only
+//!   marks the slot busy for a while. After this node restarts it has forgotten the
+//!   counters, so a frame recorded earlier in a neighbour's current session can be
+//!   taken once more: it repeats what that neighbour really said. A hello recorded in
+//!   a neighbour's earlier session, played back, makes the contact start again until
+//!   the neighbour's next hello. Sealing hides nothing, so it is allowed on amateur
+//!   bands.
+//!
 //! ## Calling channel and working slots
 //!
 //! On a radio link whose driver can retune (it reports `slots` in its capabilities,
@@ -635,6 +667,13 @@ struct Counters {
     /// Bundles a peer refused (rejected, expired, invalid), not offered to it again
     /// during that contact.
     bundles_refused_by_peer: u64,
+    /// Hellos, acks and slot moves dropped because they were not sealed, or their
+    /// seal did not check (issue 67).
+    unsealed_dropped: u64,
+    /// Sealed frames dropped because they were heard before (replayed).
+    replays_dropped: u64,
+    /// Ident sessions that did not match the session of the station's last hello.
+    ident_session_mismatches: u64,
     bytes_in: u64,
     bytes_out: u64,
 }
@@ -714,6 +753,53 @@ pub struct Router {
     /// (link, when due, when scheduled).
     pending_hellos: BTreeMap<(NodeId, CarrierClass), (LinkId, u64, u64)>,
     saved_seq: u32,
+    /// Counter of the sealed frames sent in this session (see "Sealed frames").
+    seal_counter: u64,
+    /// Keys shared with other stations, from their public keys in [`Router::keys`].
+    pair_keys: HashMap<NodeId, [u8; 32]>,
+    /// Each station's session and seal counters as last authenticated.
+    peer_seals: HashMap<NodeId, PeerSeal>,
+}
+
+/// What a station's sealed frames have shown so far: its session, and which counters
+/// near the highest have been seen, so a frame replayed on the air is not taken twice.
+#[derive(Debug, Clone, Copy)]
+struct PeerSeal {
+    session: u32,
+    high: u64,
+    /// Bit `i`: counter `high - i` seen.
+    seen: u64,
+}
+
+impl PeerSeal {
+    const fn new(session: u32, counter: u64) -> Self {
+        Self {
+            session,
+            high: counter,
+            seen: 1,
+        }
+    }
+
+    /// Take `counter` if it has not been seen and is not too far behind the highest.
+    /// Frames may arrive out of order (a queue lets acks pass hellos), so up to 63
+    /// counters back are still taken once each.
+    fn take(&mut self, counter: u64) -> bool {
+        if counter > self.high {
+            let shift = counter - self.high;
+            self.seen = if shift >= 64 { 0 } else { self.seen << shift };
+            self.seen |= 1;
+            self.high = counter;
+            return true;
+        }
+        let back = self.high - counter;
+        if back >= 64 {
+            return false;
+        }
+        let bit = 1u64 << back;
+        let fresh = self.seen & bit == 0;
+        self.seen |= bit;
+        fresh
+    }
 }
 
 impl std::fmt::Debug for Router {
@@ -1011,6 +1097,9 @@ impl Router {
             last_gc_ms: now,
             pending_hellos: BTreeMap::new(),
             saved_seq: 0,
+            seal_counter: 0,
+            pair_keys: HashMap::new(),
+            peer_seals: HashMap::new(),
         };
         r.load(now)?;
         r.radio = crate::radiolog::RadioLog::new(r.dir.as_deref());
@@ -1490,14 +1579,33 @@ impl Router {
                     .is_some_and(|c| !c.send_key),
         };
         self.frag_msg = self.frag_msg.wrapping_add(1);
+        let seal_it = !info.leaf && sealed_kind(&body);
+        let mtu = info.mtu;
         let frame = Frame {
             from: self.me.0,
             to,
             body,
         };
-        let pieces = frame.encode_for(info.mtu, self.frag_msg, enc);
+        let pair = if seal_it && to != EVERYONE {
+            self.pair_key(NodeId(to))
+        } else {
+            None
+        };
+        let pieces = if seal_it {
+            self.seal_counter += 1;
+            let sealing = crate::wire::Sealing {
+                seal: pair
+                    .as_ref()
+                    .map_or(crate::wire::Seal::Sign(&self.key), crate::wire::Seal::Mac),
+                session: self.session,
+                counter: self.seal_counter,
+            };
+            frame.encode_for_sealed(mtu, self.frag_msg, enc, Some(&sealing))
+        } else {
+            frame.encode_for(mtu, self.frag_msg, enc)
+        };
         if pieces.is_empty() {
-            tracing::warn!(%link, mtu = info.mtu, "frame too large for the link");
+            tracing::warn!(%link, mtu, "frame too large for the link");
             self.too_large = true;
             return false;
         }
@@ -1777,6 +1885,7 @@ impl Router {
             let Some(l) = self.links.get_mut(&link) else {
                 continue;
             };
+            // A hello to everyone is signed (see "Sealed frames").
             l.hello_bytes = Frame {
                 from: self.me.0,
                 to: EVERYONE,
@@ -1786,7 +1895,8 @@ impl Router {
             .iter()
             .map(Vec::len)
             .sum::<usize>()
-            .max(1);
+            .max(1)
+                + SIGNED_SEAL_BYTES;
             l.next_hello_ms = now + jitter(l.hello_every_ms.unwrap_or(IDENT_MAX_MS), 250);
             for key in open {
                 if let Some(c) = self.contacts.get_mut(&key) {
@@ -1945,7 +2055,7 @@ impl Router {
         if info.leaf || info.ident_every_ms.is_none() {
             return;
         }
-        let Some(carrier) = self.heard(peer, link, now) else {
+        let Some(carrier) = self.heard(peer, link, now, false) else {
             return;
         };
         if !self.contacts.contains_key(&(peer, carrier)) {
@@ -1954,12 +2064,23 @@ impl Router {
         }
     }
 
-    /// Note that `peer` was heard on `link`; switch its contact to this link if better.
-    fn heard(&mut self, peer: NodeId, link: &LinkId, now: u64) -> Option<CarrierClass> {
+    /// Note that `peer` was heard on `link`. A frame whose seal checked (`authentic`)
+    /// also keeps its contact alive and moves the contact to this link if it is
+    /// better; any frame could be a replay or carry a false sender.
+    fn heard(
+        &mut self,
+        peer: NodeId,
+        link: &LinkId,
+        now: u64,
+        authentic: bool,
+    ) -> Option<CarrierClass> {
         let info = self.links.get_mut(link)?;
         info.peers.insert(peer, now);
         let carrier = info.carrier;
         let this_rank = rank(info.interface);
+        if !authentic {
+            return Some(carrier);
+        }
         if let Some(c) = self.contacts.get_mut(&(peer, carrier)) {
             c.last_heard_ms = now;
             if &c.link != link && c.flight.is_none() {
@@ -1992,7 +2113,7 @@ impl Router {
             shorts: self.links.get(link).map(|l| &l.shorts),
             keys: &self.keys,
         };
-        let Some(f) = Frame::decode_with(data, &dir) else {
+        let Some((f, opened)) = Frame::decode_sealed(data, &dir) else {
             return;
         };
         if f.from == self.me.0 {
@@ -2005,8 +2126,19 @@ impl Router {
             self.stats.unresolved_frames += 1;
             return;
         }
+        let overheard = f.to != EVERYONE && f.to != self.me.0;
+        let leaf_link = self.links.get(link).is_some_and(|l| l.leaf);
+        // Hellos, acks and slot moves count only when sealed by their sender (see
+        // "Sealed frames"); on a leaf link nothing is sealed, and frames for other
+        // nodes cannot be checked here.
+        let authentic =
+            leaf_link || (!overheard && opened.as_ref().is_some_and(|o| self.check_seal(&f, o)));
+        if !authentic && !overheard && opened.is_none() && sealed_kind(&f.body) {
+            self.stats.unsealed_dropped += 1;
+        }
         let qsy = match f.body {
-            Body::Qsy { slot, ok } => Some((slot, ok)),
+            // An overheard proposal only marks a slot busy for a while.
+            Body::Qsy { slot, ok } if authentic || overheard => Some((slot, ok)),
             _ => None,
         };
         let effects = self
@@ -2019,7 +2151,6 @@ impl Router {
         }
         // Pieces are logged once, as the whole frame, when they are joined; pieces of
         // frames for other nodes are logged as they are overheard.
-        let overheard = f.to != EVERYONE && f.to != self.me.0;
         if let Some(carrier) = self
             .links
             .get(link)
@@ -2051,10 +2182,12 @@ impl Router {
             return;
         }
         let peer = NodeId(f.from);
-        let Some(carrier) = self.heard(peer, link, now) else {
+        let Some(carrier) = self.heard(peer, link, now, authentic) else {
             return;
         };
-        let leaf_link = self.links.get(link).is_some_and(|l| l.leaf);
+        if !authentic && sealed_kind(&f.body) {
+            return;
+        }
         if leaf_link && !self.contacts.contains_key(&(peer, carrier)) {
             self.open_leaf_contact(peer, carrier, link, now);
         }
@@ -2186,6 +2319,67 @@ impl Router {
         self.keys.insert(node, *public);
     }
 
+    /// The key this node shares with `peer`, if its public key is known.
+    fn pair_key(&mut self, peer: NodeId) -> Option<[u8; 32]> {
+        if let Some(k) = self.pair_keys.get(&peer) {
+            return Some(*k);
+        }
+        let k = self.key.pair_key(self.keys.get(&peer)?)?;
+        if self.pair_keys.len() >= KEYS_KEPT {
+            self.pair_keys.clear();
+        }
+        self.pair_keys.insert(peer, k);
+        Some(k)
+    }
+
+    /// Whether the seal on `f` is its sender's and the frame is new (see "Sealed
+    /// frames"). A hello's seal is checked in the session it names, and a hello is the
+    /// only frame that moves a station to a new session; other frames are checked in
+    /// the session of its last hello.
+    fn check_seal(&mut self, f: &Frame, o: &crate::wire::Opened) -> bool {
+        let peer = NodeId(f.from);
+        let known = self.peer_seals.get(&peer).copied();
+        let session = match &f.body {
+            Body::Hello(h) => Some(h.session),
+            _ => known.map(|k| k.session),
+        };
+        let Some(session) = session else {
+            self.stats.unsealed_dropped += 1;
+            return false;
+        };
+        let ok = match &o.tag {
+            crate::wire::Tag::Mac(_) => self
+                .pair_key(peer)
+                .is_some_and(|k| o.check_mac(f, session, &k)),
+            crate::wire::Tag::Sig(_) => self
+                .keys
+                .get(&peer)
+                .is_some_and(|p| o.check_sig(f, session, p)),
+        };
+        if !ok {
+            self.stats.unsealed_dropped += 1;
+            return false;
+        }
+        match self.peer_seals.get_mut(&peer) {
+            Some(s) if s.session == session => {
+                if !s.take(o.counter) {
+                    self.stats.replays_dropped += 1;
+                    return false;
+                }
+            }
+            _ => {
+                if self.peer_seals.len() >= KEYS_KEPT {
+                    let contacts = &self.contacts;
+                    self.peer_seals
+                        .retain(|n, _| contacts.keys().any(|(p, _)| p == n));
+                }
+                self.peer_seals
+                    .insert(peer, PeerSeal::new(session, o.counter));
+            }
+        }
+        true
+    }
+
     fn on_ident(
         &mut self,
         peer: NodeId,
@@ -2205,12 +2399,16 @@ impl Router {
         }
         let l = c.link.clone();
         if c.peer_session.is_some_and(|s| s != session) {
-            // The peer restarted.
-            self.open_later(peer, carrier, &l, now, out);
-        } else if c.hello_rcvd_ms.is_some() {
-            // The peer may have lost its side of the contact (its link went down and up):
-            // a refresh hello lets it reopen. On a shared radio channel the next one to
-            // everyone comes sooner.
+            // The peer may have restarted, but an ident is not sealed: anyone could
+            // send it. Our refresh hello makes a restarted peer, which has no contact
+            // with us, open one with a sealed hello in its new session; only that
+            // reopens the contact here (issue 67).
+            self.stats.ident_session_mismatches += 1;
+        }
+        if c.hello_rcvd_ms.is_some() {
+            // The peer may have lost its side of the contact (its link went down and up,
+            // or it restarted): a refresh hello lets it reopen. On a shared radio
+            // channel the next one to everyone comes sooner.
             if self.shared(&l) {
                 self.hello_soon(&l, now);
             } else {
@@ -3974,6 +4172,15 @@ fn bitrate(caps: &am_host::caps::LinkCapabilities) -> u32 {
 /// frame replaces it there (issue 63): acks and SOS bundles first, then small control
 /// frames, then responder bundles, then the rest. A resend of a bundle replaces a copy
 /// still queued; a newer hello or ident replaces an older one.
+/// Typical size of the seal on a signed frame: the counter varint and the signature.
+const SIGNED_SEAL_BYTES: usize = 3 + am_crypto::SIGNATURE_LEN;
+
+/// Frames that drive the contact protocol, sealed by their sender on every link but
+/// leaf links (issue 67).
+const fn sealed_kind(b: &Body) -> bool {
+    matches!(b, Body::Hello(_) | Body::Ack { .. } | Body::Qsy { .. })
+}
+
 fn tx_class_key(to: [u8; 16], body: &Body) -> (TxClass, Option<u64>) {
     match body {
         Body::Ack { .. } => (TxClass::Urgent, None),

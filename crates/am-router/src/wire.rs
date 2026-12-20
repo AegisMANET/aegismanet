@@ -58,9 +58,13 @@
 //!   bundle (from an older router's store) is carried whole behind flag
 //!   [`BF_LEGACY`], because its signature is over its old bytes.
 //! - **Ack.** Bundle id, then status in the low bits of a byte whose high bits say
-//!   whether a bitmap of the pieces received (issue 65) or a signature (issue 67)
-//!   follows. Version 3 routers encode and decode both; the router does not use them
-//!   yet.
+//!   whether a bitmap of the pieces received (issue 65) or a signature follows. The
+//!   router sends the bitmap with [`AckStatus::Pieces`]; the signature is reserved
+//!   for receipts that must be checked beyond the contact (acks themselves are
+//!   sealed, below).
+//! - **Seal.** A frame may be sealed by its sender (issue 67): kind bit [`SEALED`],
+//!   then a counter and a MAC tag or a signature before the body. See [`Sealing`].
+//!   The router seals hellos, acks and slot moves.
 //! - **Frag.** Message number (2 bytes), index (1), count (1): 4 bytes, not 8.
 //!
 //! The bundle payload is the router's business, not this module's: the router writes
@@ -84,6 +88,9 @@ pub const FRAG_HEADER: usize = 4 + 2 + 2;
 pub const FRAG_HEADER_V3: usize = 2 + 1 + 1;
 /// Version 3 kind bit: the header carries full 16-byte node ids.
 pub const LONG_IDS: u8 = 0x80;
+/// Version 3 kind bit: the frame is sealed (issue 67): a counter and a MAC tag or a
+/// signature follow the header. See [`Sealing`].
+pub const SEALED: u8 = 0x40;
 /// Most pieces one frame may be split into.
 pub const MAX_PIECES: u16 = 128;
 /// Recipient meaning "everyone on the link".
@@ -133,6 +140,7 @@ const AF_STATUS: u8 = 0x0f;
 pub const HAVE_MAX_BYTES: usize = (MAX_PIECES as usize).div_ceil(8);
 
 const TOMB_CONTEXT: &[u8] = b"aegismanet cancel v1";
+const SEAL_CONTEXT: &[u8] = b"aegismanet seal v1";
 const NAME_CONTEXT: &[u8] = b"aegismanet name v1";
 /// Longest name, in bytes.
 pub const NAME_MAX_BYTES: usize = 255;
@@ -884,6 +892,103 @@ impl Enc {
     };
 }
 
+/// What seals a frame (issue 67).
+#[derive(Clone, Copy)]
+pub enum Seal<'a> {
+    /// A [`am_crypto::MAC_LEN`]-byte tag under the key the sender shares with the
+    /// recipient ([`am_crypto::NodeKey::pair_key`]).
+    Mac(&'a [u8; 32]),
+    /// The sender's Ed25519 signature: for frames to everyone, and to a recipient
+    /// whose key the sender does not hold yet.
+    Sign(&'a am_crypto::NodeKey),
+}
+
+/// How to seal a version 3 frame: the seal, the sender's session and a counter that
+/// grows with every sealed frame the sender sends in that session.
+///
+/// A sealed frame sets [`SEALED`] in its kind byte and carries, after the header, a
+/// varint of `counter << 1` (plus 1 for a signature) and then the tag (8 bytes) or
+/// the signature (64). Both cover a fixed layout: a context string, the full sender
+/// and recipient ids, the kind, the session, the counter and the body as sent. The
+/// session is not sent: the receiver takes it from the hello it is in, or from the
+/// sender's last hello. Bundles, names and the like are signed by whoever made them
+/// and need no seal; fragments are not sealed, the frame they carry is.
+#[derive(Clone, Copy)]
+pub struct Sealing<'a> {
+    /// MAC or signature.
+    pub seal: Seal<'a>,
+    /// The sender's session.
+    pub session: u32,
+    /// The sender's seal counter.
+    pub counter: u64,
+}
+
+/// A seal's tag as received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tag {
+    /// A MAC tag under the pair key.
+    Mac([u8; am_crypto::MAC_LEN]),
+    /// The sender's signature.
+    Sig([u8; SIGNATURE_LEN]),
+}
+
+/// The seal a frame arrived with, for the receiver to check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    /// The sender's counter.
+    pub counter: u64,
+    /// The tag or signature.
+    pub tag: Tag,
+    kind: u8,
+    body: Vec<u8>,
+}
+
+impl Opened {
+    fn message(&self, f: &Frame, session: u32) -> Vec<u8> {
+        seal_message(&f.from, &f.to, self.kind, session, self.counter, &self.body)
+    }
+
+    /// Whether the frame `f` it came with is sealed with a MAC under `key` in the
+    /// sender's `session`.
+    #[must_use]
+    pub fn check_mac(&self, f: &Frame, session: u32, key: &[u8; 32]) -> bool {
+        match &self.tag {
+            Tag::Mac(t) => am_crypto::mac_ok(key, &self.message(f, session), t),
+            Tag::Sig(_) => false,
+        }
+    }
+
+    /// Whether the frame `f` it came with is signed by `public` in the sender's
+    /// `session`.
+    #[must_use]
+    pub fn check_sig(&self, f: &Frame, session: u32, public: &[u8; PUBLIC_LEN]) -> bool {
+        match &self.tag {
+            Tag::Sig(s) => am_crypto::verify(public, &self.message(f, session), s),
+            Tag::Mac(_) => false,
+        }
+    }
+}
+
+/// The bytes a seal covers.
+fn seal_message(
+    from: &[u8; 16],
+    to: &[u8; 16],
+    kind: u8,
+    session: u32,
+    counter: u64,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut m = Vec::with_capacity(SEAL_CONTEXT.len() + 45 + body.len());
+    m.extend_from_slice(SEAL_CONTEXT);
+    m.extend_from_slice(from);
+    m.extend_from_slice(to);
+    m.push(kind);
+    m.extend_from_slice(&session.to_be_bytes());
+    m.extend_from_slice(&counter.to_be_bytes());
+    m.extend_from_slice(body);
+    m
+}
+
 /// What a receiver knows about the stations on a link, to read version 3 frames.
 pub trait Directory {
     /// The node id whose short id this is, if exactly one such node is known.
@@ -939,6 +1044,12 @@ impl Frame {
     /// Encode in version 3.
     #[must_use]
     pub fn encode_with(&self, enc: Enc) -> Vec<u8> {
+        self.encode_sealed(enc, None)
+    }
+
+    /// Encode in version 3, sealed if `sealing` says how.
+    #[must_use]
+    pub fn encode_sealed(&self, enc: Enc, sealing: Option<&Sealing<'_>>) -> Vec<u8> {
         let long = self.long_ids(enc);
         let mut w = Vec::with_capacity(HEADER + 64);
         w.extend_from_slice(&MAGIC);
@@ -956,7 +1067,8 @@ impl Frame {
             // Never sent; kind 0 is refused by every reader.
             Body::NeedKey { .. } => 0,
         };
-        w.push(if long { kind | LONG_IDS } else { kind });
+        let flags = if long { LONG_IDS } else { 0 } | if sealing.is_some() { SEALED } else { 0 };
+        w.push(kind | flags);
         if long {
             w.extend_from_slice(&self.from);
             w.extend_from_slice(&self.to);
@@ -964,6 +1076,7 @@ impl Frame {
             w.extend_from_slice(&short_id(&self.from).to_be_bytes());
             w.extend_from_slice(&short_id(&self.to).to_be_bytes());
         }
+        let body_at = w.len();
         match &self.body {
             Body::Ident { public, session } => {
                 w.extend_from_slice(public);
@@ -1065,6 +1178,28 @@ impl Frame {
             }
             Body::NeedKey { .. } => {}
         }
+        if let Some(s) = sealing {
+            let m = seal_message(
+                &self.from,
+                &self.to,
+                kind,
+                s.session,
+                s.counter,
+                &w[body_at..],
+            );
+            let mut seal = Vec::with_capacity(10 + SIGNATURE_LEN);
+            match s.seal {
+                Seal::Mac(key) => {
+                    put_var(&mut seal, s.counter << 1);
+                    seal.extend_from_slice(&am_crypto::mac(key, &m));
+                }
+                Seal::Sign(key) => {
+                    put_var(&mut seal, s.counter << 1 | 1);
+                    seal.extend_from_slice(&key.sign(&m));
+                }
+            }
+            w.splice(body_at..body_at, seal);
+        }
         w
     }
 
@@ -1079,21 +1214,29 @@ impl Frame {
     /// frame. Short ids that `dir` cannot resolve become [`unresolved`] stand-ins.
     #[must_use]
     pub fn decode_with(b: &[u8], dir: &impl Directory) -> Option<Self> {
+        Self::decode_sealed(b, dir).map(|(f, _)| f)
+    }
+
+    /// As [`Frame::decode_with`], with the frame's seal, if it has one, for the
+    /// receiver to check ([`Opened::check_mac`], [`Opened::check_sig`]).
+    #[must_use]
+    pub fn decode_sealed(b: &[u8], dir: &impl Directory) -> Option<(Self, Option<Opened>)> {
         let mut r = Reader(b);
         if r.arr::<2>()? != MAGIC {
             return None;
         }
         match r.u8()? {
-            v if (MIN_VERSION..VERSION).contains(&v) => Self::decode_legacy(r),
+            v if (MIN_VERSION..VERSION).contains(&v) => Self::decode_legacy(r).map(|f| (f, None)),
             VERSION => Self::decode_v3(r, dir),
             _ => None,
         }
     }
 
-    fn decode_v3(mut r: Reader<'_>, dir: &impl Directory) -> Option<Self> {
+    fn decode_v3(mut r: Reader<'_>, dir: &impl Directory) -> Option<(Self, Option<Opened>)> {
         let k = r.u8()?;
         let long = k & LONG_IDS != 0;
-        let kind = k & !LONG_IDS;
+        let sealed = k & SEALED != 0;
+        let kind = k & !(LONG_IDS | SEALED);
         let resolve = |s: u32| {
             if s == 0 {
                 EVERYONE
@@ -1109,6 +1252,18 @@ impl Frame {
             let t = r.u32()?;
             (resolve(f), resolve(t), f)
         };
+        let seal = if sealed {
+            let v = r.var()?;
+            let tag = if v & 1 == 1 {
+                Tag::Sig(r.arr()?)
+            } else {
+                Tag::Mac(r.arr()?)
+            };
+            Some((v >> 1, tag))
+        } else {
+            None
+        };
+        let body_bytes = r.0;
         // A frame that carries the sender's key names the sender exactly.
         let mut keyed = |public: &[u8; PUBLIC_LEN]| -> Option<()> {
             let id = am_crypto::node_id_of(public);
@@ -1265,14 +1420,36 @@ impl Frame {
             }
             _ => return None,
         };
-        r.0.is_empty().then_some(Self { from, to, body })
+        if !r.0.is_empty() {
+            return None;
+        }
+        let opened = seal.map(|(counter, tag)| Opened {
+            counter,
+            tag,
+            kind,
+            body: body_bytes.to_vec(),
+        });
+        Some((Self { from, to, body }, opened))
     }
 
     /// Encode in version 3, split into `Frag` frames when longer than `mtu`. Empty if
     /// the frame cannot fit even in [`MAX_PIECES`] pieces.
     #[must_use]
     pub fn encode_for(&self, mtu: usize, msg: u32, enc: Enc) -> Vec<Vec<u8>> {
-        let whole = self.encode_with(enc);
+        self.encode_for_sealed(mtu, msg, enc, None)
+    }
+
+    /// As [`Frame::encode_for`], sealed if `sealing` says how. The pieces are not
+    /// sealed; the frame they carry is.
+    #[must_use]
+    pub fn encode_for_sealed(
+        &self,
+        mtu: usize,
+        msg: u32,
+        enc: Enc,
+        sealing: Option<&Sealing<'_>>,
+    ) -> Vec<Vec<u8>> {
+        let whole = self.encode_sealed(enc, sealing);
         if whole.len() <= mtu {
             return vec![whole];
         }
@@ -2137,6 +2314,103 @@ mod tests {
     }
 
     /// Fixed bytes for other implementations to check against (the phone core, tools).
+    #[test]
+    fn sealed_frames_check_only_with_the_right_key_session_and_bytes() {
+        let a = am_crypto::NodeKey::from_seed(&[20; 32]);
+        let b = am_crypto::NodeKey::from_seed(&[21; 32]);
+        let c = am_crypto::NodeKey::from_seed(&[22; 32]);
+        let dir = Known(vec![(a.clone(), true), (b.clone(), true)]);
+        let pair = a.pair_key(&b.public()).unwrap();
+        let ack = Frame {
+            from: a.node_id(),
+            to: b.node_id(),
+            body: Body::Ack {
+                src: [3; 16],
+                seq: 300,
+                status: AckStatus::Accepted,
+                have: None,
+                sig: None,
+            },
+        };
+        let sealing = Sealing {
+            seal: Seal::Mac(&pair),
+            session: 77,
+            counter: 5,
+        };
+        let plain = ack.encode_with(Enc::COMPACT);
+        let e = ack.encode_sealed(Enc::COMPACT, Some(&sealing));
+        // A one-byte counter and an 8-byte tag.
+        assert_eq!(e.len(), plain.len() + 1 + am_crypto::MAC_LEN);
+        assert_eq!(e[3] & SEALED, SEALED);
+        let (g, o) = Frame::decode_sealed(&e, &dir).unwrap();
+        assert_eq!(g, ack);
+        let o = o.unwrap();
+        assert_eq!(o.counter, 5);
+        let b_pair = b.pair_key(&a.public()).unwrap();
+        assert!(o.check_mac(&g, 77, &b_pair));
+        // Another session, another key, or a signature check: no.
+        assert!(!o.check_mac(&g, 78, &b_pair));
+        assert!(!o.check_mac(&g, 77, &c.pair_key(&a.public()).unwrap()));
+        assert!(!o.check_sig(&g, 77, &a.public()));
+        // Any byte changed: no (a changed tag byte, a changed status, a changed counter).
+        for i in [HEADER_SHORT, HEADER_SHORT + 3, e.len() - 1] {
+            let mut bad = e.clone();
+            bad[i] ^= 2;
+            if let Some((g, Some(o))) = Frame::decode_sealed(&bad, &dir) {
+                assert!(!o.check_mac(&g, 77, &b_pair), "byte {i}");
+            }
+        }
+        // The same frame with full ids carries the same seal.
+        let long = ack.encode_sealed(Enc::default(), Some(&sealing));
+        let (g, o) = Frame::decode_sealed(&long, &()).unwrap();
+        assert!(o.unwrap().check_mac(&g, 77, &b_pair));
+        // Unsealed frames read as before, with no seal.
+        assert_eq!(Frame::decode_sealed(&plain, &dir).unwrap().1, None);
+
+        // A hello to everyone is signed; it survives being cut into pieces.
+        let hello = Frame {
+            from: a.node_id(),
+            to: EVERYONE,
+            body: Body::Hello(WireHello {
+                session: 77,
+                summary: vec![0x5a; 200],
+                ..WireHello::default()
+            }),
+        };
+        let signed = Sealing {
+            seal: Seal::Sign(&a),
+            session: 77,
+            counter: 300,
+        };
+        let pieces = hello.encode_for_sealed(120, 9, Enc::COMPACT, Some(&signed));
+        assert!(pieces.len() > 1);
+        let mut r = Reassembly::default();
+        let mut whole = None;
+        for p in &pieces {
+            let Some(Frame {
+                body:
+                    Body::Frag {
+                        msg,
+                        index,
+                        count,
+                        piece,
+                    },
+                ..
+            }) = Frame::decode_with(p, &dir)
+            else {
+                panic!("pieces are frags");
+            };
+            whole = whole.or(r.add(a.node_id(), msg, index, count, piece, false, 0));
+        }
+        let (g, o) = Frame::decode_sealed(&whole.unwrap(), &dir).unwrap();
+        assert_eq!(g, hello);
+        let o = o.unwrap();
+        assert_eq!(o.counter, 300);
+        assert!(o.check_sig(&g, 77, &a.public()));
+        assert!(!o.check_sig(&g, 77, &b.public()));
+        assert!(!o.check_sig(&g, 76, &a.public()));
+    }
+
     #[test]
     fn conformance_vectors() {
         let hexs = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();

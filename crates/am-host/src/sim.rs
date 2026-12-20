@@ -16,7 +16,8 @@ use crate::driver::{parse_config, Driver, DriverContext, DriverState, FrameMeta}
 use crate::error::HostError;
 use crate::util;
 
-type Medium = broadcast::Sender<(u64, Vec<u8>)>;
+/// A simulated medium: (sender id, frame) to every listener.
+pub type Medium = broadcast::Sender<(u64, Vec<u8>)>;
 
 fn medium(name: &str) -> Medium {
     static MEDIA: OnceLock<Mutex<HashMap<String, Medium>>> = OnceLock::new();
@@ -24,6 +25,16 @@ fn medium(name: &str) -> Medium {
     m.entry(name.to_string())
         .or_insert_with(|| broadcast::channel(1024).0)
         .clone()
+}
+
+/// Listen to everything sent on the medium `name`, and send on it as a station that
+/// is no node: for tests that eavesdrop, replay or forge frames. Frames sent with the
+/// sender id 0 reach every driver on the medium.
+#[must_use]
+pub fn tap(name: &str) -> (Medium, broadcast::Receiver<(u64, Vec<u8>)>) {
+    let m = medium(name);
+    let rx = m.subscribe();
+    (m, rx)
 }
 
 /// Configuration for a `sim` driver.

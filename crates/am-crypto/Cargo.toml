@@ -1,6 +1,6 @@
 [package]
 name = "am-crypto"
-description = "CryptoSuite abstraction. The default suite uses only standard published primitives: Ed25519, X25519, ChaCha20-Poly1305."
+description = "CryptoSuite abstraction. The default suite uses only standard published primitives: Ed25519, X25519, ChaCha20-Poly1305, BLAKE3."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,10 +15,11 @@ am-types = { workspace = true }
 ed25519-dalek = { workspace = true, optional = true }
 x25519-dalek = { workspace = true, optional = true }
 chacha20poly1305 = { workspace = true, optional = true }
+blake3 = { version = "1.8", default-features = false, optional = true }
 [features]
 default = ["suite-default"]
 std = ["am-types/std"]
 defmt = ["dep:defmt"]
 log = ["dep:log"]
 serde = ["dep:serde"]
-suite-default = ["dep:ed25519-dalek", "dep:x25519-dalek", "dep:chacha20poly1305"]
+suite-default = ["dep:ed25519-dalek", "dep:x25519-dalek", "dep:chacha20poly1305", "dep:blake3"]
