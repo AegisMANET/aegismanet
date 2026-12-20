@@ -1401,15 +1401,20 @@ impl<P: ForwardingPolicy> World<P> {
     }
 
     /// With `hello_on_slot`: `a` calls `b` on the calling channel and they pick the
-    /// first slot both hear free (slot 1 if none is). Returns the slot, or 0.
+    /// free slot both hear, searching from a random one (that one if none is free). Returns the slot, or 0.
     fn call_slot(&mut self, a: u32, b: u32, r: usize) -> u8 {
         if !self.hellos_on_slot(r) {
             return 0;
         }
         let slots = self.slots_for(r);
-        let slot = (1..=slots)
+        // Start the search at a random slot: a pair that keeps its slot leaves it idle
+        // between frames, so "first free" would put every pair on slot 1.
+        let off = (self.rng_ch.f64() * f64::from(slots)) as u8 % slots.max(1);
+        let pick = |i: u8| 1 + (off + i) % slots.max(1);
+        let slot = (0..slots)
+            .map(pick)
             .find(|&s| self.busy_for(r, s, &[a, b]).is_none())
-            .unwrap_or(1);
+            .unwrap_or_else(|| pick(0));
         let qb = self.sc.air.as_ref().map_or(0, |c| c.qsy_bytes);
         let radio = &self.sc.radios[r];
         let qair = airtime_ms(qb as usize, radio.bitrate_bps);

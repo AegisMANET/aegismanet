@@ -20,7 +20,9 @@ beacon discovery (5 % budget, suppression):
 - `slots-2`: calling channel plus 2 working slots, chosen again for every frame;
 - `slots-2-sticky`: the pair keeps its slot for the whole contact;
 - `slots-2-sticky-hello`: as sticky, and the pair calls once and sends its hellos on
-  the slot too.
+  the slot too;
+- `slots-4-sticky-hello`, `slots-8-sticky-hello`: the same with 4 or 8 slots (for
+  2 m, where one wide-area channel holds the whole net).
 
 Slots apply to the amateur band only; LoRa, with its 1 % duty cycle, keeps one
 channel (see docs/testing/calling-channel-slots.md in aegis-docs).
@@ -58,12 +60,14 @@ MODES = {
     "slots-2": "{slots=2,slots_on_duty_cycled=false}",
     "slots-2-sticky": "{slots=2,slots_on_duty_cycled=false,sticky=true}",
     "slots-2-sticky-hello": "{slots=2,slots_on_duty_cycled=false,sticky=true,hello_on_slot=true}",
+    "slots-4-sticky-hello": "{slots=4,slots_on_duty_cycled=false,sticky=true,hello_on_slot=true}",
+    "slots-8-sticky-hello": "{slots=8,slots_on_duty_cycled=false,sticky=true,hello_on_slot=true}",
 }
 DISCOVERY = "{budget=0.05,suppress=true}"
 
 
 def jobs(args):
-    return [(b, d, m, s) for b in args.bands for d in args.densities for m in MODES
+    return [(b, d, m, s) for b in args.bands for d in args.densities for m in args.modes
             for s in range(1, args.seeds + 1)]
 
 
@@ -143,6 +147,7 @@ def main():
     ap.add_argument("--out", default=os.path.join(ROOT, "results", "hamnet"))
     ap.add_argument("--bands", nargs="+", default=list(BANDS), choices=list(BANDS))
     ap.add_argument("--densities", nargs="+", default=list(DENSITIES), choices=list(DENSITIES))
+    ap.add_argument("--modes", nargs="+", default=list(MODES), choices=list(MODES))
     ap.add_argument("--jobs", type=int, default=1, help="runs at once")
     ap.add_argument("--summary-only", action="store_true")
     args = ap.parse_args()
