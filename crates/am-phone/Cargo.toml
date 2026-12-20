@@ -18,6 +18,7 @@ am-identity = { workspace = true, features = ["std"] }
 am-crypto = { workspace = true, features = ["std", "suite-default"] }
 am-types = { workspace = true, features = ["std"] }
 getrandom = { workspace = true }
+minicbor = { version = "2.3", default-features = false, features = ["std"] }
 qrcodegen = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }

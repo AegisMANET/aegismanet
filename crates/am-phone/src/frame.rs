@@ -1,12 +1,17 @@
 //! The two router frames a leaf needs: a signed `Bundle` it originates, and the `Ack`
-//! the router answers with. The layout is the live router's frame format version 1
-//! (`am-router::wire`), which routers still accept; it reads version 2 frames too,
-//! skipping the backbone fields. This module repeats only those two kinds so the phone does not
-//! link the host daemon. `tests/against_node.rs` checks that the router accepts what this
-//! module writes.
+//! the router answers with. This module repeats only those kinds of the live router's
+//! frame format (`am-router::wire`) so the phone does not link the host daemon.
+//! `tests/against_node.rs` checks that the router accepts what this module writes and
+//! that this module reads what the router sends.
 //!
-//! Until `am-wire` defines the mesh-wide bundle format, the payload is the router's JSON
-//! payload: the message as `am-host` stores it.
+//! Bundles go out in the router's compact version 3 form (CBOR payload, second times),
+//! so that a message from a phone costs no more airtime on the mesh's radio links than
+//! one typed at a node; they always carry the phone's key and full 16-byte ids. Idents
+//! and acks go out in version 1, which routers still read. The phone reads bundles and
+//! acks of versions 1 to 3; on a leaf link a router sends full ids and keys.
+//!
+//! Until `am-wire` defines the mesh-wide bundle format, the payload layout is the
+//! router's (see `am-router`'s `payload` module): CBOR in version 3, JSON before.
 
 use am_crypto::{NodeKey, PUBLIC_LEN, SIGNATURE_LEN};
 use serde::{Deserialize, Serialize};
@@ -18,6 +23,37 @@ const K_BUNDLE: u8 = 3;
 const K_ACK: u8 = 4;
 const BUNDLE_CONTEXT: &[u8] = b"aegismanet bundle v1";
 const BUNDLE_CONTEXT_V2: &[u8] = b"aegismanet bundle v2";
+const BUNDLE_CONTEXT_V3: &[u8] = b"aegismanet bundle v3";
+/// Router wire version 3.
+const V3: u8 = 3;
+/// Version 3 kind bit: full 16-byte ids in the header.
+const LONG_IDS: u8 = 0x80;
+const BF_KEY: u8 = 0x01;
+const BF_REGION: u8 = 0x02;
+const BF_FROM_REGION: u8 = 0x04;
+const BF_BACKBONED: u8 = 0x08;
+const BF_CHANNEL: u8 = 0x10;
+const BF_HOP_LIMIT: u8 = 0x20;
+const BF_LEGACY: u8 = 0x80;
+const DEFAULT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+/// Content types a version 3 payload names by code (the router's public dictionary).
+const CONTENT_TYPES: [&str; 3] = [
+    DEFAULT_CONTENT_TYPE,
+    "text/plain",
+    "text/vnd.aegis.form; charset=utf-8",
+];
+/// Host class names, in the order of their wire codes.
+const CLASS_NAMES: [&str; 9] = [
+    "sos",
+    "sos-ack",
+    "responder-ops",
+    "triage",
+    "bulletin",
+    "reunification",
+    "status",
+    "chat",
+    "experiment",
+];
 /// Frame header length: magic, version, kind, sender, recipient.
 pub const HEADER: usize = 2 + 1 + 1 + 16 + 16;
 /// Recipient meaning "whoever is on the link".
@@ -215,86 +251,137 @@ pub fn bundle_frame(key: &NodeKey, to: [u8; 16], m: &Outgoing<'_>) -> Result<Vec
             limit: rules.max_size,
         });
     }
-    let (dst, hop_limit, copies, json_dst) = match m.destination {
+    // The destination in the signed layout, whether the bundle's destination is a
+    // channel id on the wire, the hop limit, the copies, and the payload's destination
+    // field (absent for a node: the bundle says it).
+    let mut e = minicbor::Encoder::new(Vec::with_capacity(m.body.len() + 32));
+    let (dst, channel, hop_limit, copies, dest_field) = match m.destination {
         LeafDestination::Node { id } => {
             let n = unhex::<16>(id).ok_or(BuildError::BadNodeId)?;
             let mut d = vec![0u8];
             d.extend_from_slice(&n);
-            (
-                d,
-                0,
-                m.copies,
-                serde_json::json!({"kind": "node", "id": hex(&n)}),
-            )
+            (d, None, 0, m.copies, false)
         }
         LeafDestination::Channel { name } => {
+            let c = channel_id(name);
             let mut d = vec![1u8];
-            d.extend_from_slice(&channel_id(name).to_be_bytes());
-            (
-                d,
-                0,
-                m.copies,
-                serde_json::json!({"kind": "channel", "name": name}),
-            )
+            d.extend_from_slice(&c.to_be_bytes());
+            (d, Some(c), 0, m.copies, true)
         }
         LeafDestination::Neighbourhood { hops } => {
             let mut d = vec![1u8];
             d.extend_from_slice(&NEIGHBOURHOOD.to_be_bytes());
             let hops = (*hops).max(1);
-            (
-                d,
-                hops,
-                UNLIMITED_COPIES,
-                serde_json::json!({"kind": "neighbourhood", "hops": hops}),
-            )
+            (d, Some(NEIGHBOURHOOD), hops, UNLIMITED_COPIES, true)
         }
     };
-    let payload = Payload {
-        mid: hex(&m.mid),
-        sender_name: m.sender_name.map(str::to_string),
-        message: Submission {
-            class: m.class.name().into(),
-            destination: json_dst,
-            protection: signed(),
-            content_type: "text/plain; charset=utf-8".into(),
-            body: m.body.to_string(),
-        },
-        created_ms: m.now_ms,
-    };
-    let payload = serde_json::to_vec(&payload).unwrap_or_default();
+    // CBOR into a Vec cannot fail.
+    let _ = (|| -> Result<(), minicbor::encode::Error<core::convert::Infallible>> {
+        e.map(2 + u64::from(m.sender_name.is_some()) + u64::from(dest_field))?;
+        e.u8(0)?.bytes(&m.mid)?;
+        e.u8(1)?.str(m.body)?;
+        if let Some(n) = m.sender_name {
+            e.u8(2)?.str(n)?;
+        }
+        match m.destination {
+            LeafDestination::Node { .. } => {}
+            LeafDestination::Channel { name } => {
+                e.u8(4)?.array(2)?.u8(3)?.str(name)?;
+            }
+            LeafDestination::Neighbourhood { .. } => {
+                e.u8(4)?.array(2)?.u8(1)?.u8(hop_limit)?;
+            }
+        }
+        Ok(())
+    })();
+    let payload = e.into_writer();
     let tier = rules.default_tier as u8;
+    let created_s = u32::try_from(m.now_ms / 1000).unwrap_or(u32::MAX);
+    let lifetime_s = u32::try_from(rules.default_lifetime_ms / 1000).unwrap_or(u32::MAX);
 
-    // The signed part, in the router's order.
-    let mut signed = Vec::with_capacity(payload.len() + 96);
-    signed.extend_from_slice(&key.public());
-    signed.extend_from_slice(&m.seq.to_be_bytes());
-    signed.extend_from_slice(&dst);
-    signed.extend_from_slice(&[m.class.code(), tier, 0 /* signed only */]);
-    signed.extend_from_slice(&m.now_ms.to_be_bytes());
-    signed.extend_from_slice(&rules.default_lifetime_ms.to_be_bytes());
-    signed.push(hop_limit);
-    signed.extend_from_slice(
+    // What the originator signs, in the router's fixed version 3 layout.
+    let mut msg = BUNDLE_CONTEXT_V3.to_vec();
+    msg.extend_from_slice(&key.public());
+    msg.extend_from_slice(&m.seq.to_be_bytes());
+    msg.extend_from_slice(&dst);
+    msg.extend_from_slice(&[m.class.code(), tier, 0 /* signed only */]);
+    msg.extend_from_slice(&created_s.to_be_bytes());
+    msg.extend_from_slice(&lifetime_s.to_be_bytes());
+    msg.push(hop_limit);
+    msg.push(0); // no region hints
+    msg.extend_from_slice(&[0; 16]);
+    msg.extend_from_slice(
         &u32::try_from(payload.len())
             .unwrap_or(u32::MAX)
             .to_be_bytes(),
     );
-    signed.extend_from_slice(&payload);
-    let mut msg = BUNDLE_CONTEXT.to_vec();
-    msg.extend_from_slice(&signed);
+    msg.extend_from_slice(&payload);
     let sig = key.sign(&msg);
 
-    let mut w = Vec::with_capacity(HEADER + signed.len() + SIGNATURE_LEN + 4);
+    let mut w = Vec::with_capacity(HEADER + payload.len() + 140);
     w.extend_from_slice(&MAGIC);
-    w.push(VERSION);
-    w.push(K_BUNDLE);
+    w.push(V3);
+    w.push(K_BUNDLE | LONG_IDS);
     w.extend_from_slice(&key.node_id());
     w.extend_from_slice(&to);
-    w.extend_from_slice(&signed);
+    let mut flags = BF_KEY;
+    if channel.is_some() {
+        flags |= BF_CHANNEL;
+    }
+    if hop_limit != 0 {
+        flags |= BF_HOP_LIMIT;
+    }
+    w.push(flags);
+    w.extend_from_slice(&key.public());
+    put_var(&mut w, u64::from(m.seq));
+    match channel {
+        Some(c) => put_var(&mut w, u64::from(c)),
+        None => w.extend_from_slice(&dst[1..]),
+    }
+    w.extend_from_slice(&[m.class.code(), tier, 0]);
+    w.extend_from_slice(&created_s.to_be_bytes());
+    put_var(&mut w, u64::from(lifetime_s));
+    if hop_limit != 0 {
+        w.push(hop_limit);
+    }
+    put_var(&mut w, payload.len() as u64);
+    w.extend_from_slice(&payload);
     w.extend_from_slice(&sig);
     w.push(tier);
-    w.extend_from_slice(&copies.to_be_bytes());
+    put_var(&mut w, u64::from(copies));
     w.push(0); // hops travelled
     Ok(w)
+}
+
+/// Append `v` as an unsigned LEB128 varint.
+fn put_var(w: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            w.push(b);
+            return;
+        }
+        w.push(b | 0x80);
+    }
+}
+
+/// Read a shortest-form unsigned LEB128 varint at `*pos`.
+fn get_var(b: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    for i in 0..10 {
+        let x = *b.get(*pos)?;
+        *pos += 1;
+        let bits = u64::from(x & 0x7f);
+        if i == 9 && bits > 1 {
+            return None;
+        }
+        v |= bits << (7 * i);
+        if x & 0x80 == 0 {
+            return (i == 0 || x != 0).then_some(v);
+        }
+    }
+    None
 }
 
 fn header(kind: u8, from: [u8; 16], to: [u8; 16]) -> Vec<u8> {
@@ -394,8 +481,14 @@ pub enum Incoming {
 /// Parse a frame from the node.
 #[must_use]
 pub fn parse(frame: &[u8]) -> Incoming {
+    if frame.len() < 4 || frame[..2] != MAGIC {
+        return Incoming::Other;
+    }
+    if frame[2] == V3 {
+        return parse_v3(frame).unwrap_or(Incoming::Other);
+    }
     // Version 2 adds backbone fields the phone reads past (see `parse_bundle`).
-    if frame.len() < HEADER || frame[..2] != MAGIC || !(VERSION..=2).contains(&frame[2]) {
+    if frame.len() < HEADER || !(VERSION..=2).contains(&frame[2]) {
         return Incoming::Other;
     }
     let body = &frame[HEADER..];
@@ -404,19 +497,200 @@ pub fn parse(frame: &[u8]) -> Incoming {
             let mut src = [0u8; 16];
             src.copy_from_slice(&body[..16]);
             let seq = u32::from_be_bytes([body[16], body[17], body[18], body[19]]);
-            let status = match body[20] {
-                0 => RouterAck::Accepted,
-                1 => RouterAck::Duplicate,
-                2 => RouterAck::Rejected,
-                3 => RouterAck::Expired,
-                4 => RouterAck::Invalid,
-                _ => return Incoming::Other,
-            };
-            Incoming::Ack { src, seq, status }
+            match ack_status(body[20]) {
+                Some(status) => Incoming::Ack { src, seq, status },
+                None => Incoming::Other,
+            }
         }
         K_BUNDLE => parse_bundle(body).unwrap_or(Incoming::Other),
         _ => Incoming::Other,
     }
+}
+
+fn ack_status(code: u8) -> Option<RouterAck> {
+    Some(match code {
+        0 => RouterAck::Accepted,
+        1 => RouterAck::Duplicate,
+        2 => RouterAck::Rejected,
+        3 => RouterAck::Expired,
+        4 => RouterAck::Invalid,
+        _ => return None,
+    })
+}
+
+/// A version 3 frame with full ids (what a router sends on a leaf link).
+fn parse_v3(frame: &[u8]) -> Option<Incoming> {
+    if frame[3] & LONG_IDS == 0 || frame.len() < HEADER {
+        return None;
+    }
+    let b = &frame[HEADER..];
+    match frame[3] & !LONG_IDS {
+        K_ACK => {
+            let src: [u8; 16] = b.get(..16)?.try_into().ok()?;
+            let mut pos = 16;
+            let seq = u32::try_from(get_var(b, &mut pos)?).ok()?;
+            let flags = *b.get(pos)?;
+            // Bitmap or signature extensions are not used on leaf links yet.
+            if pos + 1 != b.len() || flags & 0xf0 != 0 {
+                return None;
+            }
+            Some(Incoming::Ack {
+                src,
+                seq,
+                status: ack_status(flags)?,
+            })
+        }
+        K_BUNDLE => match *b.first()? {
+            BF_LEGACY => parse_bundle(&b[1..]),
+            _ => parse_bundle_v3(b),
+        },
+        _ => None,
+    }
+}
+
+fn parse_bundle_v3(b: &[u8]) -> Option<Incoming> {
+    let mut pos = 0usize;
+    let take = |n: usize, pos: &mut usize| -> Option<&[u8]> {
+        let s = b.get(*pos..pos.checked_add(n)?)?;
+        *pos += n;
+        Some(s)
+    };
+    let flags = take(1, &mut pos)?[0];
+    if flags & !(BF_KEY | BF_REGION | BF_FROM_REGION | BF_BACKBONED | BF_CHANNEL | BF_HOP_LIMIT)
+        != 0
+        || flags & BF_KEY == 0
+    {
+        return None;
+    }
+    let public: [u8; PUBLIC_LEN] = take(PUBLIC_LEN, &mut pos)?.try_into().ok()?;
+    let seq = u32::try_from(get_var(b, &mut pos)?).ok()?;
+    let mut msg = BUNDLE_CONTEXT_V3.to_vec();
+    msg.extend_from_slice(&public);
+    msg.extend_from_slice(&seq.to_be_bytes());
+    let (dst_node, channel) = if flags & BF_CHANNEL != 0 {
+        let c = u32::try_from(get_var(b, &mut pos)?).ok()?;
+        msg.push(1);
+        msg.extend_from_slice(&c.to_be_bytes());
+        (None, Some(c))
+    } else {
+        let n: [u8; 16] = take(16, &mut pos)?.try_into().ok()?;
+        msg.push(0);
+        msg.extend_from_slice(&n);
+        (Some(n), None)
+    };
+    let ctp = take(3, &mut pos)?;
+    let class_code = ctp[0];
+    msg.extend_from_slice(ctp);
+    let created = take(4, &mut pos)?;
+    let created_s = u32::from_be_bytes(created.try_into().ok()?);
+    msg.extend_from_slice(created);
+    let lifetime_s = u32::try_from(get_var(b, &mut pos)?).ok()?;
+    msg.extend_from_slice(&lifetime_s.to_be_bytes());
+    let hop_limit = if flags & BF_HOP_LIMIT != 0 {
+        take(1, &mut pos)?[0]
+    } else {
+        0
+    };
+    msg.push(hop_limit);
+    let len = usize::try_from(get_var(b, &mut pos)?).ok()?;
+    let payload = take(len, &mut pos)?;
+    let mut regions = [0u64; 2];
+    for (i, bit) in [BF_REGION, BF_FROM_REGION].into_iter().enumerate() {
+        if flags & bit != 0 {
+            regions[i] = u64::from_be_bytes(take(8, &mut pos)?.try_into().ok()?);
+        }
+    }
+    msg.push(u8::from(flags & BF_REGION != 0) | u8::from(flags & BF_FROM_REGION != 0) << 1);
+    msg.extend_from_slice(&regions[0].to_be_bytes());
+    msg.extend_from_slice(&regions[1].to_be_bytes());
+    msg.extend_from_slice(&u32::try_from(len).ok()?.to_be_bytes());
+    msg.extend_from_slice(payload);
+    let sig: [u8; SIGNATURE_LEN] = take(SIGNATURE_LEN, &mut pos)?.try_into().ok()?;
+    take(1, &mut pos)?; // tier
+    get_var(b, &mut pos)?; // copies
+    take(1, &mut pos)?; // hops
+    if pos != b.len() || !am_crypto::verify(&public, &msg, &sig) {
+        return None;
+    }
+    let class_name = CLASS_NAMES.get(usize::from(class_code))?;
+    let payload = payload_v3(payload, class_name, dst_node, channel, created_s)?;
+    let class = LeafClass::from_name(class_name).filter(|c| c.code() == class_code);
+    Some(Incoming::Bundle {
+        src: am_crypto::node_id_of(&public),
+        seq,
+        dst_node,
+        payload: Box::new(payload),
+        class,
+    })
+}
+
+/// A version 3 CBOR payload, in the JSON payload's shape.
+fn payload_v3(
+    b: &[u8],
+    class: &str,
+    dst_node: Option<[u8; 16]>,
+    channel: Option<u32>,
+    created_s: u32,
+) -> Option<Payload> {
+    use serde_json::json;
+    let mut d = minicbor::Decoder::new(b);
+    let n = d.map().ok()??;
+    let mut mid = None;
+    let mut body = None;
+    let mut sender_name = None;
+    let mut content_type = None;
+    let mut destination = None;
+    let mut encrypted = false;
+    for _ in 0..n {
+        match d.u8().ok()? {
+            0 => mid = Some(hex(<&[u8; 16]>::try_from(d.bytes().ok()?).ok()?)),
+            1 => body = Some(d.str().ok()?.to_string()),
+            2 => sender_name = Some(d.str().ok()?.to_string()),
+            3 => {
+                content_type = Some(match d.datatype().ok()? {
+                    minicbor::data::Type::String => d.str().ok()?.to_string(),
+                    _ => (*CONTENT_TYPES.get(usize::from(d.u8().ok()?))?).to_string(),
+                });
+            }
+            4 => {
+                let k = d.array().ok()??;
+                destination = Some(match (d.u8().ok()?, k) {
+                    (0, 2) => json!({"kind": "node", "id": d.str().ok()?}),
+                    (1, 2) => json!({"kind": "neighbourhood", "hops": d.u8().ok()?}),
+                    (2, 2) => json!({"kind": "area", "cell": d.str().ok()?}),
+                    (3, 2) => json!({"kind": "channel", "name": d.str().ok()?}),
+                    (4, 2) => json!({"kind": "role", "role": d.str().ok()?}),
+                    (4, 3) => {
+                        let role = d.str().ok()?.to_string();
+                        json!({"kind": "role", "role": role, "area": d.str().ok()?})
+                    }
+                    _ => return None,
+                });
+            }
+            8 => encrypted = d.bool().ok()?,
+            _ => d.skip().ok()?,
+        }
+    }
+    if d.position() != b.len() {
+        return None;
+    }
+    let destination = match (destination, dst_node, channel) {
+        (Some(v), _, _) => v,
+        (None, Some(n), _) => json!({"kind": "node", "id": hex(&n)}),
+        (None, None, _) => return None,
+    };
+    Some(Payload {
+        mid: mid?,
+        sender_name,
+        message: Submission {
+            class: class.to_string(),
+            destination,
+            protection: if encrypted { "encrypted" } else { "signed" }.into(),
+            content_type: content_type.unwrap_or_else(|| DEFAULT_CONTENT_TYPE.into()),
+            body: body?,
+        },
+        created_ms: u64::from(created_s) * 1000,
+    })
 }
 
 fn parse_bundle(b: &[u8]) -> Option<Incoming> {
@@ -533,6 +807,41 @@ mod tests {
         let i = f.len() - 80;
         f[i] ^= 1;
         assert_eq!(parse(&f), Incoming::Other);
+    }
+
+    #[test]
+    fn the_router_reads_a_phone_bundle() {
+        let key = NodeKey::from_seed(&[4; 32]);
+        for dst in [
+            LeafDestination::Node { id: hex(&[9; 16]) },
+            LeafDestination::Channel {
+                name: "general".into(),
+            },
+            LeafDestination::Neighbourhood { hops: 2 },
+        ] {
+            let m = Outgoing {
+                mid: [2; 16],
+                seq: 300,
+                class: LeafClass::Chat,
+                destination: &dst,
+                body: "hello",
+                sender_name: Some("Ana"),
+                now_ms: 1_765_000_000_123,
+                copies: 4,
+            };
+            let f = bundle_frame(&key, EVERYONE, &m).unwrap();
+            let Some(am_router::wire::Frame {
+                body: am_router::wire::Body::Bundle(b),
+                ..
+            }) = am_router::wire::Frame::decode(&f)
+            else {
+                panic!("the router cannot read it");
+            };
+            assert!(b.verify());
+            assert_eq!(b.seq, 300);
+            assert_eq!(b.created_ms, 1_765_000_000_000);
+            assert!(matches!(parse(&f), Incoming::Bundle { .. }));
+        }
     }
 
     #[test]

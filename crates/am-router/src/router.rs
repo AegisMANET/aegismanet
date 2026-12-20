@@ -128,7 +128,7 @@ use am_host::forwarder::{Action, Forwarder, ForwarderCtx, ForwarderInput, LinkVi
 use am_host::gateway::GatewayDirectory;
 use am_host::message::{
     Destination, Flow, Lifecycle, MessageClass as HostClass, MessageId, MessageRecord,
-    Protection as HostProtection, Submission,
+    Protection as HostProtection,
 };
 use am_host::profile::MeshMode as HostMode;
 use am_host::{util, HostError, LinkId};
@@ -144,8 +144,9 @@ use dtn_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::payload::Payload;
 use crate::wire::{
-    AckStatus, Body, Frame, WireBundle, WireDst, WireHello, WireTombstone, EVERYONE,
+    AckStatus, Body, Enc, Form, Frame, WireBundle, WireDst, WireHello, WireTombstone, EVERYONE,
 };
 use crate::{PolicyKind, RouterConfig};
 
@@ -241,16 +242,6 @@ impl ForwardingPolicy for HostPolicy {
     }
 }
 
-/// What a bundle's payload holds: the host message, as the originator's user sent it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Payload {
-    mid: MessageId,
-    #[serde(default)]
-    sender_name: Option<String>,
-    message: Submission,
-    created_ms: u64,
-}
-
 #[derive(Debug, Clone)]
 struct Held {
     wire: WireBundle,
@@ -286,6 +277,75 @@ struct LinkInfo {
     frequency_hz: Option<u64>,
     /// Calling channel and working slots, on radio links whose driver offers slots.
     slots: Option<crate::slots::Slots<HeldFrame>>,
+    /// Stations on this link by short id (wire version 3), with when last heard; `None`
+    /// where two stations (this node included) share the short id.
+    shorts: BTreeMap<u32, (Option<NodeId>, u64)>,
+}
+
+/// Most short ids remembered per link.
+const SHORTS_PER_LINK: usize = 1024;
+/// Most public keys of other stations remembered.
+const KEYS_KEPT: usize = 4096;
+
+impl LinkInfo {
+    /// Note that `node` was heard here with its key or its full id.
+    fn learn_short(&mut self, node: NodeId, now: u64) {
+        let s = crate::wire::short_id(&node.0);
+        if s == 0 {
+            return;
+        }
+        match self.shorts.get_mut(&s) {
+            Some((Some(n), at)) if *n == node => *at = now,
+            Some((who, at)) => {
+                if who.is_some() {
+                    tracing::info!(
+                        short = s,
+                        "two stations share a short id: full ids from now on"
+                    );
+                }
+                *who = None;
+                *at = now;
+            }
+            None => {
+                if self.shorts.len() >= SHORTS_PER_LINK {
+                    if let Some(old) = self
+                        .shorts
+                        .iter()
+                        .filter(|(_, (w, _))| w.is_some())
+                        .min_by_key(|(_, (_, at))| *at)
+                        .map(|(k, _)| *k)
+                    {
+                        self.shorts.remove(&old);
+                    }
+                }
+                self.shorts.insert(s, (Some(node), now));
+            }
+        }
+    }
+
+    /// Whether frames between this node and `peer` may use short ids here.
+    fn short_ok(&self, peer: &[u8; 16]) -> bool {
+        let clear = |id: &[u8; 16]| {
+            *id == EVERYONE
+                || matches!(self.shorts.get(&crate::wire::short_id(id)), Some((Some(n), _)) if n.0 == *id)
+        };
+        !self.leaf && clear(peer)
+    }
+}
+
+/// What a link's receiver knows, for reading version 3 frames.
+struct LinkDir<'a> {
+    shorts: Option<&'a BTreeMap<u32, (Option<NodeId>, u64)>>,
+    keys: &'a HashMap<NodeId, [u8; 32]>,
+}
+
+impl crate::wire::Directory for LinkDir<'_> {
+    fn node(&self, short: u32) -> Option<[u8; 16]> {
+        self.shorts?.get(&short).and_then(|(n, _)| n.map(|n| n.0))
+    }
+    fn key(&self, node: &[u8; 16]) -> Option<[u8; 32]> {
+        self.keys.get(&NodeId(*node)).copied()
+    }
 }
 
 /// A frame kept back by the slot logic: its body and the message it carries.
@@ -371,6 +431,8 @@ struct Contact {
     peer_channels: usize,
     /// Opened by this router for a leaf on a leaf link; it lasts while the link does.
     kept: bool,
+    /// The peer said it lacks our key: put it in our bundles to this peer.
+    send_key: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -397,6 +459,8 @@ struct Counters {
     idents_suppressed: u64,
     /// Neighbours found by overhearing frames addressed to other nodes.
     overheard_peers: u64,
+    /// Version 3 frames dropped because the sender's short id was not known here.
+    unresolved_frames: u64,
     bytes_in: u64,
     bytes_out: u64,
 }
@@ -454,6 +518,9 @@ pub struct Router {
     /// The record sequence of each gateway last sent to, or received from, each
     /// neighbour, and when.
     map_sent: HashMap<(NodeId, [u8; 32]), (u64, u64)>,
+    /// Public keys of stations heard with one (idents, first hellos, names), for
+    /// version 3 bundles that leave the originator's key out.
+    keys: HashMap<NodeId, [u8; 32]>,
     stats: Counters,
     /// Stations worked and frames sent or heard on radio links.
     radio: crate::radiolog::RadioLog,
@@ -748,6 +815,7 @@ impl Router {
             map_from_driver: Vec::new(),
             map_is_catalog: false,
             map_sent: HashMap::new(),
+            keys: HashMap::new(),
             stats: Counters::default(),
             radio: crate::radiolog::RadioLog::new(None),
             now_ms: 0,
@@ -770,7 +838,7 @@ impl Router {
 
     fn bundle_path(&self, id: &BundleId) -> Option<PathBuf> {
         self.bundle_dir()
-            .map(|d| d.join(format!("{}-{}.bin", hex(id.src), id.seq)))
+            .map(|d| d.join(format!("{}-{}.bundle", hex(id.src), id.seq)))
     }
 
     /// Restore the sequence number and held bundles.
@@ -803,16 +871,26 @@ impl Router {
             let mut loaded = 0usize;
             for entry in std::fs::read_dir(&bdir)?.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("bin") {
-                    let _ = std::fs::remove_file(&path);
-                    continue;
-                }
+                // `.bundle`: wire version 3 encoding. `.bin`: a router before version 3
+                // saved it; it is rewritten as `.bundle` below.
+                let legacy = match path.extension().and_then(|e| e.to_str()) {
+                    Some("bundle") => false,
+                    Some("bin") => true,
+                    _ => {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                };
                 let good = std::fs::read(&path).ok().and_then(|b| {
-                    let w = WireBundle::decode(&b)?;
+                    let w = if legacy {
+                        WireBundle::decode(&b)?
+                    } else {
+                        WireBundle::decode_v3(&b)?
+                    };
                     if !w.verify() {
                         return None;
                     }
-                    let p: Payload = serde_json::from_slice(&w.payload).ok()?;
+                    let p = crate::payload::decode(&w)?;
                     let m = meta_of(&w, &p)?;
                     Some((w, p, m))
                 });
@@ -824,6 +902,12 @@ impl Router {
                 if m.is_expired(ts(now)) || self.engine.inject(m, ts(now)).is_err() {
                     let _ = std::fs::remove_file(&path);
                     continue;
+                }
+                if legacy {
+                    let new = bdir.join(format!("{}-{}.bundle", hex(m.id.src), m.id.seq));
+                    if write_atomic(&new, &w.encode_v3(true)).is_ok() {
+                        let _ = std::fs::remove_file(&path);
+                    }
                 }
                 if m.id.src == self.me {
                     seq = seq.max(m.id.seq.wrapping_add(1));
@@ -924,7 +1008,7 @@ impl Router {
 
     fn hold(&mut self, id: BundleId, wire: WireBundle, payload: Payload, now: u64) {
         if let Some(path) = self.bundle_path(&id) {
-            if let Err(e) = write_atomic(&path, &wire.encode()) {
+            if let Err(e) = write_atomic(&path, &wire.encode_v3(true)) {
                 tracing::warn!(error = %e, "could not save a held bundle");
             }
         }
@@ -1087,7 +1171,7 @@ impl Router {
                 session: self.session,
             },
         }
-        .encode_for(l.caps.mtu.max(1), 0)
+        .encode_for(l.caps.mtu.max(1), 0, Enc::COMPACT)
         .iter()
         .map(Vec::len)
         .sum();
@@ -1108,7 +1192,9 @@ impl Router {
             names: carries_names(&l.caps),
             frequency_hz: single_frequency(&l.caps),
             slots: None,
+            shorts: BTreeMap::new(),
         });
+        info.learn_short(self.me, 0);
         info.frequency_hz = single_frequency(&l.caps);
         let idle = crate::slots::idle_ms(l.caps.mtu, bitrate(&l.caps));
         if l.caps.slots == 0 || !crate::radiolog::is_radio(core_carrier(l.caps.carrier)) {
@@ -1173,13 +1259,24 @@ impl Router {
         let is_ident = matches!(body, Body::Ident { .. });
         let kind = body_kind(&body);
         let carrier = info.carrier;
+        // Version 3: short ids where they are unambiguous on this link, and our key left
+        // out of our own bundles to a peer that has it (a leaf link gets full frames).
+        let enc = Enc {
+            short: info.short_ok(&to) && info.short_ok(&self.me.0),
+            elide: !info.leaf
+                && to != EVERYONE
+                && self
+                    .contacts
+                    .get(&(NodeId(to), carrier))
+                    .is_some_and(|c| !c.send_key),
+        };
         self.frag_msg = self.frag_msg.wrapping_add(1);
         let frame = Frame {
             from: self.me.0,
             to,
             body,
         };
-        let pieces = frame.encode_for(info.mtu, self.frag_msg);
+        let pieces = frame.encode_for(info.mtu, self.frag_msg, enc);
         if pieces.is_empty() {
             tracing::warn!(%link, mtu = info.mtu, "frame too large for the link");
             return false;
@@ -1226,6 +1323,7 @@ impl Router {
         let (p, gateway) = h.gossip.as_ref().map_or((0.0, false), |g| (g.p, g.gateway));
         WireHello {
             session: self.session,
+            public: (!h.refresh).then_some(self.public),
             refresh: h.refresh,
             leaf: h.leaf,
             amateur: h.reg.amateur_licensed,
@@ -1290,6 +1388,7 @@ impl Router {
             peer_leaf: false,
             peer_channels: 0,
             kept: false,
+            send_key: false,
         });
         c.link = link.clone();
         c.hello_sent_ms = now;
@@ -1355,6 +1454,7 @@ impl Router {
                 peer_leaf: true,
                 peer_channels: 0,
                 kept: true,
+                send_key: false,
             },
         );
         tracing::info!(peer = %hex(peer), %link, "leaf contact open");
@@ -1459,10 +1559,21 @@ impl Router {
     ) {
         self.stats.frames_in += 1;
         self.stats.bytes_in += data.len() as u64;
-        let Some(f) = Frame::decode(data) else {
+        let dir = LinkDir {
+            shorts: self.links.get(link).map(|l| &l.shorts),
+            keys: &self.keys,
+        };
+        let Some(f) = Frame::decode_with(data, &dir) else {
             return;
         };
         if f.from == self.me.0 {
+            return;
+        }
+        self.learn_station(link, &f, now);
+        if crate::wire::is_unresolved(&f.from) {
+            // A version 3 frame from a station whose short id we cannot place: it has
+            // not been heard with its key here yet. It will ident.
+            self.stats.unresolved_frames += 1;
             return;
         }
         let qsy = match f.body {
@@ -1552,8 +1663,25 @@ impl Router {
             Body::Gateway(b) => self.on_gateway_record(peer, b, now, out),
             // Handled by the slot logic above.
             Body::Qsy { .. } => {}
+            Body::NeedKey { seq } => {
+                self.send(
+                    link,
+                    peer.0,
+                    Body::Ack {
+                        src: peer.0,
+                        seq,
+                        status: AckStatus::UnknownKey,
+                        have: None,
+                        sig: None,
+                    },
+                    None,
+                    out,
+                );
+            }
             Body::Bundle(b) => self.on_bundle(peer, carrier, link, *b, now, out),
-            Body::Ack { src, seq, status } => {
+            Body::Ack {
+                src, seq, status, ..
+            } => {
                 self.on_ack(
                     peer,
                     BundleId {
@@ -1566,6 +1694,41 @@ impl Router {
                 );
             }
         }
+    }
+
+    /// Remember the key and short id of a station whose frame carries its key.
+    fn learn_station(&mut self, link: &LinkId, f: &Frame, now: u64) {
+        let public = match &f.body {
+            Body::Ident { public, .. } => public,
+            Body::Hello(WireHello {
+                public: Some(public),
+                ..
+            }) => public,
+            Body::Name(n) => &n.public,
+            _ => return,
+        };
+        if am_crypto::node_id_of(public) != f.from {
+            return;
+        }
+        let node = NodeId(f.from);
+        if let Some(l) = self.links.get_mut(link) {
+            l.learn_short(node, now);
+        }
+        if self.keys.len() >= KEYS_KEPT && !self.keys.contains_key(&node) {
+            // Forget a key we hold no contact for; they come back with the next ident.
+            let spare = self
+                .keys
+                .keys()
+                .find(|n| !self.contacts.keys().any(|(p, _)| p == *n))
+                .copied();
+            match spare {
+                Some(n) => {
+                    self.keys.remove(&n);
+                }
+                None => return,
+            }
+        }
+        self.keys.insert(node, *public);
     }
 
     fn on_ident(
@@ -1717,7 +1880,7 @@ impl Router {
         let (src, seq) = (w.src(), w.seq);
         let checked = w
             .verify()
-            .then(|| serde_json::from_slice::<Payload>(&w.payload).ok())
+            .then(|| crate::payload::decode(&w))
             .flatten()
             .and_then(|p| meta_of(&w, &p).map(|m| (p, m)))
             .map(|(p, m)| (p, self.restamp_leaf(link, peer, m)));
@@ -1782,7 +1945,19 @@ impl Router {
                 }
             }
         };
-        self.send(link, peer.0, Body::Ack { src, seq, status }, None, out);
+        self.send(
+            link,
+            peer.0,
+            Body::Ack {
+                src,
+                seq,
+                status,
+                have: None,
+                sig: None,
+            },
+            None,
+            out,
+        );
     }
 
     /// A bundle a leaf originated, arriving on its leaf link, gets this router's copy
@@ -1827,6 +2002,9 @@ impl Router {
         }
         if ok {
             c.sent += 1;
+        } else if status == AckStatus::UnknownKey {
+            // Send it again at once, with our key.
+            c.send_key = true;
         } else {
             c.paused_until = now + PAUSE_MS;
         }
@@ -1983,7 +2161,8 @@ impl Router {
                 copies,
                 region,
             },
-            ts(rec.created_ms),
+            // Version 3 bundles carry whole seconds.
+            ts(rec.created_ms / 1000 * 1000),
         ) {
             Ok(meta) => meta,
             Err(dtn_core::Error::TooLarge) => return refuse("too large for its class".into()),
@@ -1993,7 +2172,7 @@ impl Router {
             mid: rec.id,
             sender_name: rec.sender_name.clone(),
             message: rec.message.clone(),
-            created_ms: rec.created_ms,
+            created_ms: meta.created.0,
         };
         let mut w = WireBundle {
             public: self.public,
@@ -2003,9 +2182,9 @@ impl Router {
             orig_tier: meta.tier as u8,
             protection: protection_code(meta.protection),
             created_ms: meta.created.0,
-            lifetime_ms: meta.lifetime_ms,
+            lifetime_ms: meta.lifetime_ms / 1000 * 1000,
             hop_limit: meta.hop_limit,
-            payload: serde_json::to_vec(&payload).unwrap_or_default(),
+            payload: Vec::new(),
             region: meta.region,
             // Only unicast senders say where they are: a reply needs it, a group
             // message does not.
@@ -2015,7 +2194,9 @@ impl Router {
             copies: meta.copies,
             hops: 0,
             backboned: false,
+            form: Form::V3,
         };
+        w.payload = crate::payload::encode(&payload, &w);
         w.sign(&self.key);
         self.hold(meta.id, w, payload, now);
         self.by_mid.insert(rec.id, (meta.id, meta.expires().0));
@@ -2863,6 +3044,7 @@ const fn body_kind(b: &Body) -> &'static str {
         Body::Beacon(_) => "beacon",
         Body::Gateway(_) => "gateway",
         Body::Qsy { .. } => "qsy",
+        Body::NeedKey { .. } => "bundle",
     }
 }
 
