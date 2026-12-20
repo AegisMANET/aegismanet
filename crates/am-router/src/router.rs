@@ -170,8 +170,24 @@ const IDENT_MIN_MS: u64 = 10_000;
 const IDENT_MAX_MS: u64 = 900_000;
 const HELLO_RETRY_MS: u64 = 3_000;
 const HELLO_GUARD_MS: u64 = 2_000;
+/// Shortest wait for an ack; on radio links the wait follows the airtime (issue 60).
 const ACK_TIMEOUT_MS: u64 = 4_000;
 const PAUSE_MS: u64 = 3_000;
+/// Most times one bundle goes out in one flight before the flight is given up.
+const FLIGHT_SENDS: u8 = 3;
+/// Key-up time assumed per radio frame (a typical TNC TXDELAY) when estimating
+/// airtime, until drivers report when frames leave (issue 63).
+const KEYUP_MS: u64 = 300;
+/// Link framing assumed per radio frame (AX.25 header, flags, KISS), bytes.
+const LINK_OVERHEAD_BYTES: u64 = 20;
+/// An ack on air, bytes, for the ack time-out.
+const ACK_AIR_BYTES: u64 = 40;
+/// Longest pause after failed flights; also the pause of a contact treated as one-way.
+const MAX_PAUSE_MS: u64 = 600_000;
+/// Flights given up in a row after which a contact is treated as one-way.
+const ONE_WAY_AFTER: u32 = 4;
+/// How long an ack for a flight that was given up is still taken.
+const LATE_ACK_MS: u64 = 120_000;
 const GC_MS: u64 = 10_000;
 /// Links this fast or faster carry node names whatever their carrier class.
 pub const NAME_MIN_BPS: u64 = 250_000;
@@ -280,6 +296,9 @@ struct LinkInfo {
     /// Stations on this link by short id (wire version 3), with when last heard; `None`
     /// where two stations (this node included) share the short id.
     shorts: BTreeMap<u32, (Option<NodeId>, u64)>,
+    /// On radio links with a known bit rate: when the frames this router has handed
+    /// to the driver should be off the air, by estimate.
+    air_free_ms: u64,
 }
 
 /// Most short ids remembered per link.
@@ -396,11 +415,26 @@ struct KnownName {
     heard_ms: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Flight {
     id: BundleId,
-    sent_ms: u64,
+    /// When the ack is due: the estimated end of the last send on air, plus the ack's
+    /// airtime and an allowance that doubles with each send.
+    deadline_ms: u64,
+    /// Times sent in this flight. An ack for any of them ends it.
+    sends: u8,
     delivery: bool,
+    /// What went out, for a resend.
+    wire: Box<WireBundle>,
+    admit: Box<MessageRecord>,
+}
+
+/// A flight given up without an ack: an ack that still comes is taken until `until_ms`.
+#[derive(Debug, Clone, Copy)]
+struct Lost {
+    id: BundleId,
+    delivery: bool,
+    until_ms: u64,
 }
 
 /// A neighbour whose hellos say it is an internet gateway.
@@ -433,6 +467,26 @@ struct Contact {
     kept: bool,
     /// The peer said it lacks our key: put it in our bundles to this peer.
     send_key: bool,
+    /// Flights given up in a row; reset by an ack.
+    failures: u32,
+    /// The last flight given up, whose ack is still welcome.
+    lost: Option<Lost>,
+}
+
+/// Pause before offering a contact another bundle after `failures` flights in a row
+/// were given up: doubling, and the longest once the contact looks one-way.
+fn failure_pause_ms(failures: u32) -> u64 {
+    if failures >= ONE_WAY_AFTER {
+        MAX_PAUSE_MS
+    } else {
+        (PAUSE_MS << failures.min(16)).min(MAX_PAUSE_MS)
+    }
+}
+
+/// Airtime of a frame of `bytes` on a radio link at `bitrate_bps`, with key-up and
+/// link framing.
+fn airtime_ms(bytes: usize, bitrate_bps: u32) -> u64 {
+    KEYUP_MS + (bytes as u64 + LINK_OVERHEAD_BYTES) * 8_000 / u64::from(bitrate_bps.max(1))
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -461,6 +515,12 @@ struct Counters {
     overheard_peers: u64,
     /// Version 3 frames dropped because the sender's short id was not known here.
     unresolved_frames: u64,
+    /// Bundles sent again in the same flight after an ack time-out.
+    bundle_resends: u64,
+    /// Flights given up after their last send went unacknowledged.
+    flights_given_up: u64,
+    /// Acks that came after their flight was given up, and were taken.
+    late_acks: u64,
     bytes_in: u64,
     bytes_out: u64,
 }
@@ -1193,6 +1253,7 @@ impl Router {
             frequency_hz: single_frequency(&l.caps),
             slots: None,
             shorts: BTreeMap::new(),
+            air_free_ms: 0,
         });
         info.learn_short(self.me, 0);
         info.frequency_hz = single_frequency(&l.caps);
@@ -1286,6 +1347,17 @@ impl Router {
             if let Some(info) = self.links.get_mut(link) {
                 info.last_tx_ms = self.now_ms;
             }
+        }
+        if let Some(info) = self
+            .links
+            .get_mut(link)
+            .filter(|l| crate::radiolog::is_radio(l.carrier) && l.bitrate_bps > 0)
+        {
+            let air: u64 = pieces
+                .iter()
+                .map(|p| airtime_ms(p.len(), info.bitrate_bps))
+                .sum();
+            info.air_free_ms = info.air_free_ms.max(self.now_ms) + air;
         }
         if crate::radiolog::is_radio(carrier) {
             let bytes = pieces.iter().map(Vec::len).sum();
@@ -1389,6 +1461,8 @@ impl Router {
             peer_channels: 0,
             kept: false,
             send_key: false,
+            failures: 0,
+            lost: None,
         });
         c.link = link.clone();
         c.hello_sent_ms = now;
@@ -1455,6 +1529,8 @@ impl Router {
                 peer_channels: 0,
                 kept: true,
                 send_key: false,
+                failures: 0,
+                lost: None,
             },
         );
         tracing::info!(peer = %hex(peer), %link, "leaf contact open");
@@ -1986,8 +2062,9 @@ impl Router {
         let Some((&key, _)) = self
             .contacts
             .iter()
-            .find(|((p, _), c)| *p == peer && c.flight.is_some_and(|f| f.id == id))
+            .find(|((p, _), c)| *p == peer && c.flight.as_ref().is_some_and(|f| f.id == id))
         else {
+            self.on_late_ack(peer, id, status, now, out);
             return;
         };
         let Some(c) = self.contacts.get_mut(&key) else {
@@ -2002,6 +2079,8 @@ impl Router {
         }
         if ok {
             c.sent += 1;
+            c.failures = 0;
+            c.lost = None;
         } else if status == AckStatus::UnknownKey {
             // Send it again at once, with our key.
             c.send_key = true;
@@ -2017,6 +2096,58 @@ impl Router {
         if !self.engine.store().contains(&id) {
             self.unhold(&id);
         }
+        self.report_taken(id, flight.delivery, dst, out);
+    }
+
+    /// An ack with no flight open for it: taken if it is for the flight given up last
+    /// on that contact (it was slower than the time-out, not lost).
+    fn on_late_ack(
+        &mut self,
+        peer: NodeId,
+        id: BundleId,
+        status: AckStatus,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        let Some((&key, _)) = self.contacts.iter().find(|((p, _), c)| {
+            *p == peer && c.lost.is_some_and(|l| l.id == id && now <= l.until_ms)
+        }) else {
+            return;
+        };
+        let Some(c) = self.contacts.get_mut(&key) else {
+            return;
+        };
+        let Some(lost) = c.lost.take() else {
+            return;
+        };
+        if !status.taken() {
+            return;
+        }
+        c.sent += 1;
+        c.failures = 0;
+        c.paused_until = c.paused_until.min(now);
+        self.stats.late_acks += 1;
+        if crate::radiolog::is_radio(key.1) {
+            self.radio.confirmed(now, peer);
+        }
+        let dst = self.engine.store().get(&id).map(|m| m.dst);
+        // The flight was given up, so the engine still holds the copy. If the peer was
+        // the destination, it has done its job.
+        if lost.delivery && dst.is_some_and(|d| d.node() == Some(peer)) {
+            self.engine.discard(&id);
+            self.unhold(&id);
+        }
+        self.report_taken(id, lost.delivery, dst, out);
+    }
+
+    /// Tell the host what became of one of its own bundles that a peer took.
+    fn report_taken(
+        &mut self,
+        id: BundleId,
+        delivery: bool,
+        dst: Option<dtn_core::Destination>,
+        out: &mut Vec<Action>,
+    ) {
         if id.src != self.me || self.settled.contains(&id) {
             return;
         }
@@ -2024,7 +2155,7 @@ impl Router {
             return;
         };
         let unicast = dst.is_some_and(|d| d.node().is_some());
-        if flight.delivery && unicast {
+        if delivery && unicast {
             self.settled.insert(id);
             out.push(Action::SetState {
                 id: mid,
@@ -2278,17 +2409,8 @@ impl Router {
                 self.close_contact(key, now);
                 continue;
             }
-            if let Some(f) = c.flight {
-                if now.saturating_sub(f.sent_ms) > ACK_TIMEOUT_MS {
-                    c.flight = None;
-                    c.retries += 1;
-                    c.paused_until = now + PAUSE_MS;
-                    self.stats.ack_timeouts += 1;
-                    if crate::radiolog::is_radio(key.1) {
-                        self.radio.lost(key.0);
-                    }
-                    self.engine.tx_done(key.0, key.1, false, ts(now));
-                }
+            if c.flight.as_ref().is_some_and(|f| now > f.deadline_ms) {
+                self.flight_timed_out(key, now, out);
             }
             let Some(c) = self.contacts.get(&key) else {
                 continue;
@@ -2644,6 +2766,76 @@ impl Router {
         );
     }
 
+    /// When the ack for a bundle just handed to `link` is due, on its `sends`-th send.
+    /// On a radio link with a known bit rate: when our frames should be off the air,
+    /// plus the ack's airtime, plus an allowance for the peer and the channel (at least
+    /// 2 s, or as long as our frames took) that doubles with each send. Never sooner
+    /// than [`ACK_TIMEOUT_MS`].
+    fn ack_deadline(&self, link: &LinkId, sends: u8, now: u64) -> u64 {
+        let floor = now + ACK_TIMEOUT_MS;
+        let Some(l) = self
+            .links
+            .get(link)
+            .filter(|l| crate::radiolog::is_radio(l.carrier) && l.bitrate_bps > 0)
+        else {
+            return floor;
+        };
+        let off_air = l.air_free_ms.max(now);
+        let ack = airtime_ms(ACK_AIR_BYTES as usize, l.bitrate_bps);
+        let allowance = (off_air - now).max(2_000) << u32::from(sends.saturating_sub(1)).min(4);
+        (off_air + ack + allowance).max(floor)
+    }
+
+    /// No ack before the deadline: send the bundle again in the same flight, or give
+    /// the flight up after [`FLIGHT_SENDS`] sends and pause the contact.
+    fn flight_timed_out(&mut self, key: (NodeId, CarrierClass), now: u64, out: &mut Vec<Action>) {
+        self.stats.ack_timeouts += 1;
+        if crate::radiolog::is_radio(key.1) {
+            self.radio.lost(key.0);
+        }
+        let Some(c) = self.contacts.get(&key) else {
+            return;
+        };
+        let link = c.link.clone();
+        let Some(f) = c.flight.clone() else {
+            return;
+        };
+        if f.sends < FLIGHT_SENDS
+            && self.send(
+                &link,
+                key.0 .0,
+                Body::Bundle(f.wire.clone()),
+                Some((*f.admit).clone()),
+                out,
+            )
+        {
+            self.stats.bundle_resends += 1;
+            let deadline_ms = self.ack_deadline(&link, f.sends + 1, now);
+            if let Some(fl) = self.contacts.get_mut(&key).and_then(|c| c.flight.as_mut()) {
+                fl.sends += 1;
+                fl.deadline_ms = deadline_ms;
+            }
+            return;
+        }
+        let Some(c) = self.contacts.get_mut(&key) else {
+            return;
+        };
+        c.flight = None;
+        c.retries += 1;
+        c.failures += 1;
+        c.lost = Some(Lost {
+            id: f.id,
+            delivery: f.delivery,
+            until_ms: now + LATE_ACK_MS,
+        });
+        c.paused_until = now + failure_pause_ms(c.failures);
+        if c.failures == ONE_WAY_AFTER {
+            tracing::warn!(peer = %hex(key.0), link = %c.link, "no acks from this neighbour: treating the contact as one-way for now");
+        }
+        self.stats.flights_given_up += 1;
+        self.engine.tx_done(key.0, key.1, false, ts(now));
+    }
+
     /// Offer each idle, open contact its next bundle.
     fn pump(&mut self, now: u64, out: &mut Vec<Action>) {
         let keys: Vec<_> = self.contacts.keys().copied().collect();
@@ -2685,13 +2877,24 @@ impl Router {
             // the record's id is blank so the host leaves lifecycle to the router.
             let mut admit = record(&h.payload, id.src, Flow::Outbound, now);
             admit.id = MessageId([0; 16]);
-            if self.send(&link, key.0 .0, Body::Bundle(Box::new(w)), Some(admit), out) {
+            let wire = Box::new(w);
+            if self.send(
+                &link,
+                key.0 .0,
+                Body::Bundle(wire.clone()),
+                Some(admit.clone()),
+                out,
+            ) {
                 self.stats.bundles_sent += 1;
+                let deadline_ms = self.ack_deadline(&link, 1, now);
                 if let Some(c) = self.contacts.get_mut(&key) {
                     c.flight = Some(Flight {
                         id,
-                        sent_ms: now,
+                        deadline_ms,
+                        sends: 1,
                         delivery: offer.delivery,
+                        wire,
+                        admit: Box::new(admit),
                     });
                 }
             } else {
@@ -2900,8 +3103,11 @@ impl Forwarder for Router {
                     "last_heard_s": secs(c.last_heard_ms),
                     "bundles_sent": c.sent,
                     "bundles_received": c.received,
-                    "in_flight": c.flight.map(|f| short(&f.id)),
+                    "in_flight": c.flight.as_ref().map(|f| short(&f.id)),
+                    "flight_sends": c.flight.as_ref().map(|f| f.sends),
                     "retries": c.retries,
+                    "failures_in_a_row": c.failures,
+                    "one_way": c.failures >= ONE_WAY_AFTER,
                     "peer_is_leaf": c.peer_leaf,
                     "peer_channels": c.peer_channels,
                 })
@@ -3123,6 +3329,17 @@ mod tests {
             ident_interval_ms(&radio(HostCarrier::Amateur, None), 1000, 80),
             None
         );
+    }
+
+    #[test]
+    fn failed_flights_back_off_until_the_contact_looks_one_way() {
+        assert_eq!(failure_pause_ms(0), PAUSE_MS);
+        assert_eq!(failure_pause_ms(1), 2 * PAUSE_MS);
+        assert_eq!(failure_pause_ms(3), 8 * PAUSE_MS);
+        assert_eq!(failure_pause_ms(ONE_WAY_AFTER), MAX_PAUSE_MS);
+        assert_eq!(failure_pause_ms(u32::MAX), MAX_PAUSE_MS);
+        // 1200 bit/s: a 240-byte frame is about 2 s on air with key-up.
+        assert_eq!(airtime_ms(240, 1200), 300 + 260 * 8_000 / 1200);
     }
 
     #[test]

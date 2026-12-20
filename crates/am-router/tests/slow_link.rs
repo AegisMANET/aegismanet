@@ -1,0 +1,382 @@
+//! The live router over a slow radio channel that takes real airtime (issues 60 and 78).
+//!
+//! Each node runs the `kiss` driver against its own simulated TNC on a TCP socket. The
+//! TNCs share one half-duplex channel with perfect carrier sense: a frame waits for the
+//! channel, holds it for its key-up plus its bytes at the bit rate, and then reaches
+//! every other TNC. Frames can be dropped on purpose to test recovery. This is kinder
+//! than a real channel (no collisions, no noise), so a failure here is a real one.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use am_host::auth::Principal;
+use am_host::config::{ComponentRef, DriverConfig, NodeConfig};
+use am_host::message::{Destination, Flow, MessageClass, Protection};
+use am_host::store::Query;
+use am_host::{Lifecycle, Node, Registry, Submission};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+const BPS: u64 = 1200;
+const MTU: usize = 240;
+const TXDELAY_MS: u64 = 300;
+const K_ACK: u8 = 4;
+
+/// What becomes of a frame after its airtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    Arrives,
+    Lost,
+    /// Arrives this many ms late (without holding the channel), as if stuck in a
+    /// digipeater or a slow receiver.
+    Late(u64),
+}
+
+/// Decides each frame's fate: (sending node, frame kind, how many frames of that kind
+/// that node has sent before).
+type Loss = Arc<dyn Fn(usize, u8, usize) -> Fate + Send + Sync>;
+
+fn lossless() -> Loss {
+    Arc::new(|_, _, _| Fate::Arrives)
+}
+
+/// What went on air.
+#[derive(Debug, Clone, Copy)]
+struct OnAir {
+    from: usize,
+    kind: u8,
+    dropped: bool,
+}
+
+async fn node(tnc_port: u16) -> Node {
+    let mut cfg = NodeConfig::default();
+    cfg.node.state_dir = std::env::temp_dir().join(format!(
+        "am-slow-link-{}",
+        am_host::util::hex(&am_host::util::random_bytes::<8>())
+    ));
+    cfg.components.store = ComponentRef {
+        kind: "memory".into(),
+        config: toml::Table::new(),
+    };
+    cfg.components.forwarder = ComponentRef {
+        kind: "dtn".into(),
+        config: toml::Table::new(),
+    };
+    let config: toml::Table = toml::from_str(&format!(
+        "profile = 'reference-node'\nmtu = {MTU}\nbitrate_bps = {BPS}\n\
+         link = {{ type = 'tcp', address = '127.0.0.1:{tnc_port}' }}\n"
+    ))
+    .unwrap();
+    cfg.drivers.push(DriverConfig {
+        name: "tnc".into(),
+        kind: "kiss".into(),
+        enabled: true,
+        config,
+    });
+    let mut reg = Registry::with_builtins();
+    am_transport_kiss::register(&mut reg);
+    am_router::register(&mut reg);
+    Node::start(cfg, reg, None).await.unwrap()
+}
+
+/// Start `n` nodes on one simulated channel.
+async fn nodes(n: usize, loss: Loss) -> (Vec<Node>, Arc<Mutex<Vec<OnAir>>>) {
+    let mut ns = Vec::new();
+    let mut streams = Vec::new();
+    for _ in 0..n {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        ns.push(node(l.local_addr().unwrap().port()).await);
+        streams.push(l.accept().await.unwrap().0);
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    air(streams, log.clone(), loss);
+    (ns, log)
+}
+
+/// Router frame kind of a KISS data frame (port byte, then the router frame).
+fn kind_of(kiss: &[u8]) -> u8 {
+    kiss.get(4).map_or(0, |k| k & 0x7f)
+}
+
+fn air(streams: Vec<tokio::net::TcpStream>, log: Arc<Mutex<Vec<OnAir>>>, loss: Loss) {
+    let channel = Arc::new(tokio::sync::Mutex::new(()));
+    let mut writers = Vec::new();
+    let mut readers = Vec::new();
+    for s in streams {
+        let (r, w) = s.into_split();
+        readers.push(r);
+        writers.push(Arc::new(tokio::sync::Mutex::new(w)));
+    }
+    for (i, mut r) in readers.into_iter().enumerate() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        // KISS deframing into this TNC's queue.
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            let mut cur = Vec::new();
+            while let Ok(n) = r.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                for &b in &buf[..n] {
+                    if b == 0xC0 {
+                        if cur.len() > 1 {
+                            let _ = tx.send(std::mem::take(&mut cur));
+                        }
+                        cur.clear();
+                    } else {
+                        cur.push(b);
+                    }
+                }
+            }
+        });
+        let writers = writers.clone();
+        let channel = channel.clone();
+        let log = log.clone();
+        let loss = loss.clone();
+        tokio::spawn(async move {
+            let mut sent_of_kind = [0usize; 16];
+            while let Some(f) = rx.recv().await {
+                let guard = channel.lock().await;
+                let air_ms = TXDELAY_MS + (f.len() as u64 + 2) * 8 * 1000 / BPS;
+                tokio::time::sleep(Duration::from_millis(air_ms)).await;
+                drop(guard);
+                let kind = kind_of(&f);
+                let nth = sent_of_kind[usize::from(kind & 15)];
+                sent_of_kind[usize::from(kind & 15)] += 1;
+                let fate = loss(i, kind, nth);
+                log.lock().unwrap().push(OnAir {
+                    from: i,
+                    kind,
+                    dropped: fate == Fate::Lost,
+                });
+                let delay = match fate {
+                    Fate::Lost => continue,
+                    Fate::Arrives => 0,
+                    Fate::Late(ms) => ms,
+                };
+                let mut wire = vec![0xC0];
+                wire.extend_from_slice(&f);
+                wire.push(0xC0);
+                let writers = writers.clone();
+                let deliver = async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    for (j, w) in writers.iter().enumerate() {
+                        if j != i {
+                            let _ = w.lock().await.write_all(&wire).await;
+                        }
+                    }
+                };
+                if delay == 0 {
+                    deliver.await;
+                } else {
+                    tokio::spawn(deliver);
+                }
+            }
+        });
+    }
+}
+
+async fn until<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
+    let t0 = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(secs),
+            "timed out: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn open_contacts(n: &Node) -> usize {
+    n.forwarder_status()["contacts"]
+        .as_array()
+        .map_or(0, |c| c.iter().filter(|c| c["state"] == "open").count())
+}
+
+fn counters(n: &Node) -> Value {
+    n.forwarder_status()["counters"].clone()
+}
+
+fn chat(to: &Node, len: usize) -> Submission {
+    Submission {
+        class: MessageClass::Chat,
+        priority: None,
+        destination: Destination::Node {
+            id: to.node_id().into(),
+        },
+        lifetime_s: None,
+        protection: Protection::Signed,
+        content_type: "text/plain; charset=utf-8".into(),
+        body: "x".repeat(len),
+        region: None,
+    }
+}
+
+fn received(n: &Node, len: usize) -> bool {
+    n.messages(&Query {
+        flow: Some(Flow::Inbound),
+        ..Query::default()
+    })
+    .iter()
+    .any(|m| m.message.body.len() == len)
+}
+
+/// Issue 60: a 1000-byte message (five fragments, about 10 s on air at 1200 bit/s)
+/// went out three times before; the ack time-out now follows the airtime, so it goes
+/// out once and its ack ends the flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_longer_than_the_old_time_out_goes_out_once() {
+    let (ns, log) = nodes(2, lossless()).await;
+    until("contacts", 60, || {
+        (open_contacts(&ns[0]) == 1 && open_contacts(&ns[1]) == 1).then_some(())
+    })
+    .await;
+    let rec = ns[0]
+        .submit(&Principal::user("u"), chat(&ns[1], 1000), None)
+        .unwrap();
+    until("delivered and acked", 60, || {
+        (received(&ns[1], 1000) && ns[0].message(&rec.id)?.state == Lifecycle::Delivered)
+            .then_some(())
+    })
+    .await;
+    let c = counters(&ns[0]);
+    assert_eq!(c["bundles_sent"], 1, "{c}");
+    assert_eq!(c["bundle_resends"], 0, "{c}");
+    assert_eq!(c["ack_timeouts"], 0, "{c}");
+    assert_eq!(c["bundles_acked"], 1, "{c}");
+    let acks = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.from == 1 && e.kind == K_ACK)
+        .count();
+    assert_eq!(acks, 1);
+    for n in ns {
+        n.shutdown();
+    }
+}
+
+/// A lost ack: the sender sends again in the same flight after the time-out, the
+/// receiver answers "duplicate", and the message shows as delivered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_ack_is_recovered_in_the_same_flight() {
+    // The receiver's first ack is lost.
+    let (ns, log) = nodes(
+        2,
+        Arc::new(|from, kind, nth| {
+            if from == 1 && kind == K_ACK && nth == 0 {
+                Fate::Lost
+            } else {
+                Fate::Arrives
+            }
+        }),
+    )
+    .await;
+    until("contacts", 60, || {
+        (open_contacts(&ns[0]) == 1 && open_contacts(&ns[1]) == 1).then_some(())
+    })
+    .await;
+    let rec = ns[0]
+        .submit(&Principal::user("u"), chat(&ns[1], 100), None)
+        .unwrap();
+    until("delivered state at the sender", 60, || {
+        (ns[0].message(&rec.id)?.state == Lifecycle::Delivered).then_some(())
+    })
+    .await;
+    let c = counters(&ns[0]);
+    assert_eq!(c["bundles_sent"], 1, "one flight: {c}");
+    assert_eq!(c["bundle_resends"], 1, "{c}");
+    assert_eq!(c["flights_given_up"], 0, "{c}");
+    assert_eq!(c["bundles_acked"], 1, "{c}");
+    assert_eq!(counters(&ns[1])["duplicates"], 1);
+    assert!(log.lock().unwrap().iter().any(|e| e.dropped));
+    for n in ns {
+        n.shutdown();
+    }
+}
+
+/// Every ack of a flight is lost: the sender gives the flight up after three sends,
+/// pauses that contact, and gets the message through with a new flight afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flight_with_no_acks_is_given_up_then_retried() {
+    let (ns, _log) = nodes(
+        2,
+        Arc::new(|from, kind, nth| {
+            if from == 1 && kind == K_ACK && nth < 3 {
+                Fate::Lost
+            } else {
+                Fate::Arrives
+            }
+        }),
+    )
+    .await;
+    until("contacts", 60, || {
+        (open_contacts(&ns[0]) == 1 && open_contacts(&ns[1]) == 1).then_some(())
+    })
+    .await;
+    let rec = ns[0]
+        .submit(&Principal::user("u"), chat(&ns[1], 100), None)
+        .unwrap();
+    until("given up", 60, || {
+        (counters(&ns[0])["flights_given_up"] == 1).then_some(())
+    })
+    .await;
+    let c = &ns[0].forwarder_status()["contacts"][0];
+    assert_eq!(c["failures_in_a_row"], 1, "{c}");
+    assert_eq!(c["in_flight"], Value::Null, "{c}");
+    until("delivered state at the sender", 60, || {
+        (ns[0].message(&rec.id)?.state == Lifecycle::Delivered).then_some(())
+    })
+    .await;
+    let c = counters(&ns[0]);
+    assert_eq!(c["bundles_sent"], 2, "two flights: {c}");
+    assert_eq!(c["bundle_resends"], 2, "{c}");
+    assert_eq!(
+        ns[0].forwarder_status()["contacts"][0]["failures_in_a_row"],
+        0
+    );
+    for n in ns {
+        n.shutdown();
+    }
+}
+
+/// An ack slower than the whole flight: the sender has given the flight up, but takes
+/// the ack when it comes, shows the message as delivered and does not send it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ack_after_the_flight_was_given_up_is_taken() {
+    // The first ack arrives 22 s late, after the third send's time-out (about 21 s
+    // after the first send) and before the pause that follows ends (6 s); the acks of
+    // the two resends are lost.
+    let (ns, _log) = nodes(
+        2,
+        Arc::new(|from, kind, nth| match (from, kind, nth) {
+            (1, K_ACK, 0) => Fate::Late(22_000),
+            (1, K_ACK, 1 | 2) => Fate::Lost,
+            _ => Fate::Arrives,
+        }),
+    )
+    .await;
+    until("contacts", 60, || {
+        (open_contacts(&ns[0]) == 1 && open_contacts(&ns[1]) == 1).then_some(())
+    })
+    .await;
+    let rec = ns[0]
+        .submit(&Principal::user("u"), chat(&ns[1], 100), None)
+        .unwrap();
+    until("delivered state at the sender", 60, || {
+        (ns[0].message(&rec.id)?.state == Lifecycle::Delivered).then_some(())
+    })
+    .await;
+    let c = counters(&ns[0]);
+    assert_eq!(c["flights_given_up"], 1, "{c}");
+    assert_eq!(c["late_acks"], 1, "{c}");
+    assert_eq!(c["bundles_sent"], 1, "no second flight: {c}");
+    assert_eq!(ns[0].forwarder_status()["store"]["held"], 0, "released");
+    for n in ns {
+        n.shutdown();
+    }
+}
