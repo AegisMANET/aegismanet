@@ -17,6 +17,16 @@ pub struct Address {
     pub ssid: u8,
 }
 
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.ssid == 0 {
+            f.write_str(&self.call)
+        } else {
+            write!(f, "{}-{}", self.call, self.ssid)
+        }
+    }
+}
+
 impl Address {
     /// Parse `CALL` or `CALL-SSID`.
     #[must_use]
@@ -88,6 +98,8 @@ mod tests {
         let f = encode_ui(&me, b"hello");
         let (src, info) = decode_ui(&f).unwrap();
         assert_eq!(src, me);
+        assert_eq!(src.to_string(), "EA4XX-7");
+        assert_eq!(Address::parse("ea4xx").unwrap().to_string(), "EA4XX");
         assert_eq!(info, b"hello");
         assert!(Address::parse("TOOLONG1").is_none());
         assert!(Address::parse("EA4XX-16").is_none());

@@ -165,6 +165,7 @@ pub fn router(st: AppState) -> Router {
         .route("/router", get(h::router))
         .route("/geo/cell", get(h::geo_cell))
         .route("/radio-log", get(h::radio_log))
+        .route("/radio-log/adif", get(h::radio_log_adif))
         .route("/events", get(h::events))
         .route("/links", get(h::links))
         .route("/interfaces", get(h::interfaces))
