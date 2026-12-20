@@ -48,6 +48,20 @@
 //! Faster idents cost delivery on duty-cycled radios, so there is no emergency
 //! speed-up.
 //!
+//! ## Hellos on radio channels
+//!
+//! On those same slow radio channels (issues 61 and 64), contacts are kept with one
+//! refresh hello to everyone per interval, not one per neighbour: the interval is set
+//! so that hellos use 10 % of the link's airtime allowance, by the size of the last
+//! hello sent, between the configured refresh and 15 min, with ±25 % jitter. A contact
+//! there closes after three intervals and 10 s of silence. A station heard by its
+//! ident, a refresh hello to everyone or a frame for someone else is answered after a
+//! random delay that grows with the stations heard on the link and the hello's
+//! airtime, so that the neighbours of a newcomer do not all key up at once. An
+//! unanswered hello is sent again after 3 s, doubling each time (with jitter), five
+//! times at most; a station that never answers stays heard-only until it is heard
+//! again after the back-off. Faster links keep the per-contact hellos.
+//!
 //! ## Calling channel and working slots
 //!
 //! On a radio link whose driver can retune (it reports `slots` in its capabilities,
@@ -170,6 +184,16 @@ const IDENT_OPEN_SHARE: f64 = 0.01;
 const IDENT_MIN_MS: u64 = 10_000;
 const IDENT_MAX_MS: u64 = 900_000;
 const HELLO_RETRY_MS: u64 = 3_000;
+/// Most hellos sent to a station that does not answer before it is left heard-only.
+const HELLO_TRIES: u8 = 5;
+/// On radio channels, the share of the link's airtime allowance that refresh hellos may
+/// use (see "Hellos on radio channels").
+const HELLO_BUDGET: f64 = 0.10;
+/// Bounds of the delay before answering a station heard on a shared radio channel.
+const ANSWER_MIN_MS: u64 = 1_000;
+const ANSWER_MAX_MS: u64 = 20_000;
+/// Hello size assumed before one has been sent, bytes.
+const HELLO_BYTES_GUESS: usize = 80;
 const HELLO_GUARD_MS: u64 = 2_000;
 /// Shortest wait for an ack; on radio links the wait follows the airtime (issue 60).
 const ACK_TIMEOUT_MS: u64 = 4_000;
@@ -304,6 +328,15 @@ struct LinkInfo {
     queue: am_host::txq::QueueView,
     /// Duty-cycle limit in force, permille (1000: none).
     duty_permille: u16,
+    /// On shared radio channels: the interval of the refresh hello to everyone (see
+    /// "Hellos on radio channels"); `None` where each contact gets its own.
+    hello_every_ms: Option<u64>,
+    /// When the next refresh hello to everyone is due.
+    next_hello_ms: u64,
+    /// Size of the last refresh hello sent here, bytes.
+    hello_bytes: usize,
+    /// This round's ident interval, with jitter.
+    ident_wait_ms: u64,
 }
 
 /// Most short ids remembered per link.
@@ -392,6 +425,39 @@ fn carries_names(caps: &am_host::caps::LinkCapabilities) -> bool {
     ) || caps.bitrate_bps.is_some_and(|b| b >= NAME_MIN_BPS)
 }
 
+/// The refresh-hello interval on a shared radio channel from its airtime budget (see
+/// "Hellos on radio channels"), at least `floor_ms` (the configured refresh).
+fn hello_interval_ms(
+    caps: &am_host::caps::LinkCapabilities,
+    duty_cycle_cap_permille: u16,
+    hello_bytes: usize,
+    floor_ms: u64,
+) -> Option<u64> {
+    let bps = caps.bitrate_bps.filter(|&b| b > 0)?;
+    let air_ms = hello_bytes as f64 * 8_000.0 / bps as f64;
+    let allowance = if duty_cycle_cap_permille > 0 && duty_cycle_cap_permille < 1000 {
+        f64::from(duty_cycle_cap_permille) / 1000.0
+    } else {
+        IDENT_OPEN_SHARE
+    };
+    let ms = (air_ms / (HELLO_BUDGET * allowance)) as u64;
+    Some(ms.clamp(floor_ms.min(IDENT_MAX_MS), IDENT_MAX_MS))
+}
+
+/// A random number below `n` (0 if `n` is 0).
+fn random_below(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    u64::from_be_bytes(util::random_bytes()) % n
+}
+
+/// `ms`, moved at random by up to `permille` of itself either way.
+fn jitter(ms: u64, permille: u64) -> u64 {
+    let spread = ms * permille / 1000;
+    ms - spread + random_below(2 * spread + 1)
+}
+
 /// The ident interval on a radio channel from its airtime budget (see "Idents on radio
 /// channels"), or `None` on links that use the fixed intervals.
 fn ident_interval_ms(
@@ -473,6 +539,9 @@ struct Contact {
     /// Until then only SOS bundles are offered: an ordinary one was taken back for
     /// want of duty-cycle budget (issue 62).
     sos_only_until: u64,
+    /// Opening hellos sent without an answer, and the wait before the next.
+    hello_tries: u8,
+    hello_retry_ms: u64,
     sent: u64,
     received: u64,
     retries: u64,
@@ -542,6 +611,12 @@ struct Counters {
     delivered_by_summary: u64,
     /// Flights taken back because their bundle was waiting for duty-cycle budget.
     held_for_airtime: u64,
+    /// Refresh hellos sent to everyone on shared radio channels.
+    hellos_to_everyone: u64,
+    /// Answers to a station heard on a shared radio channel sent after a random delay.
+    hellos_delayed: u64,
+    /// Stations left heard-only after unanswered hellos.
+    hellos_unanswered: u64,
     /// Bundles a peer refused (rejected, expired, invalid), not offered to it again
     /// during that contact.
     bundles_refused_by_peer: u64,
@@ -615,6 +690,9 @@ pub struct Router {
     last_air_ms: u64,
     started_ms: u64,
     last_gc_ms: u64,
+    /// Stations to greet on a shared radio channel once a random delay has passed:
+    /// (link, when due, when scheduled).
+    pending_hellos: BTreeMap<(NodeId, CarrierClass), (LinkId, u64, u64)>,
     saved_seq: u32,
 }
 
@@ -909,6 +987,7 @@ impl Router {
             last_air_ms: 0,
             started_ms: now,
             last_gc_ms: now,
+            pending_hellos: BTreeMap::new(),
             saved_seq: 0,
         };
         r.load(now)?;
@@ -1140,7 +1219,11 @@ impl Router {
                 .map(|(k, _)| *k)
                 .collect();
             for key in open {
-                self.send_refresh(key, now, out);
+                let link = self.contacts.get(&key).map(|c| c.link.clone());
+                match link {
+                    Some(l) if self.shared(&l) => self.hello_soon(&l, now),
+                    _ => self.send_refresh(key, now, out),
+                }
             }
         }
         for l in ctx.links {
@@ -1283,6 +1366,10 @@ impl Router {
             air_free_ms: 0,
             queue: l.queue,
             duty_permille: 1000,
+            hello_every_ms: None,
+            next_hello_ms: 0,
+            hello_bytes: HELLO_BYTES_GUESS,
+            ident_wait_ms: 0,
         });
         info.queue = l.queue;
         info.duty_permille = l.envelope.duty_cycle_cap_permille.clamp(1, 1000);
@@ -1306,6 +1393,20 @@ impl Router {
         info.bitrate_bps = bitrate(&l.caps);
         info.may_transmit = may_transmit;
         info.ident_every_ms = ident_every_ms;
+        let first = info.hello_every_ms.is_none();
+        info.hello_every_ms = ident_every_ms.and_then(|_| {
+            hello_interval_ms(
+                &l.caps,
+                l.envelope.duty_cycle_cap_permille,
+                info.hello_bytes,
+                self.cfg.hello_refresh_s * 1000,
+            )
+        });
+        if first {
+            if let Some(every) = info.hello_every_ms {
+                info.next_hello_ms = self.now_ms + jitter(every, 250);
+            }
+        }
     }
 
     /// Send a frame on a link, in pieces if needed. False if it could not be sent at all.
@@ -1417,6 +1518,7 @@ impl Router {
     fn ident(&mut self, link: &LinkId, now: u64, out: &mut Vec<Action>) {
         if let Some(info) = self.links.get_mut(link) {
             info.last_ident_ms = now;
+            info.ident_wait_ms = 0;
             if info.leaf {
                 return;
             }
@@ -1481,6 +1583,24 @@ impl Router {
                 return;
             }
         };
+        self.pending_hellos.remove(&key);
+        // On a shared radio channel the answer may wait for a frame on air each way,
+        // and for the hellos of the other stations there.
+        let retry_base = HELLO_RETRY_MS
+            + self
+                .links
+                .get(link)
+                .filter(|l| l.hello_every_ms.is_some())
+                .map_or(0, |l| 2 * airtime_ms(l.mtu, l.bitrate_bps.max(1)))
+            + if self.shared(link) {
+                self.answer_window_ms(link)
+            } else {
+                0
+            };
+        let retry = self
+            .contacts
+            .get(&key)
+            .is_some_and(|c| c.hello_rcvd_ms.is_none());
         let c = self.contacts.entry(key).or_insert_with(|| Contact {
             link: link.clone(),
             opened_ms: now,
@@ -1492,6 +1612,8 @@ impl Router {
             flight: None,
             paused_until: 0,
             sos_only_until: 0,
+            hello_tries: 0,
+            hello_retry_ms: HELLO_RETRY_MS,
             sent: 0,
             received: 0,
             retries: 0,
@@ -1506,10 +1628,137 @@ impl Router {
         c.hello_sent_ms = now;
         c.hello_rcvd_ms = None;
         c.last_refresh_ms = now;
+        c.hello_tries = if retry {
+            c.hello_tries.saturating_add(1)
+        } else {
+            1
+        };
+        c.hello_retry_ms = jitter(
+            retry_base << u32::from(c.hello_tries.saturating_sub(1)).min(6),
+            250,
+        );
         let wh = self.hello_to_wire(&hello, now);
         tracing::debug!(peer = %hex(peer), %link, "contact hello sent");
         self.send(link, peer.0, Body::Hello(wh), None, out);
         self.send_name(link, peer, out);
+    }
+
+    /// Whether `link` is a shared radio channel with refresh hellos to everyone.
+    fn shared(&self, link: &LinkId) -> bool {
+        self.links
+            .get(link)
+            .is_some_and(|l| l.hello_every_ms.is_some())
+    }
+
+    /// The window a station heard on a shared radio channel is answered in: the
+    /// airtime of a hello for each station heard there, and one more.
+    fn answer_window_ms(&self, link: &LinkId) -> u64 {
+        self.links.get(link).map_or(ANSWER_MIN_MS, |l| {
+            let hello = airtime_ms(l.hello_bytes, l.bitrate_bps.max(1));
+            (hello * (l.peers.len() as u64 + 1)).clamp(ANSWER_MIN_MS, ANSWER_MAX_MS)
+        })
+    }
+
+    /// Greet `peer` on a shared radio channel after a random delay, unless that is
+    /// already planned (issue 64). Elsewhere at once.
+    fn open_later(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        link: &LinkId,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        if !self.shared(link) {
+            self.open_contact(peer, carrier, link, now, out);
+            return;
+        }
+        let key = (peer, carrier);
+        if self.pending_hellos.contains_key(&key) {
+            return;
+        }
+        let due = now + random_below(self.answer_window_ms(link));
+        self.pending_hellos.insert(key, (link.clone(), due, now));
+        self.stats.hellos_delayed += 1;
+    }
+
+    /// Send the greetings whose delay has passed, unless the station's own hello came
+    /// first.
+    fn send_due_hellos(&mut self, now: u64, out: &mut Vec<Action>) {
+        let due: Vec<_> = self
+            .pending_hellos
+            .iter()
+            .filter(|(_, (_, at, _))| *at <= now)
+            .map(|(k, (l, _, since))| (*k, l.clone(), *since))
+            .collect();
+        for (key, link, since) in due {
+            self.pending_hellos.remove(&key);
+            let answered = self
+                .contacts
+                .get(&key)
+                .is_some_and(|c| c.hello_rcvd_ms.is_some_and(|t| t >= since));
+            if !answered && self.links.contains_key(&link) {
+                self.open_contact(key.0, key.1, &link, now, out);
+            }
+        }
+    }
+
+    /// Send the refresh hello to everyone on each shared radio channel where one is
+    /// due and some contact is open (issue 61).
+    fn broadcast_hellos(&mut self, now: u64, out: &mut Vec<Action>) {
+        let due: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(_, l)| l.hello_every_ms.is_some() && now >= l.next_hello_ms)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for link in due {
+            let open: Vec<(NodeId, CarrierClass)> = self
+                .contacts
+                .iter()
+                .filter(|(_, c)| c.link == link && c.hello_rcvd_ms.is_some() && !c.kept)
+                .map(|(k, _)| *k)
+                .collect();
+            let Some(&(peer, carrier)) = open.first() else {
+                continue;
+            };
+            let Some(h) = self.engine.refresh_hello(peer, carrier, ts(now)) else {
+                continue;
+            };
+            let wh = self.hello_to_wire(&h, now);
+            let Some(l) = self.links.get_mut(&link) else {
+                continue;
+            };
+            l.hello_bytes = Frame {
+                from: self.me.0,
+                to: EVERYONE,
+                body: Body::Hello(wh.clone()),
+            }
+            .encode_for(l.mtu.max(1), 0, Enc::COMPACT)
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>()
+            .max(1);
+            l.next_hello_ms = now + jitter(l.hello_every_ms.unwrap_or(IDENT_MAX_MS), 250);
+            for key in open {
+                if let Some(c) = self.contacts.get_mut(&key) {
+                    c.last_refresh_ms = now;
+                    c.hello_sent_ms = now;
+                }
+            }
+            if self.send(&link, EVERYONE, Body::Hello(wh), None, out) {
+                self.stats.hellos_to_everyone += 1;
+            }
+        }
+    }
+
+    /// Bring the next refresh hello to everyone on `link` forward to within the answer
+    /// window, for a neighbour that may have lost its side of the contact.
+    fn hello_soon(&mut self, link: &LinkId, now: u64) {
+        let soon = now + random_below(self.answer_window_ms(link));
+        if let Some(l) = self.links.get_mut(link) {
+            l.next_hello_ms = l.next_hello_ms.min(soon);
+        }
     }
 
     fn close_contact(&mut self, key: (NodeId, CarrierClass), now: u64) {
@@ -1561,6 +1810,8 @@ impl Router {
                 flight: None,
                 paused_until: 0,
                 sos_only_until: 0,
+                hello_tries: 0,
+                hello_retry_ms: HELLO_RETRY_MS,
                 sent: 0,
                 received: 0,
                 retries: 0,
@@ -1576,13 +1827,28 @@ impl Router {
     }
 
     fn send_refresh(&mut self, key: (NodeId, CarrierClass), now: u64, out: &mut Vec<Action>) {
+        self.send_refresh_with(key, false, now, out);
+    }
+
+    /// A refresh hello to one peer, with our key if `with_key` (for a peer that may
+    /// not have heard our opening hello).
+    fn send_refresh_with(
+        &mut self,
+        key: (NodeId, CarrierClass),
+        with_key: bool,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
         if self.contacts.get(&key).is_some_and(|c| c.kept) {
             return;
         }
         let Some(h) = self.engine.refresh_hello(key.0, key.1, ts(now)) else {
             return;
         };
-        let wh = self.hello_to_wire(&h, now);
+        let mut wh = self.hello_to_wire(&h, now);
+        if with_key {
+            wh.public = Some(self.public);
+        }
         let Some(c) = self.contacts.get_mut(&key) else {
             return;
         };
@@ -1636,7 +1902,7 @@ impl Router {
         };
         if !self.contacts.contains_key(&(peer, carrier)) {
             self.stats.overheard_peers += 1;
-            self.open_contact(peer, carrier, link, now, out);
+            self.open_later(peer, carrier, link, now, out);
         }
     }
 
@@ -1772,7 +2038,10 @@ impl Router {
                 }
                 self.on_ident(peer, carrier, link, session, now, out);
             }
-            Body::Hello(h) => self.on_hello(peer, carrier, link, h, now, out),
+            Body::Hello(h) => {
+                let to_everyone = f.to == EVERYONE;
+                self.on_hello(peer, carrier, link, h, to_everyone, now, out);
+            }
             Body::Name(n) => self.on_name(peer, &n, now),
             Body::Beacon(b) => self.on_beacon(peer, &b, now, out),
             Body::Gateway(b) => self.on_gateway_record(peer, b, now, out),
@@ -1857,32 +2126,39 @@ impl Router {
     ) {
         let key = (peer, carrier);
         let Some(c) = self.contacts.get(&key) else {
-            self.open_contact(peer, carrier, link, now, out);
+            self.open_later(peer, carrier, link, now, out);
             return;
         };
         if now.saturating_sub(c.hello_sent_ms) < HELLO_GUARD_MS {
             return;
         }
+        let l = c.link.clone();
         if c.peer_session.is_some_and(|s| s != session) {
             // The peer restarted.
-            let l = c.link.clone();
-            self.open_contact(peer, carrier, &l, now, out);
+            self.open_later(peer, carrier, &l, now, out);
         } else if c.hello_rcvd_ms.is_some() {
             // The peer may have lost its side of the contact (its link went down and up):
-            // a refresh hello lets it reopen.
-            self.send_refresh(key, now, out);
-        } else {
-            let l = c.link.clone();
-            self.open_contact(peer, carrier, &l, now, out);
+            // a refresh hello lets it reopen. On a shared radio channel the next one to
+            // everyone comes sooner.
+            if self.shared(&l) {
+                self.hello_soon(&l, now);
+            } else {
+                self.send_refresh(key, now, out);
+            }
+        } else if now.saturating_sub(c.hello_sent_ms) >= c.hello_retry_ms {
+            // Not answered yet: again, no sooner than the back-off allows.
+            self.open_later(peer, carrier, &l, now, out);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_hello(
         &mut self,
         peer: NodeId,
         carrier: CarrierClass,
         link: &LinkId,
         wh: WireHello,
+        to_everyone: bool,
         now: u64,
         out: &mut Vec<Action>,
     ) {
@@ -1900,9 +2176,21 @@ impl Router {
             Some(c) => {
                 let restarted = c.peer_session.is_some_and(|s| s != wh.session);
                 let unanswered = c.peer_session.is_none() && !wh.refresh;
-                (restarted || unanswered) && now.saturating_sub(c.hello_sent_ms) >= HELLO_GUARD_MS
+                // On a shared radio channel, the peer's opening hello crossing ours
+                // needs no second opening hello from us: ours is on its way (issue 61).
+                let crossing = unanswered && self.shared(&c.link);
+                (restarted || (unanswered && !crossing))
+                    && now.saturating_sub(c.hello_sent_ms) >= HELLO_GUARD_MS
             }
         };
+        // Its opening hello again: it did not get ours. A refresh hello answers it
+        // without making it answer in turn.
+        let again = self.contacts.get(&key).is_some_and(|c| {
+            c.peer_session == Some(wh.session)
+                && !wh.refresh
+                && self.shared(&c.link)
+                && now.saturating_sub(c.hello_sent_ms) >= HELLO_GUARD_MS
+        });
         if reopen {
             let l = self
                 .contacts
@@ -1910,6 +2198,12 @@ impl Router {
                 .map(|c| c.link.clone())
                 .filter(|l| self.links.contains_key(l))
                 .unwrap_or_else(|| link.clone());
+            if to_everyone && self.shared(&l) {
+                // Every station that heard it would answer at once: answer later, and
+                // take the hello in once the contact is open (issue 64).
+                self.open_later(peer, carrier, &l, now, out);
+                return;
+            }
             self.open_contact(peer, carrier, &l, now, out);
         }
         let mut tombstones = heapless::Vec::<Tombstone, { dtn_core::TOMBSTONES }>::new();
@@ -1995,6 +2289,9 @@ impl Router {
             if first {
                 tracing::info!(peer = %hex(peer), link = %c.link, carrier = carrier_name(carrier), "contact open");
             }
+        }
+        if again {
+            self.send_refresh_with(key, true, now, out);
         }
         // Tombstones may have removed held bundles.
         let gone: Vec<_> = self
@@ -2469,8 +2766,20 @@ impl Router {
         self.stats.expired_dropped += expired;
         let silent_ms = self.cfg.hello_refresh_s * 3_000 + 10_000;
         let refresh_ms = self.cfg.hello_refresh_s * 1000;
+        // On a shared radio channel, the refresh to everyone is three intervals apart
+        // at most before a contact closes.
+        let silent_on = |l: Option<&LinkInfo>| {
+            l.and_then(|l| l.hello_every_ms)
+                .map_or(silent_ms, |every| (every * 5 / 4) * 3 + 10_000)
+        };
+        self.send_due_hellos(now, out);
         let keys: Vec<_> = self.contacts.keys().copied().collect();
         for key in keys {
+            let silent_here = silent_on(
+                self.contacts
+                    .get(&key)
+                    .and_then(|c| self.links.get(&c.link)),
+            );
             let Some(c) = self.contacts.get_mut(&key) else {
                 continue;
             };
@@ -2480,7 +2789,7 @@ impl Router {
                     self.close_contact(key, now);
                     continue;
                 }
-            } else if now.saturating_sub(c.last_heard_ms) > silent_ms {
+            } else if now.saturating_sub(c.last_heard_ms) > silent_here {
                 self.close_contact(key, now);
                 continue;
             }
@@ -2507,31 +2816,51 @@ impl Router {
                 continue;
             };
             if c.hello_rcvd_ms.is_none() {
-                if now.saturating_sub(c.hello_sent_ms) >= HELLO_RETRY_MS {
-                    let l = c.link.clone();
-                    self.open_contact(key.0, key.1, &l, now, out);
+                // Unanswered: again after a back-off that doubles, a few times at most
+                // (issue 61); then the station stays heard-only until heard again.
+                if now.saturating_sub(c.hello_sent_ms) >= c.hello_retry_ms {
+                    if c.hello_tries < HELLO_TRIES {
+                        let l = c.link.clone();
+                        self.open_contact(key.0, key.1, &l, now, out);
+                    } else if c.hello_tries == HELLO_TRIES {
+                        if let Some(c) = self.contacts.get_mut(&key) {
+                            c.hello_tries += 1;
+                        }
+                        self.stats.hellos_unanswered += 1;
+                        tracing::debug!(peer = %hex(key.0), "no answer to our hellos: heard only");
+                    }
                 }
-            } else if now.saturating_sub(c.last_refresh_ms) >= refresh_ms {
+            } else if !self.shared(&c.link) && now.saturating_sub(c.last_refresh_ms) >= refresh_ms {
                 self.send_refresh(key, now, out);
             }
         }
+        self.broadcast_hellos(now, out);
         let links: Vec<_> = self.links.keys().cloned().collect();
         for id in links {
             let Some(l) = self.links.get_mut(&id) else {
                 continue;
             };
             l.reasm.expire(now, FRAG_TTL_MS);
+            let silent_here = l
+                .hello_every_ms
+                .map_or(silent_ms, |every| (every * 5 / 4) * 3 + 10_000);
             l.peers
-                .retain(|_, heard| now.saturating_sub(*heard) <= silent_ms);
+                .retain(|_, heard| now.saturating_sub(*heard) <= silent_here);
             let busy = self
                 .contacts
                 .values()
                 .any(|c| c.link == id && c.hello_rcvd_ms.is_some());
             let (every, suppress) = match l.ident_every_ms {
-                Some(ms) => (
-                    ms,
-                    now.saturating_sub(l.last_tx_ms) < ms && l.last_tx_ms > 0,
-                ),
+                Some(ms) => {
+                    // ±25 % jitter, drawn afresh each round (issue 64).
+                    if l.ident_wait_ms == 0 {
+                        l.ident_wait_ms = jitter(ms, 250);
+                    }
+                    (
+                        l.ident_wait_ms,
+                        now.saturating_sub(l.last_tx_ms) < ms && l.last_tx_ms > 0,
+                    )
+                }
                 None if busy => (IDENT_BUSY_MS, false),
                 None => (IDENT_IDLE_MS, false),
             };
@@ -2539,6 +2868,7 @@ impl Router {
                 if suppress {
                     // A recent frame already told neighbours we are here.
                     l.last_ident_ms = now;
+                    l.ident_wait_ms = 0;
                     self.stats.idents_suppressed += 1;
                 } else {
                     self.ident(&id, now, out);
@@ -2881,6 +3211,16 @@ impl Router {
     /// its airtime, the ack's and the allowance from now (issue 63). Only ever moves the
     /// deadline later, so a long wait in the queue does not count against the peer.
     fn on_sent(&mut self, link: &LinkId, key: u64, now: u64) {
+        // An opening hello left the queue: its answer is awaited from now.
+        for (k, c) in &mut self.contacts {
+            if &c.link == link
+                && c.hello_rcvd_ms.is_none()
+                && tx_key(b"hello", &k.0 .0, &[1]) == key
+            {
+                c.hello_sent_ms = now;
+                return;
+            }
+        }
         let Some(bitrate) = self
             .links
             .get(link)
