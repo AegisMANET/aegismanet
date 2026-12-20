@@ -34,11 +34,11 @@ enum Fate {
 }
 
 /// Decides each frame's fate: (sending node, frame kind, how many frames of that kind
-/// that node has sent before).
-type Loss = Arc<dyn Fn(usize, u8, usize) -> Fate + Send + Sync>;
+/// that node has sent before, the KISS frame).
+type Loss = Arc<dyn Fn(usize, u8, usize, &[u8]) -> Fate + Send + Sync>;
 
 fn lossless() -> Loss {
-    Arc::new(|_, _, _| Fate::Arrives)
+    Arc::new(|_, _, _, _| Fate::Arrives)
 }
 
 /// What went on air.
@@ -144,7 +144,7 @@ fn air(streams: Vec<tokio::net::TcpStream>, log: Arc<Mutex<Vec<OnAir>>>, loss: L
                 let kind = kind_of(&f);
                 let nth = sent_of_kind[usize::from(kind & 15)];
                 sent_of_kind[usize::from(kind & 15)] += 1;
-                let fate = loss(i, kind, nth);
+                let fate = loss(i, kind, nth, &f);
                 log.lock().unwrap().push(OnAir {
                     from: i,
                     kind,
@@ -267,7 +267,7 @@ async fn a_lost_ack_is_recovered_in_the_same_flight() {
     // The receiver's first ack is lost.
     let (ns, log) = nodes(
         2,
-        Arc::new(|from, kind, nth| {
+        Arc::new(|from, kind, nth, _| {
             if from == 1 && kind == K_ACK && nth == 0 {
                 Fate::Lost
             } else {
@@ -299,13 +299,14 @@ async fn a_lost_ack_is_recovered_in_the_same_flight() {
     }
 }
 
-/// Every ack of a flight is lost: the sender gives the flight up after three sends,
-/// pauses that contact, and gets the message through with a new flight afterwards.
+/// Every ack of a flight is lost: the sender gives the flight up after three sends and
+/// holds the bundle back. The message still ends up shown as delivered: the receiver's
+/// next hello lists it, or a later flight is acked, whichever comes first.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_flight_with_no_acks_is_given_up_then_retried() {
+async fn a_flight_with_no_acks_is_given_up_then_settled() {
     let (ns, _log) = nodes(
         2,
-        Arc::new(|from, kind, nth| {
+        Arc::new(|from, kind, nth, _| {
             if from == 1 && kind == K_ACK && nth < 3 {
                 Fate::Lost
             } else {
@@ -328,17 +329,20 @@ async fn a_flight_with_no_acks_is_given_up_then_retried() {
     let c = &ns[0].forwarder_status()["contacts"][0];
     assert_eq!(c["failures_in_a_row"], 1, "{c}");
     assert_eq!(c["in_flight"], Value::Null, "{c}");
-    until("delivered state at the sender", 60, || {
+    until("delivered state at the sender", 90, || {
         (ns[0].message(&rec.id)?.state == Lifecycle::Delivered).then_some(())
     })
     .await;
     let c = counters(&ns[0]);
-    assert_eq!(c["bundles_sent"], 2, "two flights: {c}");
-    assert_eq!(c["bundle_resends"], 2, "{c}");
-    assert_eq!(
-        ns[0].forwarder_status()["contacts"][0]["failures_in_a_row"],
-        0
+    assert!(
+        c["delivered_by_summary"] == 1 || c["bundles_sent"] == 2,
+        "{c}"
     );
+    assert_eq!(c["bundle_resends"], 2, "{c}");
+    until("released", 10, || {
+        (ns[0].forwarder_status()["store"]["held"] == 0).then_some(())
+    })
+    .await;
     for n in ns {
         n.shutdown();
     }
@@ -353,7 +357,7 @@ async fn an_ack_after_the_flight_was_given_up_is_taken() {
     // the two resends are lost.
     let (ns, _log) = nodes(
         2,
-        Arc::new(|from, kind, nth| match (from, kind, nth) {
+        Arc::new(|from, kind, nth, _| match (from, kind, nth) {
             (1, K_ACK, 0) => Fate::Late(22_000),
             (1, K_ACK, 1 | 2) => Fate::Lost,
             _ => Fate::Arrives,
@@ -376,6 +380,50 @@ async fn an_ack_after_the_flight_was_given_up_is_taken() {
     assert_eq!(c["late_acks"], 1, "{c}");
     assert_eq!(c["bundles_sent"], 1, "no second flight: {c}");
     assert_eq!(ns[0].forwarder_status()["store"]["held"], 0, "released");
+    for n in ns {
+        n.shutdown();
+    }
+}
+
+/// Issue 66: a bundle that never gets through no longer blocks the others for the same
+/// neighbour. Every copy of one message is lost on air; after its flight is given up
+/// it is held back on that contact, and the next message goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_bundle_does_not_block_the_next() {
+    const MARK: &[u8] = b"STUCKSTUCK";
+    let (ns, _log) = nodes(
+        2,
+        Arc::new(|_, _, _, f: &[u8]| {
+            if f.windows(MARK.len()).any(|w| w == MARK) {
+                Fate::Lost
+            } else {
+                Fate::Arrives
+            }
+        }),
+    )
+    .await;
+    until("contacts", 60, || {
+        (open_contacts(&ns[0]) == 1 && open_contacts(&ns[1]) == 1).then_some(())
+    })
+    .await;
+    let mut stuck = chat(&ns[1], 100);
+    stuck.body = "STUCK".repeat(20);
+    ns[0].submit(&Principal::user("u"), stuck, None).unwrap();
+    let fine = ns[0]
+        .submit(&Principal::user("u"), chat(&ns[1], 50), None)
+        .unwrap();
+    until("the second message is delivered", 90, || {
+        (ns[0].message(&fine.id)?.state == Lifecycle::Delivered).then_some(())
+    })
+    .await;
+    let c = counters(&ns[0]);
+    assert_eq!(c["bundles_held_back"], 1, "{c}");
+    let contact = &ns[0].forwarder_status()["contacts"][0];
+    let held = contact["held_back"].as_array().unwrap();
+    assert_eq!(held.len(), 1, "{contact}");
+    assert_eq!(held[0]["failures"], 1);
+    assert_eq!(held[0]["refused"], false);
+    assert!(!received(&ns[1], 100));
     for n in ns {
         n.shutdown();
     }

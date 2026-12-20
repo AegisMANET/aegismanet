@@ -170,12 +170,49 @@ struct Peer {
     /// Bundles sent on this link so far, by the neighbour they came from, for fair
     /// service order within a tier.
     served: Vec<(Option<NodeId>, u16), SERVED>,
+    /// Bundles that failed on this link, held back so the others get their turn.
+    deferred: Vec<Deferred, DEFERRED>,
+}
+
+/// A bundle held back from one link after failing on it (see [`Engine::defer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deferred {
+    /// The bundle.
+    pub id: BundleId,
+    /// Failed transfers in a row on this link.
+    pub failures: u8,
+    /// Not offered on this link before this time.
+    pub until: Timestamp,
+    /// The peer refused it: not offered on this link again while the link is up.
+    pub refused: bool,
+}
+
+/// Bundles remembered per link as having failed on it.
+pub const DEFERRED: usize = 16;
+/// Hold-back after a bundle's first failure on a link; it doubles with each failure.
+pub const DEFER_BASE_MS: u64 = 30_000;
+/// Longest hold-back after failures.
+pub const DEFER_MAX_MS: u64 = 30 * 60_000;
+
+/// Why a transfer failed, for [`Engine::defer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// No answer: lost, or too slow. Held back for a while, longer each time.
+    NoAnswer,
+    /// The peer answered that it will not take it (refused, expired, invalid).
+    Refused,
 }
 
 /// Distinct upstream neighbours tracked per link for fair service order.
 const SERVED: usize = 16;
 
 impl Peer {
+    fn held_back(&self, id: &BundleId, now: Timestamp) -> bool {
+        self.deferred
+            .iter()
+            .any(|d| d.id == *id && (d.refused || now < d.until))
+    }
+
     fn served(&self, via: Option<NodeId>) -> u16 {
         self.served
             .iter()
@@ -490,6 +527,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
                     leaf: false,
                     channels: Vec::new(),
                     served: Vec::new(),
+                    deferred: Vec::new(),
                 })
                 .map_err(|_| Error::TooManyPeers)?;
         }
@@ -626,6 +664,18 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         carrier: CarrierClass,
         now: Timestamp,
     ) -> Option<Offer> {
+        self.next_for_tier(peer, carrier, Priority::Civilian, now)
+    }
+
+    /// [`Engine::next_for`], considering only bundles of tier `tier` or more urgent:
+    /// for a link that is backing off, which SOS traffic may still use.
+    pub fn next_for_tier(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        tier: Priority,
+        now: Timestamp,
+    ) -> Option<Offer> {
         let me = self.me;
         let reg = self.reg;
         let si = self.slot(peer, carrier)?;
@@ -656,6 +706,9 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         let mut best: Option<Candidate> = None;
         for ((m, d), via) in self.store.iter_with_digest().zip(self.store.vias()) {
             if m.is_expired(now) || m.copies == 0 || p.knows(d) || busy_elsewhere(&m.id) {
+                continue;
+            }
+            if m.tier > tier || p.held_back(&m.id, now) {
                 continue;
             }
             if m.hop_limit != 0 && m.hops >= m.hop_limit {
@@ -806,6 +859,70 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         }
     }
 
+    /// Bundle `id` failed on the link to `peer` over `carrier`: hold it back there so
+    /// that the link's other bundles get their turn. After no answer it is held back
+    /// for [`DEFER_BASE_MS`], doubling with each failure in a row up to
+    /// [`DEFER_MAX_MS`]; once refused, it is not offered on that link again until the
+    /// link goes down. Call it as well as [`Engine::tx_done`]. Returns the failures in a
+    /// row so far.
+    pub fn defer(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        id: BundleId,
+        why: Failure,
+        now: Timestamp,
+    ) -> u8 {
+        let Some(i) = self.slot(peer, carrier) else {
+            return 0;
+        };
+        let p = &mut self.peers[i];
+        // Entries for bundles no longer held are of no use.
+        let store = &self.store;
+        p.deferred.retain(|d| store.contains(&d.id));
+        let pos = match p.deferred.iter().position(|d| d.id == id) {
+            Some(pos) => pos,
+            None => {
+                if p.deferred.is_full() {
+                    // Forget the entry that would be offered soonest anyway.
+                    if let Some(old) = p
+                        .deferred
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, d)| (d.refused, d.until))
+                        .map(|(i, _)| i)
+                    {
+                        p.deferred.swap_remove(old);
+                    }
+                }
+                let _ = p.deferred.push(Deferred {
+                    id,
+                    failures: 0,
+                    until: now,
+                    refused: false,
+                });
+                p.deferred.len() - 1
+            }
+        };
+        let d = &mut p.deferred[pos];
+        d.failures = d.failures.saturating_add(1);
+        match why {
+            Failure::Refused => d.refused = true,
+            Failure::NoAnswer => {
+                let wait = (DEFER_BASE_MS << u32::from(d.failures - 1).min(16)).min(DEFER_MAX_MS);
+                d.until = Timestamp(now.0.saturating_add(wait));
+            }
+        }
+        d.failures
+    }
+
+    /// The bundles held back on the link to `peer` over `carrier`.
+    #[must_use]
+    pub fn deferred(&self, peer: NodeId, carrier: CarrierClass) -> &[Deferred] {
+        self.slot(peer, carrier)
+            .map_or(&[], |i| self.peers[i].deferred.as_slice())
+    }
+
     /// The transmission started by the last [`Engine::next_for`] to `peer` over
     /// `carrier` finished.
     pub fn tx_done(&mut self, peer: NodeId, carrier: CarrierClass, ok: bool, now: Timestamp) {
@@ -819,6 +936,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             self.release(&f);
             return;
         }
+        self.peers[i].deferred.retain(|d| d.id != f.id);
         let d = f.id.digest();
         self.learn_all(peer, d);
         self.policy.on_sent(&f.id, peer, carrier, now);
@@ -1173,6 +1291,88 @@ mod tests {
         assert_eq!(c.receive(n(2), o.meta, Timestamp(2)), Received::Delivered);
         b.tx_done(n(3), lf, true, Timestamp(2));
         assert!(b.store().is_empty(), "carrier drops a delivered bundle");
+    }
+
+    #[test]
+    fn a_failing_bundle_is_held_back_so_the_next_gets_its_turn() {
+        let reg = RegProfile::default();
+        let mut a: Engine<Epidemic, 8, 4> = Engine::new(n(1), reg, Epidemic);
+        let mut b: Engine<Epidemic, 8, 4> = Engine::new(n(2), reg, Epidemic);
+        let lf = CarrierClass::LicenceFree;
+        let mut ids = [None; 3];
+        for (i, (class, tier)) in [
+            (MessageClass::Chat, Priority::Civilian),
+            (MessageClass::Chat, Priority::Civilian),
+            (MessageClass::Sos, Priority::Sos),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ids[i] = Some(
+                a.originate(
+                    Destination::Node(n(2)),
+                    class,
+                    tier,
+                    Protection::SignedOnly,
+                    100,
+                    None,
+                    Timestamp(i as u64),
+                )
+                .unwrap()
+                .id,
+            );
+        }
+        let [Some(first), Some(second), Some(sos)] = ids else {
+            unreachable!()
+        };
+        connect(&mut a, &mut b, LF);
+        let t = Timestamp(10);
+        // SOS first; no answer: held back, and the chats go next.
+        assert_eq!(a.next_for(n(2), lf, t).unwrap().meta.id, sos);
+        a.tx_done(n(2), lf, false, t);
+        assert_eq!(a.defer(n(2), lf, sos, Failure::NoAnswer, t), 1);
+        // Only SOS may use a link that is backing off, and the SOS is held back itself.
+        assert!(a.next_for_tier(n(2), lf, Priority::Sos, t).is_none());
+        let o = a.next_for(n(2), lf, t).unwrap();
+        assert_eq!(o.meta.id, first);
+        a.tx_done(n(2), lf, false, t);
+        // Refused: never again on this link while it is up.
+        a.defer(n(2), lf, first, Failure::Refused, t);
+        assert_eq!(a.next_for(n(2), lf, t).unwrap().meta.id, second);
+        a.tx_done(n(2), lf, false, t);
+        // Each failure in a row doubles the hold-back.
+        a.defer(n(2), lf, second, Failure::NoAnswer, t);
+        assert!(a
+            .next_for(n(2), lf, Timestamp(10 + DEFER_BASE_MS - 1))
+            .is_none());
+        let later = Timestamp(10 + DEFER_BASE_MS);
+        let o = a.next_for(n(2), lf, later).unwrap();
+        assert!(o.meta.id == sos || o.meta.id == second);
+        assert_eq!(o.meta.id, sos, "SOS first once both are free");
+        a.tx_done(n(2), lf, false, later);
+        assert_eq!(a.defer(n(2), lf, sos, Failure::NoAnswer, later), 2);
+        let d = a
+            .deferred(n(2), lf)
+            .iter()
+            .find(|d| d.id == sos)
+            .copied()
+            .unwrap();
+        assert_eq!(d.until, Timestamp(later.0 + 2 * DEFER_BASE_MS));
+        assert!(a
+            .deferred(n(2), lf)
+            .iter()
+            .any(|d| d.id == first && d.refused));
+        // Success clears the record; the link going down forgets the refusal.
+        let o = a.next_for(n(2), lf, later).unwrap();
+        assert_eq!(o.meta.id, second);
+        a.tx_done(n(2), lf, true, later);
+        assert!(a.deferred(n(2), lf).iter().all(|d| d.id != second));
+        a.contact_down(n(2), lf, later);
+        connect(&mut a, &mut b, LF);
+        assert!(a.deferred(n(2), lf).is_empty());
+        assert_eq!(a.next_for(n(2), lf, later).unwrap().meta.id, sos);
+        a.tx_done(n(2), lf, true, later);
+        assert_eq!(a.next_for(n(2), lf, later).unwrap().meta.id, first);
     }
 
     #[test]

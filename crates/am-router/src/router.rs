@@ -521,6 +521,13 @@ struct Counters {
     flights_given_up: u64,
     /// Acks that came after their flight was given up, and were taken.
     late_acks: u64,
+    /// Bundles held back on a contact after a flight with no answer.
+    bundles_held_back: u64,
+    /// Of those, bundles the destination's summary later listed: delivered.
+    delivered_by_summary: u64,
+    /// Bundles a peer refused (rejected, expired, invalid), not offered to it again
+    /// during that contact.
+    bundles_refused_by_peer: u64,
     bytes_in: u64,
     bytes_out: u64,
 }
@@ -1922,6 +1929,31 @@ impl Router {
             tracing::debug!(peer = %hex(peer), error = ?e, "hello for a contact that is not open");
             return;
         }
+        // A bundle for this peer that we sent without hearing an ack, and that its
+        // summary now lists, reached it: the engine will not offer it again, so say it
+        // was delivered rather than leave it waiting. Only bundles held back after no
+        // answer count, so a summary's false positives cannot mark an unsent one.
+        let reached: Vec<BundleId> = self
+            .engine
+            .deferred(peer, carrier)
+            .iter()
+            .filter(|d| !d.refused && hello.knows.contains(d.id.digest()))
+            .map(|d| d.id)
+            .filter(|id| {
+                self.engine
+                    .store()
+                    .get(id)
+                    .is_some_and(|m| m.dst.node() == Some(peer))
+            })
+            .collect();
+        for id in reached {
+            let dst = self.engine.store().get(&id).map(|m| m.dst);
+            self.engine.discard(&id);
+            self.unhold(&id);
+            self.stats.delivered_by_summary += 1;
+            tracing::info!(peer = %hex(peer), id = %short(&id), "the destination's summary lists a bundle whose ack was lost: delivered");
+            self.report_taken(id, true, dst, out);
+        }
         if let Some(c) = self.contacts.get_mut(&key) {
             let first = c.hello_rcvd_ms.is_none();
             c.peer_session = Some(wh.session);
@@ -2084,12 +2116,18 @@ impl Router {
         } else if status == AckStatus::UnknownKey {
             // Send it again at once, with our key.
             c.send_key = true;
-        } else {
-            c.paused_until = now + PAUSE_MS;
         }
         let dst = self.engine.store().get(&id).map(|m| m.dst);
         self.engine.tx_done(peer, key.1, ok, ts(now));
         if !ok {
+            if status != AckStatus::UnknownKey {
+                // A definite no: not this bundle to this peer again during this
+                // contact; the next one goes at once (issue 66).
+                self.engine
+                    .defer(peer, key.1, id, dtn_core::Failure::Refused, ts(now));
+                self.stats.bundles_refused_by_peer += 1;
+                tracing::info!(peer = %hex(peer), id = %short(&id), ?status, "peer refused a bundle; not offering it again on this contact");
+            }
             return;
         }
         self.stats.bundles_acked += 1;
@@ -2834,6 +2872,14 @@ impl Router {
         }
         self.stats.flights_given_up += 1;
         self.engine.tx_done(key.0, key.1, false, ts(now));
+        // Hold this bundle back on this contact so the others get their turn (issue 66).
+        let n = self
+            .engine
+            .defer(key.0, key.1, f.id, dtn_core::Failure::NoAnswer, ts(now));
+        self.stats.bundles_held_back += 1;
+        if n >= 3 {
+            tracing::warn!(peer = %hex(key.0), id = %short(&f.id), failures = n, "stuck bundle: no answer to it on this contact");
+        }
     }
 
     /// Offer each idle, open contact its next bundle.
@@ -2843,9 +2889,17 @@ impl Router {
             let Some(c) = self.contacts.get(&key) else {
                 continue;
             };
-            if c.hello_rcvd_ms.is_none() || c.flight.is_some() || now < c.paused_until {
+            // A contact backing off after failed flights still carries SOS traffic,
+            // which backs off per bundle (issue 66).
+            let paused = now < c.paused_until;
+            if c.hello_rcvd_ms.is_none() || c.flight.is_some() || (paused && c.failures == 0) {
                 continue;
             }
+            let tier = if paused {
+                Priority::Sos
+            } else {
+                Priority::Civilian
+            };
             let link = c.link.clone();
             let Some(l) = self.links.get(&link) else {
                 continue;
@@ -2858,7 +2912,7 @@ impl Router {
             {
                 continue;
             }
-            let Some(offer) = self.engine.next_for(key.0, key.1, ts(now)) else {
+            let Some(offer) = self.engine.next_for_tier(key.0, key.1, tier, ts(now)) else {
                 continue;
             };
             let id = offer.meta.id;
@@ -3108,6 +3162,12 @@ impl Forwarder for Router {
                     "retries": c.retries,
                     "failures_in_a_row": c.failures,
                     "one_way": c.failures >= ONE_WAY_AFTER,
+                    "held_back": self.engine.deferred(*peer, *carrier).iter().map(|d| json!({
+                        "id": short(&d.id),
+                        "failures": d.failures,
+                        "refused": d.refused,
+                        "for_s": d.until.0.saturating_sub(now) / 1000,
+                    })).collect::<Vec<_>>(),
                     "peer_is_leaf": c.peer_leaf,
                     "peer_channels": c.peer_channels,
                 })
