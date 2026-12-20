@@ -163,6 +163,7 @@ pub fn router(st: AppState) -> Router {
             axum::routing::post(h::cancel_message),
         )
         .route("/router", get(h::router))
+        .route("/geo/cell", get(h::geo_cell))
         .route("/radio-log", get(h::radio_log))
         .route("/events", get(h::events))
         .route("/links", get(h::links))

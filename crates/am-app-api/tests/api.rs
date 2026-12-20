@@ -1146,3 +1146,23 @@ async fn forms_are_listed_and_sent_as_typed_messages() {
         400
     );
 }
+
+#[tokio::test]
+async fn geo_cell_gives_area_and_region() {
+    let t = start().await;
+    let p = t.port;
+    let h = format!("127.0.0.1:{p}");
+    let path = "/api/v1/geo/cell?lat=39.47&lng=-0.38";
+    assert_eq!(req(p, "GET", path, &h, None, None).await.0, 401);
+    let (code, out) = req(p, "GET", path, &h, Some(&t.user), None).await;
+    assert_eq!(code, 200);
+    let v: serde_json::Value = serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let area = v["area"]["cell"].as_str().unwrap();
+    assert_eq!(area.len(), 15);
+    assert!(area.starts_with("85"), "resolution 5: {area}");
+    assert!(v["region"]["cell"].as_str().unwrap().starts_with("83"));
+    assert_eq!(v["area"]["outline"].as_array().unwrap().len(), 6);
+    assert_eq!(v["maidenhead"], "IM99tl");
+    let bad = "/api/v1/geo/cell?lat=95&lng=0";
+    assert_eq!(req(p, "GET", bad, &h, Some(&t.user), None).await.0, 400);
+}
