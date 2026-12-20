@@ -68,6 +68,9 @@ pub trait Rig {
     fn mode(&mut self) -> Result<String, RigError>;
     /// Key or unkey the transmitter.
     fn set_ptt(&mut self, on: bool) -> Result<(), RigError>;
+    /// Whether the transmitter is keyed, so a driver can wait for a transmission to
+    /// end before it retunes.
+    fn ptt(&mut self) -> Result<bool, RigError>;
 }
 
 /// A band segment, inclusive, in hertz.
@@ -190,6 +193,9 @@ mod tests {
         }
         fn set_ptt(&mut self, _on: bool) -> Result<(), RigError> {
             Ok(())
+        }
+        fn ptt(&mut self) -> Result<bool, RigError> {
+            Ok(false)
         }
     }
 

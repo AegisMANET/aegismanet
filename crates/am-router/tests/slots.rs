@@ -1,0 +1,200 @@
+//! Calling channel and working slots end to end: two nodes with KISS TNCs and rigs
+//! controlled through (simulated) rigctld, on a simulated air where a frame reaches the
+//! other node only if both rigs are on the same frequency.
+
+use std::io::{BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use am_host::auth::Principal;
+use am_host::config::{ComponentRef, DriverConfig, NodeConfig};
+use am_host::message::Flow;
+use am_host::store::Query;
+use am_host::{Node, Registry, Submission};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// What went on air: (dial, KISS bytes).
+type AirLog = Arc<Mutex<Vec<(u64, Vec<u8>)>>>;
+
+const CALLING: u64 = 433_775_000;
+const SLOTS: [u64; 2] = [433_800_000, 433_825_000];
+
+/// A fake rigctld: `F` sets the shared dial, `f` reads it, `t` says unkeyed.
+fn fake_rigctld(dial: Arc<AtomicU64>) -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { break };
+            let dial = dial.clone();
+            std::thread::spawn(move || {
+                let mut w = s.try_clone().unwrap();
+                for line in BufReader::new(s).lines() {
+                    let Ok(line) = line else { break };
+                    let line = line.trim().to_string();
+                    let out = if let Some(hz) = line.strip_prefix("F ") {
+                        dial.store(hz.parse().unwrap(), Ordering::SeqCst);
+                        "RPRT 0\n".to_string()
+                    } else {
+                        match line.as_str() {
+                            "f" => format!("{}\n", dial.load(Ordering::SeqCst)),
+                            "m" => "FM\n15000\n".to_string(),
+                            "t" => "0\n".to_string(),
+                            _ => "RPRT 0\n".to_string(),
+                        }
+                    };
+                    if w.write_all(out.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+async fn node(tnc_port: u16, rig_port: u16) -> Node {
+    let mut cfg = NodeConfig::default();
+    cfg.node.state_dir = std::env::temp_dir().join(format!(
+        "am-slots-{}",
+        am_host::util::hex(&am_host::util::random_bytes::<8>())
+    ));
+    cfg.components.store = ComponentRef {
+        kind: "memory".into(),
+        config: toml::Table::new(),
+    };
+    cfg.components.forwarder = ComponentRef {
+        kind: "dtn".into(),
+        config: toml::Table::new(),
+    };
+    let config: toml::Table = toml::from_str(&format!(
+        "profile = 'reference-node'\nmtu = 255\nbitrate_bps = 19200\nfrequency_hz = {CALLING}\n\
+         link = {{ type = 'tcp', address = '127.0.0.1:{tnc_port}' }}\n\
+         [rig]\nkind = 'rigctld'\naddress = '127.0.0.1:{rig_port}'\nsettle_ms = 0\nrecheck_s = 0\n\
+         tune = true\nslots_hz = [{}, {}]\n",
+        SLOTS[0], SLOTS[1]
+    ))
+    .unwrap();
+    cfg.drivers.push(DriverConfig {
+        name: "tnc".into(),
+        kind: "kiss".into(),
+        enabled: true,
+        config,
+    });
+    let mut reg = Registry::with_builtins();
+    am_transport_kiss::register(&mut reg);
+    am_router::register(&mut reg);
+    Node::start(cfg, reg, None).await.unwrap()
+}
+
+/// The air: KISS frames written to one TNC come out of the other when both dials
+/// match. Logs (dial, KISS frame) for everything sent.
+fn air(
+    mut a: TcpStream,
+    mut b: TcpStream,
+    dial_a: Arc<AtomicU64>,
+    dial_b: Arc<AtomicU64>,
+    log: AirLog,
+) {
+    tokio::spawn(async move {
+        let (mut ar, mut aw) = a.split();
+        let (mut br, mut bw) = b.split();
+        let mut ba = vec![0u8; 8192];
+        let mut bb = vec![0u8; 8192];
+        loop {
+            tokio::select! {
+                n = ar.read(&mut ba) => {
+                    let Ok(n) = n else { break };
+                    if n == 0 { break; }
+                    let (da, db) = (dial_a.load(Ordering::SeqCst), dial_b.load(Ordering::SeqCst));
+                    log.lock().unwrap().push((da, ba[..n].to_vec()));
+                    if da == db && bw.write_all(&ba[..n]).await.is_err() { break; }
+                }
+                n = br.read(&mut bb) => {
+                    let Ok(n) = n else { break };
+                    if n == 0 { break; }
+                    let (da, db) = (dial_a.load(Ordering::SeqCst), dial_b.load(Ordering::SeqCst));
+                    log.lock().unwrap().push((db, bb[..n].to_vec()));
+                    if da == db && aw.write_all(&bb[..n]).await.is_err() { break; }
+                }
+            }
+        }
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bundle_moves_to_a_working_slot_and_arrives() {
+    let (dial_a, dial_b) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (rig_a, rig_b) = (fake_rigctld(dial_a.clone()), fake_rigctld(dial_b.clone()));
+    let (la, lb) = (
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    );
+    let a = node(la.local_addr().unwrap().port(), rig_a).await;
+    let b = node(lb.local_addr().unwrap().port(), rig_b).await;
+    let ((sa, _), (sb, _)) = (la.accept().await.unwrap(), lb.accept().await.unwrap());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    air(sa, sb, dial_a.clone(), dial_b.clone(), log.clone());
+
+    // Both tune to the calling channel and find each other there.
+    let mut found = false;
+    for _ in 0..200 {
+        if a.links().first().is_some_and(|l| l.caps.slots == 2)
+            && a.forwarder_status()["contacts"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c["state"] == "open"))
+        {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(found, "no contact: {}", a.forwarder_status());
+    assert_eq!(dial_a.load(Ordering::SeqCst), CALLING);
+
+    let sub: Submission = serde_json::from_str(&format!(
+        r#"{{"class":"chat","destination":{{"kind":"node","id":"{}"}},"body":"on the slot"}}"#,
+        b.node_id()
+    ))
+    .unwrap();
+    a.submit(&Principal::user("u"), sub, None).unwrap();
+    let mut got = false;
+    for _ in 0..200 {
+        if b.messages(&Query {
+            flow: Some(Flow::Inbound),
+            ..Query::default()
+        })
+        .iter()
+        .any(|m| m.message.body == "on the slot")
+        {
+            got = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(got, "not delivered; a: {}", a.forwarder_status());
+    // The bundle went out on a working slot, not the calling channel.
+    let on_slot = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(d, _)| SLOTS.contains(d))
+        .map(|(_, f)| f.len())
+        .max()
+        .unwrap_or(0);
+    assert!(on_slot > 100, "no bundle-sized frame on a slot: {on_slot}");
+    // Once the exchange goes quiet, both come back to the calling channel.
+    let mut back = false;
+    for _ in 0..300 {
+        if dial_a.load(Ordering::SeqCst) == CALLING && dial_b.load(Ordering::SeqCst) == CALLING {
+            back = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(back, "still on a slot: {dial_a:?} {dial_b:?}");
+    a.shutdown();
+    b.shutdown();
+}

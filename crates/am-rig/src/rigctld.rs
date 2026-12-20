@@ -88,4 +88,13 @@ impl Rig for Rigctld {
     fn set_ptt(&mut self, on: bool) -> Result<(), RigError> {
         self.set(if on { "T 1" } else { "T 0" })
     }
+
+    fn ptt(&mut self) -> Result<bool, RigError> {
+        let l = self.get("t")?;
+        match l.trim() {
+            "0" => Ok(false),
+            "1" | "2" | "3" => Ok(true),
+            _ => Err(RigError::Protocol(format!("ptt {l:?}"))),
+        }
+    }
 }

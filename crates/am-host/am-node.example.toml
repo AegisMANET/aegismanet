@@ -90,3 +90,4 @@ profile = "amateur-tnc"
 # address = "127.0.0.1:4532"
 # modes = ["FM", "PKTFM"]
 # signal_hz = [-8000, 8000]
+# slots_hz = [144812500, 144825000]   # working slots; frequency_hz becomes the calling channel

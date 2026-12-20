@@ -127,6 +127,7 @@ pub fn adhoc_caps(channel: u8) -> LinkCapabilities {
         station_id: false,
         attestation: Attestation::Declared,
         leaf: false,
+        slots: 0,
     }
 }
 

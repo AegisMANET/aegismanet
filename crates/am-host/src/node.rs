@@ -156,6 +156,11 @@ pub struct NodeStatus {
 struct LinkEntry {
     view: LinkView,
     tx: FrameSender,
+    control: Option<crate::driver::ControlSender>,
+    /// Frames handed to `tx` since the link came up, for [`LinkControl::Tune`] ordering.
+    ///
+    /// [`LinkControl::Tune`]: crate::driver::LinkControl::Tune
+    queued: std::sync::atomic::AtomicU64,
 }
 
 struct DriverInstance {
@@ -1607,7 +1612,12 @@ impl Node {
 
     fn on_link_event(&self, ev: LinkEvent) {
         match ev {
-            LinkEvent::Up { id, caps, tx } => {
+            LinkEvent::Up {
+                id,
+                caps,
+                tx,
+                control,
+            } => {
                 let envelope = self.envelope_for(&caps);
                 if !envelope.reasons.is_empty() {
                     tracing::info!(link = %id, reasons = ?envelope.reasons, "link restricted");
@@ -1622,6 +1632,8 @@ impl Node {
                     LinkEntry {
                         view: view.clone(),
                         tx,
+                        control,
+                        queued: std::sync::atomic::AtomicU64::new(0),
                     },
                 );
                 self.emit(NodeEvent::Link {
@@ -1808,6 +1820,7 @@ impl Node {
                     }
                 }
                 Action::SetState { id, state } => self.set_state(&id, state),
+                Action::Tune { link, slot } => self.tune(&link, slot),
             }
         }
         for (id, n) in sent {
@@ -1855,7 +1868,24 @@ impl Node {
                 l.view.caps.mtu
             ));
         }
-        l.tx.try_send(frame).map_err(|e| format!("link busy: {e}"))
+        l.tx.try_send(frame)
+            .map_err(|e| format!("link busy: {e}"))?;
+        l.queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Pass a forwarder's [`Action::Tune`] to the link's driver.
+    fn tune(&self, link: &LinkId, slot: u8) {
+        let links = self.inner.links.read().expect("lock");
+        let Some(l) = links.get(link) else { return };
+        let Some(control) = &l.control else {
+            tracing::debug!(%link, slot, "tune for a link that takes no commands");
+            return;
+        };
+        let after_frames = l.queued.load(std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = control.try_send(crate::driver::LinkControl::Tune { slot, after_frames }) {
+            tracing::warn!(%link, slot, error = %e, "tune command not taken");
+        }
     }
 
     // ---- profiles, policy, forwarder, operator ---------------------------------------

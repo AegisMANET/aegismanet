@@ -184,6 +184,7 @@ mod tests {
             station_id: true,
             attestation: Attestation::Declared,
             leaf: false,
+            slots: 0,
         }
     }
 

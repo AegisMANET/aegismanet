@@ -112,6 +112,13 @@ impl Rig for Flrig {
         self.call("rig.set_ptt", &[Param::Int(i64::from(on))])
             .map(|_| ())
     }
+
+    fn ptt(&mut self) -> Result<bool, RigError> {
+        let xml = self.call("rig.get_ptt", &[])?;
+        let v =
+            Self::value(&xml).ok_or_else(|| RigError::Protocol("rig.get_ptt: no value".into()))?;
+        Ok(v.trim() != "0")
+    }
 }
 
 #[cfg(test)]

@@ -16,6 +16,7 @@
 //! | `Name` | public key (32), name length (1), name (UTF-8), Ed25519 signature (64): the sender's display name |
 //! | `Beacon` | a gateway's signed backbone beacon (`am_catalog::beacon`), opaque |
 //! | `Gateway` | one gateway's signed catalog record (`am_catalog::Record`), opaque: for the gateway map, on local links only |
+//! | `Qsy` | slot (1), flags (1, bit 0: accepted): move to a working slot with the recipient, or (slot 0) back to the calling channel |
 //!
 //! This is the router's own framing until `am-wire` defines the mesh-wide bundle
 //! format; the version byte lets the two coexist.
@@ -56,6 +57,7 @@ const K_FRAG: u8 = 5;
 const K_NAME: u8 = 6;
 const K_BEACON: u8 = 7;
 const K_GATEWAY: u8 = 8;
+const K_QSY: u8 = 9;
 /// Longest gateway record carried, in bytes (a record with a full credential chain is
 /// under 3 KB).
 pub const GATEWAY_MAX_BYTES: usize = 4096;
@@ -126,6 +128,16 @@ pub enum Body {
     /// One gateway's signed catalog record (`am_catalog::Record`), handed on over local
     /// links for the gateway map. Opaque here; the router verifies it.
     Gateway(Vec<u8>),
+    /// Calling channel and working slots (issue 36): sent on the calling channel, a
+    /// proposal (`ok` false) to move the exchange with the recipient to `slot`, or the
+    /// recipient's answer (`ok` true: both move). `slot` 0 says "not now" to a
+    /// proposal, or, sent on the slot, "done, back to the calling channel".
+    Qsy {
+        /// Working slot, 1 or more; 0 for the calling channel.
+        slot: u8,
+        /// An acceptance rather than a proposal.
+        ok: bool,
+    },
 }
 
 /// What a receiver did with a bundle.
@@ -533,6 +545,7 @@ impl Frame {
             Body::Name(_) => K_NAME,
             Body::Beacon(_) => K_BEACON,
             Body::Gateway(_) => K_GATEWAY,
+            Body::Qsy { .. } => K_QSY,
         });
         w.extend_from_slice(&self.from);
         w.extend_from_slice(&self.to);
@@ -599,6 +612,10 @@ impl Frame {
             }
             Body::Beacon(b) => w.extend_from_slice(&b[..b.len().min(BEACON_MAX_BYTES)]),
             Body::Gateway(b) => w.extend_from_slice(&b[..b.len().min(GATEWAY_MAX_BYTES)]),
+            Body::Qsy { slot, ok } => {
+                w.push(*slot);
+                w.push(u8::from(*ok));
+            }
         }
         w
     }
@@ -710,6 +727,14 @@ impl Frame {
                 let b = r.0.to_vec();
                 r.0 = &[];
                 Body::Gateway(b)
+            }
+            K_QSY => {
+                let slot = r.u8()?;
+                let flags = r.u8()?;
+                Body::Qsy {
+                    slot,
+                    ok: flags & 1 != 0,
+                }
             }
             _ => return None,
         };
