@@ -52,7 +52,18 @@
 //!
 //! On licence-free and amateur links the router keeps a log of the stations it worked
 //! and a timeline of every frame it sent or heard there (see [`crate::radiolog`]),
-//! served at `GET /api/v1/radio-log` and on the management UI's Radio log page.
+//! served at `GET /api/v1/radio-log` and on the management UI's Radio log page. Where
+//! a driver reports SNR, RSSI or the sender's callsign with a frame
+//! ([`am_host::driver::FrameMeta`]), the log keeps them per station.
+//!
+//! ## Size caps on radio links
+//!
+//! One big message can hold a slow shared channel for minutes. On licence-free and
+//! amateur links a message may take at most [`crate::RadioCaps::airtime_s`] of
+//! airtime at the link's bit rate (60 s by default; 240 s in emergency mode), and at
+//! most `max_bytes` where set. A message over the cap is not refused: the engine holds
+//! it and offers it on the next contact over a carrier it fits. SOS messages are never
+//! capped.
 //!
 //! ## Gateway map
 //!
@@ -102,6 +113,7 @@ use std::path::{Path, PathBuf};
 
 use am_crypto::NodeKey;
 use am_host::caps::{CarrierClass as HostCarrier, InterfaceKind};
+use am_host::driver::FrameMeta;
 use am_host::forwarder::{Action, Forwarder, ForwarderCtx, ForwarderInput, LinkView};
 use am_host::gateway::GatewayDirectory;
 use am_host::message::{
@@ -241,6 +253,8 @@ struct LinkInfo {
     carrier: CarrierClass,
     interface: InterfaceKind,
     mtu: usize,
+    /// Net bit rate as the driver reports it (0: unknown), for the size caps.
+    bitrate_bps: u32,
     may_transmit: bool,
     /// Peers heard on this link, with when.
     peers: BTreeMap<NodeId, u64>,
@@ -658,6 +672,7 @@ impl Router {
         engine.set_store_limit(cfg.store_limit, ts(now));
         engine.set_credentialed(cfg.credentialed);
         engine.set_leaf(cfg.leaf);
+        engine.set_routing_matrix(cfg.radio_caps.routing_matrix());
         let mut channels = vec![("(neighbourhood)".to_string(), NEIGHBOURHOOD)];
         channels.extend(cfg.channels.iter().map(|c| (c.clone(), channel_id(c))));
         channels.extend(
@@ -1056,6 +1071,7 @@ impl Router {
             carrier: core_carrier(l.caps.carrier),
             interface: l.caps.interface,
             mtu: l.caps.mtu,
+            bitrate_bps: bitrate(&l.caps),
             may_transmit,
             peers: BTreeMap::new(),
             last_ident_ms: 0,
@@ -1070,6 +1086,7 @@ impl Router {
         info.names = carries_names(&l.caps);
         info.interface = l.caps.interface;
         info.mtu = l.caps.mtu;
+        info.bitrate_bps = bitrate(&l.caps);
         info.may_transmit = may_transmit;
         info.ident_every_ms = ident_every_ms;
     }
@@ -1183,7 +1200,7 @@ impl Router {
         }
         let lp = LinkProfile {
             carrier,
-            bitrate_bps: 0,
+            bitrate_bps: self.links.get(link).map_or(0, |l| l.bitrate_bps),
             duty_cycle_permille: 1000,
         };
         let hello = match self.engine.contact_up(peer, lp, ts(now)) {
@@ -1233,7 +1250,7 @@ impl Router {
     fn open_leaf_contact(&mut self, peer: NodeId, carrier: CarrierClass, link: &LinkId, now: u64) {
         let lp = LinkProfile {
             carrier,
-            bitrate_bps: 0,
+            bitrate_bps: self.links.get(link).map_or(0, |l| l.bitrate_bps),
             duty_cycle_permille: 1000,
         };
         if let Err(e) = self.engine.contact_up(peer, lp, ts(now)) {
@@ -1368,7 +1385,14 @@ impl Router {
 
     // ---- frames --------------------------------------------------------------------
 
-    fn frame(&mut self, link: &LinkId, data: &[u8], now: u64, out: &mut Vec<Action>) {
+    fn frame(
+        &mut self,
+        link: &LinkId,
+        data: &[u8],
+        meta: &FrameMeta,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
         self.stats.frames_in += 1;
         self.stats.bytes_in += data.len() as u64;
         let Some(f) = Frame::decode(data) else {
@@ -1401,6 +1425,7 @@ impl Router {
                     f.to == self.me.0,
                     body_kind(&f.body),
                     data.len(),
+                    meta,
                 );
             }
         }
@@ -1433,7 +1458,7 @@ impl Router {
                     self.stats.frames_in -= 1;
                     self.stats.bytes_in -= whole.len() as u64;
                     if Frame::decode(&whole).is_some_and(|g| !matches!(g.body, Body::Frag { .. })) {
-                        self.frame(link, &whole, now, out);
+                        self.frame(link, &whole, meta, now, out);
                     }
                 }
             }
@@ -1952,6 +1977,9 @@ impl Router {
                     c.retries += 1;
                     c.paused_until = now + PAUSE_MS;
                     self.stats.ack_timeouts += 1;
+                    if crate::radiolog::is_radio(key.1) {
+                        self.radio.lost(key.0);
+                    }
                     self.engine.tx_done(key.0, key.1, false, ts(now));
                 }
             }
@@ -2405,7 +2433,9 @@ impl Forwarder for Router {
         self.sync(ctx, now, &mut out);
         match input {
             ForwarderInput::Submitted(rec) => out.extend(self.submit(ctx, rec, now)),
-            ForwarderInput::Frame { link, data } => self.frame(link, data, now, &mut out),
+            ForwarderInput::Frame { link, data, meta } => {
+                self.frame(link, data, meta, now, &mut out);
+            }
             ForwarderInput::LinkUp(link) => self.ident(link, now, &mut out),
             ForwarderInput::LinkDown(link) => self.link_down(link, now, &mut out),
             ForwarderInput::Tick => self.tick(now, &mut out),
@@ -2468,6 +2498,8 @@ impl Forwarder for Router {
     }
 
     fn radio_log(&self, ctx: &ForwarderCtx<'_>, limit: usize) -> Value {
+        let caps = self.cfg.radio_caps.routing_matrix();
+        let (mode, _) = self.engine.mode(ts(ctx.now_ms));
         let mut v = self.radio.view(ctx.now_ms, limit, |id| {
             self.names.get(id).map(|k| k.name.clone())
         });
@@ -2475,7 +2507,18 @@ impl Forwarder for Router {
             .links
             .iter()
             .filter(|(_, l)| crate::radiolog::is_radio(l.carrier))
-            .map(|(id, l)| json!({ "id": id, "carrier": carrier_name(l.carrier), "transmit": l.may_transmit }))
+            .map(|(id, l)| {
+                json!({
+                    "id": id,
+                    "carrier": carrier_name(l.carrier),
+                    "transmit": l.may_transmit,
+                    "bitrate_bps": (l.bitrate_bps > 0).then_some(l.bitrate_bps),
+                    // Largest message offered here now (SOS excepted); null: no cap.
+                    "size_cap_bytes": caps
+                        .rule(mode, l.carrier, Priority::Civilian)
+                        .size_cap(l.bitrate_bps),
+                })
+            })
             .collect::<Vec<_>>()
             .into();
         v
@@ -2659,6 +2702,12 @@ impl Forwarder for Router {
             "lifetimes": lifetimes,
         })
     }
+}
+
+/// A link's bit rate for the size caps (0: unknown).
+fn bitrate(caps: &am_host::caps::LinkCapabilities) -> u32 {
+    caps.bitrate_bps
+        .map_or(0, |b| u32::try_from(b).unwrap_or(u32::MAX))
 }
 
 /// A frame's kind, for the radio log.

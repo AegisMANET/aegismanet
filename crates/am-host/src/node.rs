@@ -1640,7 +1640,7 @@ impl Node {
                     self.run_forwarder(ForwarderInput::LinkDown(&id));
                 }
             }
-            LinkEvent::Frame { id, data } => {
+            LinkEvent::Frame { id, data, meta } => {
                 let ok = self
                     .inner
                     .links
@@ -1652,6 +1652,7 @@ impl Node {
                     self.run_forwarder(ForwarderInput::Frame {
                         link: &id,
                         data: &data,
+                        meta: &meta,
                     });
                 }
             }

@@ -399,7 +399,10 @@ async fn the_radio_log_lists_stations_and_a_timeline() {
         name: n.into(),
         kind: "sim".into(),
         enabled: true,
-        config: toml::from_str(&format!("medium = '{m}'\ncarrier = 'licence-free'")).unwrap(),
+        config: toml::from_str(&format!(
+            "medium = '{m}'\ncarrier = 'licence-free'\nsnr_db = 6.5\nrssi_dbm = -97"
+        ))
+        .unwrap(),
     };
     let lan = unique("lan");
     let a = node(&[&lan], "").await;
@@ -424,6 +427,8 @@ async fn the_radio_log_lists_stations_and_a_timeline() {
     assert_eq!(stations[0]["peer"], b.node_id());
     assert_eq!(stations[0]["carriers"][0], "licence-free");
     assert!(stations[0]["bundles_sent"].as_u64().unwrap() >= 1);
+    assert_eq!(stations[0]["snr_db"], 6.5);
+    assert_eq!(stations[0]["rssi_dbm"], -97);
     let timeline = log["timeline"].as_array().unwrap();
     let has = |dir: &str, kind: &str| {
         timeline
@@ -438,6 +443,58 @@ async fn the_radio_log_lists_stations_and_a_timeline() {
     let theirs = b.radio_log(100);
     assert_eq!(theirs["stations"][0]["peer"], a.node_id());
     assert!(theirs["stations"][0]["bundles_received"].as_u64().unwrap() >= 1);
+    a.shutdown();
+    b.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn big_messages_wait_off_a_slow_radio_for_a_faster_link() {
+    let m = unique("slow");
+    // 100 bit/s with the default 60 s cap: at most 750 bytes on this radio.
+    let radio = DriverConfig {
+        name: "hf".into(),
+        kind: "sim".into(),
+        enabled: true,
+        config: toml::from_str(&format!(
+            "medium = '{m}'\ncarrier = 'licence-free'\nbitrate_bps = 100"
+        ))
+        .unwrap(),
+    };
+    let a = node(&[], "").await;
+    let b = node(&[], "").await;
+    a.add_driver(radio.clone()).unwrap();
+    b.add_driver(radio).unwrap();
+    until("contacts", || {
+        (open_contacts(&a) == 1 && open_contacts(&b) == 1).then_some(())
+    })
+    .await;
+    let big = to_node(&b, &"y".repeat(1_000));
+    a.submit(&Principal::user("alice"), to_node(&b, "short"), None)
+        .unwrap();
+    a.submit(&Principal::user("alice"), big, None).unwrap();
+    until("short delivered", || {
+        inbox(&b)
+            .iter()
+            .any(|r| r.message.body == "short")
+            .then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !inbox(&b).iter().any(|r| r.message.body.len() == 1_000),
+        "the big one waits"
+    );
+    // A LAN between them carries it.
+    let lan = unique("lan");
+    a.add_driver(sim("lan", &lan)).unwrap();
+    b.add_driver(sim("lan", &lan)).unwrap();
+    until("big delivered", || {
+        inbox(&b)
+            .iter()
+            .any(|r| r.message.body.len() == 1_000)
+            .then_some(())
+    })
+    .await;
     a.shutdown();
     b.shutdown();
 }

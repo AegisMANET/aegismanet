@@ -103,6 +103,21 @@ impl DriverStatus {
     }
 }
 
+/// What a driver knows about one received frame besides its bytes. Everything is
+/// optional: most drivers know none of it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FrameMeta {
+    /// Signal-to-noise ratio the modem measured, dB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snr_db: Option<f32>,
+    /// Received signal strength, dBm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rssi_dbm: Option<i16>,
+    /// The sending station's callsign, where the link layer carries one (AX.25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callsign: Option<String>,
+}
+
 /// Events from drivers to the runtime.
 #[derive(Debug)]
 pub enum LinkEvent {
@@ -126,6 +141,8 @@ pub enum LinkEvent {
         id: LinkId,
         /// Frame bytes.
         data: Vec<u8>,
+        /// Link quality and sender details, where the driver knows them.
+        meta: FrameMeta,
     },
     /// A driver's status changed.
     Status {
@@ -184,11 +201,18 @@ impl LinkSink {
 
     /// Report a received frame.
     pub async fn frame(&self, id: &LinkId, data: Vec<u8>) {
+        self.frame_with(id, data, FrameMeta::default()).await;
+    }
+
+    /// Report a received frame with what the driver knows about it (signal quality,
+    /// the sender's callsign).
+    pub async fn frame_with(&self, id: &LinkId, data: Vec<u8>, meta: FrameMeta) {
         let _ = self
             .tx
             .send(LinkEvent::Frame {
                 id: id.clone(),
                 data,
+                meta,
             })
             .await;
     }

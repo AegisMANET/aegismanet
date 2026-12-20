@@ -12,7 +12,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::caps::{
     Attestation, CarrierClass, Certification, Direction, InterfaceKind, LinkCapabilities, Tuning,
 };
-use crate::driver::{parse_config, Driver, DriverContext, DriverState};
+use crate::driver::{parse_config, Driver, DriverContext, DriverState, FrameMeta};
 use crate::error::HostError;
 use crate::util;
 
@@ -51,6 +51,15 @@ pub struct SimConfig {
     /// MTU.
     #[serde(default = "default_mtu")]
     pub mtu: usize,
+    /// Net bit rate to report, bit/s (unknown if absent).
+    #[serde(default)]
+    pub bitrate_bps: Option<u64>,
+    /// SNR to report with every frame received, dB, as a modem would.
+    #[serde(default)]
+    pub snr_db: Option<f32>,
+    /// RSSI to report with every frame received, dBm.
+    #[serde(default)]
+    pub rssi_dbm: Option<i16>,
 }
 
 fn default_medium() -> String {
@@ -103,7 +112,7 @@ impl Driver for SimDriver {
             tuning: Tuning::Fixed,
             frequencies: Vec::new(),
             mtu: cfg.mtu,
-            bitrate_bps: None,
+            bitrate_bps: cfg.bitrate_bps,
             certification: cfg.certification,
             station_id: cfg.station_id,
             attestation: Attestation::Declared,
@@ -124,7 +133,10 @@ impl Driver for SimDriver {
                         }
                     }
                     got = rx.recv() => match got {
-                        Ok((from, frame)) if from != me && cfg.direction.can_rx() => ctx.sink.frame(&id, frame).await,
+                        Ok((from, frame)) if from != me && cfg.direction.can_rx() => {
+                            let meta = FrameMeta { snr_db: cfg.snr_db, rssi_dbm: cfg.rssi_dbm, callsign: None };
+                            ctx.sink.frame_with(&id, frame, meta).await;
+                        }
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => break,
                     },
