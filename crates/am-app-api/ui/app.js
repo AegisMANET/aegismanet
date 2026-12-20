@@ -988,9 +988,21 @@ const views = {
     const destination = () => {
       const k = kind.value, t = to.value.trim();
       return k === "node" ? { kind: k, id: t } : k === "channel" ? { kind: k, name: t } : k === "area" ? { kind: k, cell: t }
-        : k === "role" ? { kind: k, role: t } : { kind: k, hops: Number(t) || 1 };
+        : k === "role" ? { kind: k, role: t } : { kind: k, hops: t ? Number(t) : 1 };
     };
+    // Why the address cannot be sent to, or null. The node checks again and refuses
+    // anything it cannot route.
+    const addressProblem = () => {
+      const k = kind.value, t = to.value.trim();
+      if (k === "neighbourhood") return /^\d+$/.test(t || "1") && Number(t || "1") >= 1 && Number(t || "1") <= 255 ? null : "Hops must be a whole number from 1 to 255.";
+      if (!t) return { node: "Enter the node id to send to.", channel: "Enter a channel name.", area: "Enter an H3 cell index.", role: "Enter a role." }[k];
+      if (k === "node" && !/^[0-9a-fA-F]{32}$/.test(t)) return "A node id is 32 hex digits.";
+      if (k === "area" && !/^[0-9a-fA-F]{1,16}$/.test(t)) return "An area is an H3 cell index in hex.";
+      return null;
+    };
+    const checkAddress = () => { const p = addressProblem(); if (p) { showErr(p); to.focus(); } return !p; };
     const send = async () => {
+      if (!checkAddress()) return;
       await api("POST", "/messages", { class: cls.value, destination: destination(), body: body.value });
       body.value = ""; show("messages");
     };
@@ -1019,6 +1031,7 @@ const views = {
     pickForm.addEventListener("change", drawForm);
     drawForm();
     const sendForm = async () => {
+      if (!checkAddress()) return;
       const fields = {};
       for (const [name, [d, input]] of Object.entries(inputs)) {
         const x = input.value.trim();

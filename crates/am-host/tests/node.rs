@@ -121,7 +121,11 @@ async fn hot_swapped_driver_and_policy_are_enforced() {
     let env = &a.links()[0].envelope;
     assert!(!env.may_transmit, "{env:?}");
     let rec = a
-        .submit(&Principal::user("alice"), chat_to("00", "hi"), None)
+        .submit(
+            &Principal::user("alice"),
+            chat_to(&"00".repeat(16), "hi"),
+            None,
+        )
         .unwrap();
     assert_eq!(rec.state, Lifecycle::Queued);
 

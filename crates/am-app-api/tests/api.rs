@@ -1148,6 +1148,51 @@ async fn forms_are_listed_and_sent_as_typed_messages() {
 }
 
 #[tokio::test]
+async fn messages_without_a_usable_address_are_refused() {
+    let t = start().await;
+    let p = t.port;
+    let h = format!("127.0.0.1:{p}");
+    for (dest, why) in [
+        (r#"{"kind":"node","id":""}"#, "no node id"),
+        (r#"{"kind":"node","id":"abc"}"#, "not a node id"),
+        (r#"{"kind":"channel","name":"  "}"#, "no channel name"),
+        (r#"{"kind":"role","role":""}"#, "no role"),
+        (r#"{"kind":"area","cell":"zz"}"#, "not a H3 cell index"),
+        (r#"{"kind":"neighbourhood","hops":0}"#, "at least 1 hop"),
+    ] {
+        // A typed form, as the emergency composer sends it, and a plain message.
+        for msg in [
+            format!(
+                r#"{{"class":"reunification","destination":{dest},"body":"",
+                "form":{{"kind":"welfare","fields":{{"name":"Ana","status":"safe","time":"now"}}}}}}"#
+            ),
+            format!(r#"{{"class":"chat","destination":{dest},"body":"hi"}}"#),
+        ] {
+            let (c, body) = req(p, "POST", "/api/v1/messages", &h, Some(&t.user), Some(&msg)).await;
+            assert_eq!(c, 422, "{dest}: {body}");
+            assert!(body.contains(why), "{dest}: {body}");
+        }
+    }
+    let (_, body) = req(
+        p,
+        "GET",
+        "/api/v1/messages?view=sent",
+        &h,
+        Some(&t.user),
+        None,
+    )
+    .await;
+    assert!(!body.contains(r#""body":"hi""#), "nothing queued: {body}");
+    let ok = r#"{"class":"chat","destination":{"kind":"node","id":" 00112233445566778899AABBCCDDEEFF "},"body":"hi"}"#;
+    let (c, body) = req(p, "POST", "/api/v1/messages", &h, Some(&t.user), Some(ok)).await;
+    assert_eq!(c, 200, "{body}");
+    assert!(
+        body.contains(r#""id":"00112233445566778899aabbccddeeff""#),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn geo_cell_gives_area_and_region() {
     let t = start().await;
     let p = t.port;

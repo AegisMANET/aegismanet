@@ -282,8 +282,12 @@ async fn area_addressing_is_refused_with_a_reason() {
             ),
             None,
         )
-        .unwrap();
-    assert!(matches!(r.state, Lifecycle::Refused { .. }));
+        .unwrap_err();
+    // Refused before it is queued, so nothing sits in the outbox that can never go.
+    assert!(
+        r.to_string().contains("area addressing is not routed"),
+        "{r}"
+    );
     a.shutdown();
 }
 

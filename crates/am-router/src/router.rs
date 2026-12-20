@@ -2510,6 +2510,14 @@ impl Forwarder for Router {
         Ok(out)
     }
 
+    fn check_destination(
+        &self,
+        _ctx: &ForwarderCtx<'_>,
+        d: &am_host::message::Destination,
+    ) -> Result<(), String> {
+        self.destination(d).map(|_| ())
+    }
+
     fn radio_log(&self, ctx: &ForwarderCtx<'_>, limit: usize) -> Value {
         let caps = self.cfg.radio_caps.routing_matrix();
         let (mode, _) = self.engine.mode(ts(ctx.now_ms));
