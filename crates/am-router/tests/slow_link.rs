@@ -51,6 +51,8 @@ struct OnAir {
     dropped: bool,
     /// Frames still waiting in the sending TNC behind this one when it went on air.
     behind: usize,
+    /// How long it held the channel, ms.
+    air_ms: u64,
 }
 
 async fn node(tnc_port: u16, extra: &str) -> Node {
@@ -160,6 +162,7 @@ fn air(streams: Vec<tokio::net::TcpStream>, log: Arc<Mutex<Vec<OnAir>>>, loss: L
                     kind,
                     dropped: fate == Fate::Lost,
                     behind,
+                    air_ms,
                 });
                 let delay = match fate {
                     Fate::Lost => continue,
@@ -544,6 +547,72 @@ async fn a_duty_cycle_limit_holds_bulk_back_and_keeps_room_for_an_sos() {
     assert!(c["held_for_airtime"].as_u64().unwrap() >= 1, "{c}");
     let st = ns[0].forwarder_status();
     assert_eq!(st["links"][0]["queue"]["air_budget_ms"], 18_000);
+    for n in ns {
+        n.shutdown();
+    }
+}
+
+/// Issue 61: five idle nodes at 1200 bit/s no longer fill the channel with hellos. Each
+/// pair opens its contact with about a hello each way; after that, refreshes go to
+/// everyone on an airtime budget (minutes apart at this rate), instead of to each
+/// neighbour every 30 s, so a minute later the channel is nearly quiet. Before, five
+/// idle nodes sent 177 hellos in 180 s and kept the channel 72 % busy.
+#[tokio::test(flavor = "multi_thread")]
+async fn five_idle_nodes_leave_the_channel_mostly_free() {
+    let (ns, log) = nodes(5, lossless()).await;
+    until("contacts", 60, || {
+        ns.iter().all(|n| open_contacts(n) == 4).then_some(())
+    })
+    .await;
+    // Let the last answers of the opening go out, then watch a minute.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let opening = log.lock().unwrap().len();
+    let t0 = Instant::now();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let elapsed = u64::try_from(t0.elapsed().as_millis()).unwrap();
+    let log = log.lock().unwrap();
+    let hellos = |from: usize| log[from..].iter().filter(|e| e.kind == K_HELLO).count();
+    assert!(hellos(0) <= 40, "{} hellos to open 10 contacts", hellos(0));
+    let busy: u64 = log[opening..].iter().map(|e| e.air_ms).sum();
+    assert!(
+        busy * 100 / elapsed < 5,
+        "channel busy {busy} ms of {elapsed} once the contacts were open ({} hellos)",
+        hellos(opening)
+    );
+    assert!(
+        ns.iter().all(|n| open_contacts(n) == 4),
+        "contacts stay open"
+    );
+    // Stations heard by their idents were answered after a random delay (issue 64).
+    for n in &ns {
+        let c = counters(n);
+        assert!(c["hellos_delayed"].as_u64().unwrap() >= 1, "{c}");
+    }
+    drop(log);
+    for n in ns {
+        n.shutdown();
+    }
+}
+
+/// Issue 61: a station that cannot be heard (every frame it sends is lost) stops
+/// greeting a neighbour it hears after a few hellos, instead of one every 3 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn hellos_to_a_station_that_never_answers_back_off_and_stop() {
+    let (ns, log) = nodes(
+        2,
+        Arc::new(|from, _, _, _| if from == 1 { Fate::Lost } else { Fate::Arrives }),
+    )
+    .await;
+    // Opening hellos about 9 s apart at first, doubling: four in 100 s, where the old
+    // fixed 3 s retry sent over thirty. The fifth and last comes later.
+    tokio::time::sleep(Duration::from_secs(100)).await;
+    let hellos = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.from == 1 && e.kind == K_HELLO)
+        .count();
+    assert!((1..=4).contains(&hellos), "{hellos} hellos from node 1");
     for n in ns {
         n.shutdown();
     }
