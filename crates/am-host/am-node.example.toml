@@ -84,3 +84,9 @@ enabled = false
 [drivers.config]
 link = { type = "tcp", address = "127.0.0.1:8001" }   # Direwolf; or { type = "serial", path = "/dev/ttyUSB0", baud = 9600 }
 profile = "amateur-tnc"
+# frequency_hz = 144800000
+# [drivers.config.rig]        # read the radio back before transmitting (rigctld or FLRig)
+# kind = "rigctld"
+# address = "127.0.0.1:4532"
+# modes = ["FM", "PKTFM"]
+# signal_hz = [-8000, 8000]

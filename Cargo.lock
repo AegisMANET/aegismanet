@@ -348,6 +348,7 @@ name = "am-transport-kiss"
 version = "0.1.0"
 dependencies = [
  "am-host",
+ "am-rig",
  "serde",
  "serde_json",
  "tokio",

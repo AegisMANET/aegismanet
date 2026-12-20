@@ -15,6 +15,10 @@
 //! On receive the `amateur-tnc` profile keeps only AX.25 UI frames addressed to
 //! `AEGIS`; other people's traffic is dropped, never logged (see the interception notes
 //! in docs/design/host-radio-drivers.md).
+//!
+//! With a `[drivers.config.rig]` table ([`rig`]), the driver reads the radio back over
+//! `rigctld` or FLRig before it transmits, and holds frames while the dial, mode or
+//! signal is off the configured plan.
 
 #![forbid(unsafe_code)]
 
@@ -22,6 +26,7 @@ pub mod ax25;
 pub mod detect;
 pub mod driver;
 pub mod kiss;
+pub mod rig;
 
 pub use driver::{KissConfig, LinkConfig, RadioProfile};
 

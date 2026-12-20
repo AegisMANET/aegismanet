@@ -10,6 +10,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 async fn node(port: u16, profile: &str, callsign: Option<&str>) -> Node {
+    node_with(port, profile, callsign, "").await
+}
+
+async fn node_with(port: u16, profile: &str, callsign: Option<&str>, extra: &str) -> Node {
     let mut cfg = NodeConfig::default();
     cfg.node.state_dir = std::env::temp_dir().join(format!(
         "am-kiss-{}",
@@ -26,7 +30,7 @@ async fn node(port: u16, profile: &str, callsign: Option<&str>) -> Node {
     let call = callsign
         .map(|c| format!("callsign = '{c}'\n"))
         .unwrap_or_default();
-    let config: toml::Table = toml::from_str(&format!("profile = '{profile}'\n{call}mtu = 1024\nlink = {{ type = 'tcp', address = '127.0.0.1:{port}' }}")).unwrap();
+    let config: toml::Table = toml::from_str(&format!("profile = '{profile}'\n{call}mtu = 1024\nlink = {{ type = 'tcp', address = '127.0.0.1:{port}' }}\n{extra}")).unwrap();
     cfg.drivers.push(DriverConfig {
         name: "tnc".into(),
         kind: "kiss".into(),
@@ -116,5 +120,81 @@ async fn amateur_tnc_cannot_transmit_outside_amateur_mode_and_filters_foreign_fr
     .await
     .unwrap();
     assert_eq!(got.message.body, "cq");
+    n.shutdown();
+}
+
+/// A fake rigctld answering `f` with the shared dial and `m` with FM.
+fn fake_rigctld(dial: std::sync::Arc<std::sync::atomic::AtomicU64>) -> u16 {
+    use std::io::{BufRead, BufReader, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { break };
+            let dial = dial.clone();
+            std::thread::spawn(move || {
+                let mut w = s.try_clone().unwrap();
+                for line in BufReader::new(s).lines() {
+                    let Ok(line) = line else { break };
+                    let out = match line.trim() {
+                        "f" => format!("{}\n", dial.load(std::sync::atomic::Ordering::SeqCst)),
+                        "m" => "FM\n15000\n".to_string(),
+                        _ => "RPRT 0\n".to_string(),
+                    };
+                    if w.write_all(out.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn rig_read_back_holds_frames_while_off_frequency() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let dial = std::sync::Arc::new(AtomicU64::new(145_500_000));
+    let rig_port = fake_rigctld(dial.clone());
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let extra = format!(
+        "frequency_hz = 144800000\n[rig]\nkind = 'rigctld'\naddress = '127.0.0.1:{rig_port}'\nmodes = ['FM']\nsignal_hz = [-8000, 8000]\n"
+    );
+    let n = node_with(port, "reference-node", None, &extra).await;
+    let (mut tnc, _) = l.accept().await.unwrap();
+    wait_link(&n).await;
+    let send = |body: &str| {
+        let sub: am_host::Submission = serde_json::from_str(&format!(
+            r#"{{"class":"chat","destination":{{"kind":"channel","name":"x"}},"body":"{body}"}}"#
+        ))
+        .unwrap();
+        n.submit(&am_host::Principal::user("u"), sub, None).unwrap();
+    };
+    // Someone turned the dial to another frequency: nothing goes out.
+    send("one");
+    let mut buf = vec![0; 4096];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(800), tnc.read(&mut buf))
+            .await
+            .is_err(),
+        "transmitted while off frequency"
+    );
+    assert!(
+        n.drivers()
+            .iter()
+            .any(|d| d.status.detail.contains("not transmitting")),
+        "{:?}",
+        n.drivers()
+    );
+    // Back on frequency: the next frame goes out.
+    dial.store(144_800_050, Ordering::SeqCst);
+    send("two");
+    let got = tokio::time::timeout(Duration::from_secs(2), tnc.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let frames = kiss::Decoder::new(1024).feed(&buf[..got]);
+    assert!(!frames.is_empty());
     n.shutdown();
 }
