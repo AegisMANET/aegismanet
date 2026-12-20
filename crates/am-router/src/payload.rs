@@ -1,0 +1,485 @@
+//! What a bundle's payload holds: the host message, as the originator's user sent it.
+//!
+//! A version 3 bundle ([`Form::V3`]) carries it in CBOR (RFC 8949): a definite-length
+//! map with small unsigned integer keys, holding only what the bundle's own signed
+//! fields do not already say. Class, creation time and, for a node destination, the
+//! destination come from the bundle. A reader skips keys it does not know.
+//!
+//! | Key | Value | When absent |
+//! | --- | --- | --- |
+//! | 0 | message id, 16-byte string | required |
+//! | 1 | body, text | required |
+//! | 2 | sender's display name, text | no name |
+//! | 3 | content type: text, or a code (below) | `text/plain; charset=utf-8` |
+//! | 4 | destination, array (below) | the bundle's node destination |
+//! | 5 | requested priority: 0 SOS, 1 responder, 2 civilian; null for none | the bundle's tier |
+//! | 6 | requested lifetime, seconds; null for none | the bundle's lifetime |
+//! | 7 | destination region hint (H3 cell, hex), text | none |
+//! | 8 | `true`: end-to-end encrypted | signed only |
+//!
+//! Destinations: `[0, id]` a node, `[1, hops]` the neighbourhood, `[2, cell]` an area,
+//! `[3, name]` a channel, `[4, role]` or `[4, role, cell]` a role.
+//!
+//! Content type codes (a public dictionary; new codes are only ever added): 0
+//! `text/plain; charset=utf-8`, 1 `text/plain`, 2 `text/vnd.aegis.form; charset=utf-8`.
+//!
+//! A legacy bundle ([`Form::Legacy`]) carries the same message as JSON.
+
+use am_host::message::{
+    Destination, MessageClass as HostClass, MessageId, Protection as HostProtection, Submission,
+};
+use am_types::Priority;
+use minicbor::data::Type;
+use serde::{Deserialize, Serialize};
+
+use crate::wire::{Form, WireBundle, WireDst};
+
+/// The host message a bundle carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Payload {
+    pub mid: MessageId,
+    #[serde(default)]
+    pub sender_name: Option<String>,
+    pub message: Submission,
+    pub created_ms: u64,
+}
+
+const DEFAULT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+/// Content types sent as a code, by code.
+const CONTENT_TYPES: [&str; 3] = [
+    DEFAULT_CONTENT_TYPE,
+    "text/plain",
+    am_host::message::FORM_CONTENT_TYPE,
+];
+
+const P_MID: u8 = 0;
+const P_BODY: u8 = 1;
+const P_SENDER: u8 = 2;
+const P_CONTENT_TYPE: u8 = 3;
+const P_DEST: u8 = 4;
+const P_PRIORITY: u8 = 5;
+const P_LIFETIME: u8 = 6;
+const P_REGION: u8 = 7;
+const P_ENCRYPTED: u8 = 8;
+
+/// Encode `p` as the payload of `w` (whose form, destination, tier and lifetime are
+/// set).
+pub(crate) fn encode(p: &Payload, w: &WireBundle) -> Vec<u8> {
+    match w.form {
+        Form::Legacy => serde_json::to_vec(p).unwrap_or_default(),
+        Form::V3 => encode_cbor(p, w).unwrap_or_default(),
+    }
+}
+
+fn priority_of(code: u8) -> Option<Priority> {
+    Some(match code {
+        0 => Priority::Sos,
+        1 => Priority::Responder,
+        2 => Priority::Civilian,
+        _ => return None,
+    })
+}
+
+fn lifetime_of(w: &WireBundle) -> Option<u32> {
+    u32::try_from(w.lifetime_ms / 1000).ok()
+}
+
+/// Decode the payload of `w`; `None` if it does not read, or its class does not exist.
+pub(crate) fn decode(w: &WireBundle) -> Option<Payload> {
+    match w.form {
+        Form::Legacy => serde_json::from_slice(&w.payload).ok(),
+        Form::V3 => decode_cbor(w).ok().flatten(),
+    }
+}
+
+fn node_hex(n: &[u8; 16]) -> String {
+    am_host::util::hex(n)
+}
+
+type EncError = minicbor::encode::Error<core::convert::Infallible>;
+
+fn encode_cbor(p: &Payload, w: &WireBundle) -> Result<Vec<u8>, EncError> {
+    let m = &p.message;
+    let dest_implied = matches!(
+        (&m.destination, w.dst),
+        (Destination::Node { id }, WireDst::Node(n)) if *id == node_hex(&n)
+    );
+    let ct = (m.content_type != DEFAULT_CONTENT_TYPE).then_some(m.content_type.as_str());
+    let priority = (m.priority != priority_of(w.orig_tier)).then_some(m.priority);
+    let lifetime = (m.lifetime_s != lifetime_of(w)).then_some(m.lifetime_s);
+    let fields = 2
+        + u64::from(p.sender_name.is_some())
+        + u64::from(ct.is_some())
+        + u64::from(!dest_implied)
+        + u64::from(priority.is_some())
+        + u64::from(lifetime.is_some())
+        + u64::from(m.region.is_some())
+        + u64::from(m.protection == HostProtection::Encrypted);
+    let mut e = minicbor::Encoder::new(Vec::with_capacity(m.body.len() + 32));
+    e.map(fields)?;
+    e.u8(P_MID)?.bytes(&p.mid.0)?;
+    e.u8(P_BODY)?.str(&m.body)?;
+    if let Some(n) = &p.sender_name {
+        e.u8(P_SENDER)?.str(n)?;
+    }
+    if let Some(ct) = ct {
+        e.u8(P_CONTENT_TYPE)?;
+        match CONTENT_TYPES.iter().position(|c| *c == ct) {
+            Some(code) => e.u8(u8::try_from(code).unwrap_or(0))?,
+            None => e.str(ct)?,
+        };
+    }
+    if !dest_implied {
+        e.u8(P_DEST)?;
+        match &m.destination {
+            Destination::Node { id } => {
+                e.array(2)?.u8(0)?.str(id)?;
+            }
+            Destination::Neighbourhood { hops } => {
+                e.array(2)?.u8(1)?.u8(*hops)?;
+            }
+            Destination::Area { cell } => {
+                e.array(2)?.u8(2)?.str(cell)?;
+            }
+            Destination::Channel { name } => {
+                e.array(2)?.u8(3)?.str(name)?;
+            }
+            Destination::Role { role, area } => {
+                e.array(if area.is_some() { 3 } else { 2 })?
+                    .u8(4)?
+                    .str(role)?;
+                if let Some(a) = area {
+                    e.str(a)?;
+                }
+            }
+        }
+    }
+    match priority {
+        None => {}
+        Some(None) => {
+            e.u8(P_PRIORITY)?.null()?;
+        }
+        Some(Some(pr)) => {
+            e.u8(P_PRIORITY)?.u8(pr as u8)?;
+        }
+    }
+    match lifetime {
+        None => {}
+        Some(None) => {
+            e.u8(P_LIFETIME)?.null()?;
+        }
+        Some(Some(l)) => {
+            e.u8(P_LIFETIME)?.u32(l)?;
+        }
+    }
+    if let Some(r) = &m.region {
+        e.u8(P_REGION)?.str(r)?;
+    }
+    if m.protection == HostProtection::Encrypted {
+        e.u8(P_ENCRYPTED)?.bool(true)?;
+    }
+    Ok(e.into_writer())
+}
+
+fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Error> {
+    let Some(class) = HostClass::ALL.get(usize::from(w.class)).copied() else {
+        return Ok(None);
+    };
+    let mut d = minicbor::Decoder::new(&w.payload);
+    let Some(n) = d.map()? else {
+        return Ok(None);
+    };
+    let mut mid = None;
+    let mut body = None;
+    let mut sender_name = None;
+    let mut content_type = None;
+    let mut destination = None;
+    let mut priority = priority_of(w.orig_tier);
+    let mut lifetime_s = lifetime_of(w);
+    let mut region = None;
+    let mut protection = HostProtection::Signed;
+    for _ in 0..n {
+        match d.u8()? {
+            P_MID => mid = <[u8; 16]>::try_from(d.bytes()?).ok().map(MessageId),
+            P_BODY => body = Some(d.str()?.to_string()),
+            P_SENDER => sender_name = Some(d.str()?.to_string()),
+            P_CONTENT_TYPE => {
+                content_type = Some(if d.datatype()? == Type::String {
+                    d.str()?.to_string()
+                } else {
+                    match CONTENT_TYPES.get(usize::from(d.u8()?)) {
+                        Some(c) => (*c).to_string(),
+                        None => return Ok(None),
+                    }
+                });
+            }
+            P_DEST => destination = Some(destination_of(&mut d)?),
+            P_PRIORITY => {
+                priority = if d.datatype()? == Type::Null {
+                    d.null()?;
+                    None
+                } else {
+                    match priority_of(d.u8()?) {
+                        Some(p) => Some(p),
+                        None => return Ok(None),
+                    }
+                };
+            }
+            P_LIFETIME => {
+                lifetime_s = if d.datatype()? == Type::Null {
+                    d.null()?;
+                    None
+                } else {
+                    Some(d.u32()?)
+                };
+            }
+            P_REGION => region = Some(d.str()?.to_string()),
+            P_ENCRYPTED => {
+                if d.bool()? {
+                    protection = HostProtection::Encrypted;
+                }
+            }
+            _ => d.skip()?,
+        }
+    }
+    if d.position() != w.payload.len() {
+        return Ok(None);
+    }
+    let destination = match (destination, w.dst) {
+        (Some(Some(dst)), _) => dst,
+        (Some(None), _) => return Ok(None),
+        (None, WireDst::Node(n)) => Destination::Node { id: node_hex(&n) },
+        (None, WireDst::Channel(_)) => return Ok(None),
+    };
+    let (Some(mid), Some(body)) = (mid, body) else {
+        return Ok(None);
+    };
+    Ok(Some(Payload {
+        mid,
+        sender_name,
+        message: Submission {
+            class,
+            priority,
+            destination,
+            lifetime_s,
+            protection,
+            content_type: content_type.unwrap_or_else(|| DEFAULT_CONTENT_TYPE.into()),
+            body,
+            region,
+        },
+        created_ms: w.created_ms,
+    }))
+}
+
+/// A destination array; `Ok(None)` for one this version does not know.
+fn destination_of(
+    d: &mut minicbor::Decoder<'_>,
+) -> Result<Option<Destination>, minicbor::decode::Error> {
+    let Some(n) = d.array()? else {
+        return Ok(None);
+    };
+    if n < 2 {
+        return Ok(None);
+    }
+    let kind = d.u8()?;
+    let out = match (kind, n) {
+        (0, 2) => Destination::Node {
+            id: d.str()?.to_string(),
+        },
+        (1, 2) => Destination::Neighbourhood { hops: d.u8()? },
+        (2, 2) => Destination::Area {
+            cell: d.str()?.to_string(),
+        },
+        (3, 2) => Destination::Channel {
+            name: d.str()?.to_string(),
+        },
+        (4, 2 | 3) => Destination::Role {
+            role: d.str()?.to_string(),
+            area: if n == 3 {
+                Some(d.str()?.to_string())
+            } else {
+                None
+            },
+        },
+        _ => {
+            for _ in 1..n {
+                d.skip()?;
+            }
+            return Ok(None);
+        }
+    };
+    Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundle(dst: WireDst, payload: Vec<u8>, class: u8) -> WireBundle {
+        WireBundle {
+            public: [1; 32],
+            seq: 1,
+            dst,
+            class,
+            orig_tier: 2,
+            protection: 0,
+            created_ms: 1_765_000_000_000,
+            lifetime_ms: 86_400_000,
+            hop_limit: 0,
+            payload,
+            region: None,
+            from_region: None,
+            sig: [0; 64],
+            tier: 2,
+            copies: 1,
+            hops: 0,
+            backboned: false,
+            form: Form::V3,
+        }
+    }
+
+    fn round_trip(p: &Payload, dst: WireDst) -> usize {
+        let class = HostClass::ALL
+            .iter()
+            .position(|c| *c == p.message.class)
+            .unwrap() as u8;
+        let mut w = bundle(dst, Vec::new(), class);
+        w.payload = encode(p, &w);
+        assert_eq!(decode(&w).as_ref(), Some(p));
+        w.payload.len()
+    }
+
+    fn chat(destination: Destination) -> Payload {
+        Payload {
+            mid: MessageId([7; 16]),
+            sender_name: Some("Ana".into()),
+            message: Submission {
+                class: HostClass::Chat,
+                // As `Submission::normalise` leaves them: the bundle's own values.
+                priority: Some(Priority::Civilian),
+                destination,
+                lifetime_s: Some(86_400),
+                protection: HostProtection::Signed,
+                content_type: DEFAULT_CONTENT_TYPE.into(),
+                body: "x".repeat(100),
+                region: None,
+            },
+            created_ms: 1_765_000_000_000,
+        }
+    }
+
+    #[test]
+    fn a_unicast_chat_carries_little_more_than_its_text() {
+        let n = [0xab; 16];
+        let len = round_trip(
+            &chat(Destination::Node { id: node_hex(&n) }),
+            WireDst::Node(n),
+        );
+        // Map header; key and id (1 + 1 + 16); key and body (1 + 2 + 100); key and name
+        // (1 + 1 + 3). As JSON it was about 330 bytes.
+        assert_eq!(len, 1 + 18 + 103 + 5);
+    }
+
+    #[test]
+    fn every_destination_and_option_reads_back() {
+        let n = [0xab; 16];
+        for (d, w) in [
+            (
+                Destination::Node {
+                    id: "AB".repeat(16),
+                },
+                WireDst::Node(n),
+            ),
+            (Destination::Neighbourhood { hops: 3 }, WireDst::Channel(0)),
+            (
+                Destination::Area {
+                    cell: "831aa5fffffffff".into(),
+                },
+                WireDst::Channel(9),
+            ),
+            (
+                Destination::Channel {
+                    name: "general".into(),
+                },
+                WireDst::Channel(9),
+            ),
+            (
+                Destination::Role {
+                    role: "medical".into(),
+                    area: None,
+                },
+                WireDst::Channel(9),
+            ),
+            (
+                Destination::Role {
+                    role: "medical".into(),
+                    area: Some("831aa5fffffffff".into()),
+                },
+                WireDst::Channel(9),
+            ),
+        ] {
+            let mut p = chat(d);
+            round_trip(&p, w);
+            p.sender_name = None;
+            p.message.content_type = "text/plain".into();
+            round_trip(&p, w);
+            p.message.priority = None;
+            p.message.lifetime_s = None;
+            round_trip(&p, w);
+            p.message.priority = Some(Priority::Responder);
+            p.message.lifetime_s = Some(600);
+            p.message.region = Some("831aa5fffffffff".into());
+            p.message.protection = HostProtection::Encrypted;
+            p.message.content_type = "text/vnd.aegis.form; charset=utf-8".into();
+            p.message.class = HostClass::Triage;
+            round_trip(&p, w);
+        }
+    }
+
+    #[test]
+    fn unknown_keys_are_skipped_and_junk_refused() {
+        let n = [0xab; 16];
+        let p = chat(Destination::Node { id: node_hex(&n) });
+        let mut e = minicbor::Encoder::new(Vec::new());
+        e.map(4).unwrap();
+        e.u8(P_MID).unwrap().bytes(&p.mid.0).unwrap();
+        e.u8(P_BODY).unwrap().str(&p.message.body).unwrap();
+        e.u8(P_SENDER).unwrap().str("Ana").unwrap();
+        e.u8(99)
+            .unwrap()
+            .array(2)
+            .unwrap()
+            .u8(1)
+            .unwrap()
+            .str("later")
+            .unwrap();
+        let w = bundle(WireDst::Node(n), e.into_writer(), 7);
+        assert_eq!(decode(&w), Some(p));
+        // A channel bundle must say which channel.
+        let mut e = minicbor::Encoder::new(Vec::new());
+        e.map(2).unwrap();
+        e.u8(P_MID).unwrap().bytes(&[1; 16]).unwrap();
+        e.u8(P_BODY).unwrap().str("hi").unwrap();
+        assert_eq!(
+            decode(&bundle(WireDst::Channel(5), e.into_writer(), 7)),
+            None
+        );
+        // Trailing bytes, a class that does not exist, and plain junk.
+        let mut w = bundle(WireDst::Node(n), Vec::new(), 7);
+        w.payload = encode(&chat(Destination::Node { id: node_hex(&n) }), &w);
+        let mut t = w.clone();
+        t.payload.push(0);
+        assert_eq!(decode(&t), None);
+        t = w.clone();
+        t.class = 200;
+        assert_eq!(decode(&t), None);
+        // An unknown content type code is refused.
+        let mut e = minicbor::Encoder::new(Vec::new());
+        e.map(3).unwrap();
+        e.u8(P_MID).unwrap().bytes(&[1; 16]).unwrap();
+        e.u8(P_BODY).unwrap().str("hi").unwrap();
+        e.u8(P_CONTENT_TYPE).unwrap().u8(200).unwrap();
+        assert_eq!(decode(&bundle(WireDst::Node(n), e.into_writer(), 7)), None);
+        assert_eq!(decode(&bundle(WireDst::Node(n), vec![0xff, 1, 2], 7)), None);
+    }
+}

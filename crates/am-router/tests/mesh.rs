@@ -451,6 +451,73 @@ async fn the_radio_log_lists_stations_and_a_timeline() {
     b.shutdown();
 }
 
+/// Issue 68: the on-air size budget. A 100-byte chat with a sender name goes over a
+/// 1200 bit/s radio with a 240-byte MTU as one frame; version 2 needed three (about 700
+/// bytes). If this fails, the wire format has grown: weigh the change against airtime.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_chat_fits_one_radio_frame() {
+    const MTU: u64 = 240;
+    let m = unique("packet");
+    let radio = |n: &str| DriverConfig {
+        name: n.into(),
+        kind: "sim".into(),
+        enabled: true,
+        config: toml::from_str(&format!(
+            "medium = '{m}'\ncarrier = 'licence-free'\nmtu = {MTU}\nbitrate_bps = 1200"
+        ))
+        .unwrap(),
+    };
+    let a = node(&[], "").await;
+    let b = node(&[], "").await;
+    a.add_driver(radio("vhf")).unwrap();
+    b.add_driver(radio("vhf")).unwrap();
+    until("contacts", || {
+        (open_contacts(&a) == 1 && open_contacts(&b) == 1).then_some(())
+    })
+    .await;
+    let body = "x".repeat(100);
+    a.submit(
+        &Principal::user("alice"),
+        to_node(&b, &body),
+        Some("Ana Martinez".into()),
+    )
+    .unwrap();
+    let got = until("delivery", || inbox(&b).into_iter().next()).await;
+    assert_eq!(got.message.body, body);
+    assert_eq!(got.sender_name.as_deref(), Some("Ana Martinez"));
+    let log = a.radio_log(100);
+    let sent = |kind: &str| -> Vec<u64> {
+        log["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["dir"] == "sent" && e["kind"] == kind)
+            .map(|e| e["bytes"].as_u64().unwrap())
+            .collect()
+    };
+    let bundles = sent("bundle");
+    assert_eq!(bundles.len(), 1, "{log:#}");
+    assert!(
+        bundles[0] <= MTU,
+        "a 100-byte chat took {} bytes",
+        bundles[0]
+    );
+    let theirs = b.radio_log(100);
+    let acks: Vec<u64> = theirs["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["dir"] == "sent" && e["kind"] == "ack")
+        .map(|e| e["bytes"].as_u64().unwrap())
+        .collect();
+    assert!(
+        !acks.is_empty() && acks.iter().all(|n| *n <= 32),
+        "{acks:?}"
+    );
+    a.shutdown();
+    b.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn big_messages_wait_off_a_slow_radio_for_a_faster_link() {
     let m = unique("slow");

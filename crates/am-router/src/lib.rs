@@ -18,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+mod payload;
 pub mod radiolog;
 pub mod router;
 pub mod slots;
