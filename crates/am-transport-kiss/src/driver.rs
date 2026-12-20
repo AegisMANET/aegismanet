@@ -80,6 +80,10 @@ pub struct KissConfig {
     /// policy once regional tables exist).
     #[serde(default)]
     pub frequency_hz: Option<u64>,
+    /// Rig control: read the radio back before transmitting (see [`crate::rig`]).
+    /// Needs `frequency_hz`.
+    #[serde(default)]
+    pub rig: Option<crate::rig::RigConfig>,
 }
 
 /// The `kiss` driver.
@@ -96,6 +100,11 @@ impl KissDriver {
     /// Bad configuration or callsign.
     pub fn from_config(t: &toml::Table) -> Result<Box<dyn Driver>, HostError> {
         let cfg: KissConfig = parse_config(t)?;
+        if cfg.rig.is_some() && cfg.frequency_hz.is_none() {
+            return Err(HostError::Config(
+                "rig control needs frequency_hz: the frequency the radio should be on".into(),
+            ));
+        }
         let callsign = match &cfg.callsign {
             Some(c) => Some(
                 Address::parse(c)
@@ -123,7 +132,11 @@ impl KissDriver {
                 interface: InterfaceKind::AttachedRadio,
                 carrier: CarrierClass::Amateur,
                 direction: Direction::HalfDuplex,
-                tuning: Tuning::Operator,
+                tuning: if self.cfg.rig.is_some() {
+                    Tuning::Software
+                } else {
+                    Tuning::Operator
+                },
                 frequencies: freqs,
                 mtu: self.cfg.mtu.unwrap_or(256 - 16),
                 bitrate_bps: self.cfg.bitrate_bps.or(Some(1200)),
@@ -253,6 +266,18 @@ impl KissDriver {
         let (tx, mut out) = mpsc::channel::<Vec<u8>>(32);
         let can_tx = caps.direction.can_tx();
         let mtu = caps.mtu;
+        let mut guard = self
+            .cfg
+            .rig
+            .clone()
+            .zip(self.cfg.frequency_hz)
+            .map(|(r, hz)| crate::rig::RigGuard::new(r, hz));
+        if let Some(g) = guard.as_ref().filter(|g| g.wants_tune()) {
+            if let Err(e) = g.tune().await {
+                tracing::warn!(error = %e, "could not tune the rig");
+            }
+        }
+        let mut refused = false;
         let id = ctx.sink.up("radio", caps, tx).await;
         let mut dec = kiss::Decoder::new(mtu + 32);
         let mut buf = vec![0u8; 4096];
@@ -262,6 +287,24 @@ impl KissDriver {
                 Some(frame) = out.recv() => {
                     if !can_tx || frame.len() > mtu {
                         continue;
+                    }
+                    if let Some(g) = guard.as_mut() {
+                        match g.clear_to_send().await {
+                            Ok(()) if refused => {
+                                refused = false;
+                                ctx.sink.status(DriverState::Running, "rig back on frequency".to_string()).await;
+                            }
+                            Ok(()) => {}
+                            Err(e) => {
+                                // Tell the operator once per episode, not per frame.
+                                if !refused {
+                                    tracing::warn!(reason = %e, "not transmitting");
+                                    ctx.sink.status(DriverState::Running, format!("not transmitting: {e}")).await;
+                                }
+                                refused = true;
+                                continue;
+                            }
+                        }
                     }
                     let payload = match (self.cfg.profile, &self.callsign) {
                         (RadioProfile::AmateurTnc, Some(call)) => ax25::encode_ui(call, &frame),
