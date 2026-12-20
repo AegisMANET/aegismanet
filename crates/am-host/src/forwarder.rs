@@ -120,6 +120,13 @@ pub trait Forwarder: Send {
         ))
     }
 
+    /// The radio log for the management UI: stations worked on radio links and a
+    /// timeline of the newest `limit` frames sent or heard there. `null` if the
+    /// forwarder keeps none.
+    fn radio_log(&self, _ctx: &ForwarderCtx<'_>, _limit: usize) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+
     /// The forwarder's state for the management UI. `null` if it has none to show.
     fn status(&self, _ctx: &ForwarderCtx<'_>) -> serde_json::Value {
         serde_json::Value::Null

@@ -18,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod radiolog;
 pub mod router;
 pub mod wire;
 

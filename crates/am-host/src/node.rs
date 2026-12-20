@@ -1749,6 +1749,13 @@ impl Node {
         self.with_forwarder(|f, ctx| f.status(ctx))
     }
 
+    /// The forwarder's radio log: stations worked and the newest `limit` timeline
+    /// entries (see [`Forwarder::radio_log`]).
+    #[must_use]
+    pub fn radio_log(&self, limit: usize) -> serde_json::Value {
+        self.with_forwarder(|f, ctx| f.radio_log(ctx, limit))
+    }
+
     /// What the router and the backbone driver share about this node's gateway role.
     #[must_use]
     pub fn gateway(&self) -> crate::gateway::GatewayDirectory {

@@ -392,6 +392,56 @@ async fn names_stay_off_slow_radio_links() {
     b.shutdown();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_radio_log_lists_stations_and_a_timeline() {
+    let m = unique("radio");
+    let radio = |n: &str| DriverConfig {
+        name: n.into(),
+        kind: "sim".into(),
+        enabled: true,
+        config: toml::from_str(&format!("medium = '{m}'\ncarrier = 'licence-free'")).unwrap(),
+    };
+    let lan = unique("lan");
+    let a = node(&[&lan], "").await;
+    let b = node(&[], "").await;
+    a.add_driver(radio("lora")).unwrap();
+    b.add_driver(radio("lora")).unwrap();
+    until("contacts", || {
+        (open_contacts(&a) >= 1 && open_contacts(&b) == 1).then_some(())
+    })
+    .await;
+    a.submit(&Principal::user("alice"), to_node(&b, "over the air"), None)
+        .unwrap();
+    until("confirmed", || {
+        let log = a.radio_log(100);
+        let s = log["stations"].as_array()?.first()?.clone();
+        (s["status"] == "confirmed").then_some(())
+    })
+    .await;
+    let log = a.radio_log(100);
+    let stations = log["stations"].as_array().unwrap();
+    assert_eq!(stations.len(), 1, "{log:#}");
+    assert_eq!(stations[0]["peer"], b.node_id());
+    assert_eq!(stations[0]["carriers"][0], "licence-free");
+    assert!(stations[0]["bundles_sent"].as_u64().unwrap() >= 1);
+    let timeline = log["timeline"].as_array().unwrap();
+    let has = |dir: &str, kind: &str| {
+        timeline
+            .iter()
+            .any(|e| e["dir"] == dir && e["kind"] == kind)
+    };
+    assert!(has("sent", "bundle") && has("received", "ack"), "{log:#}");
+    // The LAN link is not radio: nothing of it is logged.
+    assert!(timeline.iter().all(|e| e["carrier"] == "licence-free"));
+    assert_eq!(log["radio_links"].as_array().unwrap().len(), 1);
+    // The receiver logs the exchange from its side.
+    let theirs = b.radio_log(100);
+    assert_eq!(theirs["stations"][0]["peer"], a.node_id());
+    assert!(theirs["stations"][0]["bundles_received"].as_u64().unwrap() >= 1);
+    a.shutdown();
+    b.shutdown();
+}
+
 /// A signed backbone beacon from a made-up gateway, dated now.
 fn beacon(seed: u8) -> Vec<u8> {
     use ed25519_dalek::Signer as _;

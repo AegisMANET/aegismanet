@@ -151,6 +151,19 @@ pub async fn router(State(st): State<AppState>, h: HeaderMap) -> R {
     Ok(Json(st.node.forwarder_status()))
 }
 
+#[derive(Deserialize)]
+pub struct LogQuery {
+    limit: Option<usize>,
+}
+
+/// The radio log: stations worked on radio links, and a timeline of frames.
+pub async fn radio_log(State(st): State<AppState>, h: HeaderMap, Q(q): Q<LogQuery>) -> R {
+    principal(&st, &h)?;
+    // The router keeps at most 2,000 timeline entries.
+    let limit = q.limit.unwrap_or(500).min(2000);
+    Ok(Json(st.node.radio_log(limit)))
+}
+
 pub async fn events(
     State(st): State<AppState>,
     h: HeaderMap,
