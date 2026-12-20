@@ -48,6 +48,12 @@
 //! Faster idents cost delivery on duty-cycled radios, so there is no emergency
 //! speed-up.
 //!
+//! ## Radio log
+//!
+//! On licence-free and amateur links the router keeps a log of the stations it worked
+//! and a timeline of every frame it sent or heard there (see [`crate::radiolog`]),
+//! served at `GET /api/v1/radio-log` and on the management UI's Radio log page.
+//!
 //! ## Gateway map
 //!
 //! Every backbone gateway holds the whole gateway catalog: each gateway's signed record
@@ -409,6 +415,8 @@ pub struct Router {
     /// neighbour, and when.
     map_sent: HashMap<(NodeId, [u8; 32]), (u64, u64)>,
     stats: Counters,
+    /// Stations worked and frames sent or heard on radio links.
+    radio: crate::radiolog::RadioLog,
     /// Time of the input being handled, for frame bookkeeping.
     now_ms: u64,
     frag_msg: u32,
@@ -620,7 +628,7 @@ fn record(p: &Payload, src: NodeId, flow: Flow, now: u64) -> MessageRecord {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
@@ -700,6 +708,7 @@ impl Router {
             map_is_catalog: false,
             map_sent: HashMap::new(),
             stats: Counters::default(),
+            radio: crate::radiolog::RadioLog::new(None),
             now_ms: 0,
             frag_msg: 0,
             started_ms: now,
@@ -707,6 +716,7 @@ impl Router {
             saved_seq: 0,
         };
         r.load(now)?;
+        r.radio = crate::radiolog::RadioLog::new(r.dir.as_deref());
         Ok(r)
     }
 
@@ -1080,6 +1090,8 @@ impl Router {
             return false;
         }
         let is_ident = matches!(body, Body::Ident { .. });
+        let kind = body_kind(&body);
+        let carrier = info.carrier;
         self.frag_msg = self.frag_msg.wrapping_add(1);
         let frame = Frame {
             from: self.me.0,
@@ -1096,6 +1108,12 @@ impl Router {
             if let Some(info) = self.links.get_mut(link) {
                 info.last_tx_ms = self.now_ms;
             }
+        }
+        if crate::radiolog::is_radio(carrier) {
+            let bytes = pieces.iter().map(Vec::len).sum();
+            let peer = (to != EVERYONE).then_some(NodeId(to));
+            self.radio
+                .sent(self.now_ms, link, carrier, peer, kind, bytes);
         }
         for p in pieces {
             self.stats.frames_out += 1;
@@ -1359,7 +1377,34 @@ impl Router {
         if f.from == self.me.0 {
             return;
         }
-        if f.to != EVERYONE && f.to != self.me.0 {
+        // Pieces are logged once, as the whole frame, when they are joined; pieces of
+        // frames for other nodes are logged as they are overheard.
+        let overheard = f.to != EVERYONE && f.to != self.me.0;
+        if let Some(carrier) = self
+            .links
+            .get(link)
+            .map(|l| l.carrier)
+            .filter(|c| crate::radiolog::is_radio(*c))
+        {
+            if overheard || !matches!(f.body, Body::Frag { .. }) {
+                let dir = if overheard {
+                    crate::radiolog::Dir::Overheard
+                } else {
+                    crate::radiolog::Dir::Received
+                };
+                self.radio.heard(
+                    now,
+                    link,
+                    carrier,
+                    NodeId(f.from),
+                    dir,
+                    f.to == self.me.0,
+                    body_kind(&f.body),
+                    data.len(),
+                );
+            }
+        }
+        if overheard {
             // Overheard: the sender is a neighbour on this link, as good as an ident.
             self.overheard(NodeId(f.from), link, now, out);
             return;
@@ -1674,6 +1719,9 @@ impl Router {
             return;
         };
         let ok = status.taken();
+        if ok && crate::radiolog::is_radio(key.1) {
+            self.radio.confirmed(now, peer);
+        }
         if ok {
             c.sent += 1;
         } else {
@@ -1877,6 +1925,7 @@ impl Router {
     // ---- periodic work -------------------------------------------------------------
 
     fn tick(&mut self, now: u64, out: &mut Vec<Action>) {
+        self.radio.save(now, false);
         let mut expired = 0;
         self.engine.tick(ts(now), |_| expired += 1);
         self.stats.expired_dropped += expired;
@@ -2418,6 +2467,20 @@ impl Forwarder for Router {
         Ok(out)
     }
 
+    fn radio_log(&self, ctx: &ForwarderCtx<'_>, limit: usize) -> Value {
+        let mut v = self.radio.view(ctx.now_ms, limit, |id| {
+            self.names.get(id).map(|k| k.name.clone())
+        });
+        v["radio_links"] = self
+            .links
+            .iter()
+            .filter(|(_, l)| crate::radiolog::is_radio(l.carrier))
+            .map(|(id, l)| json!({ "id": id, "carrier": carrier_name(l.carrier), "transmit": l.may_transmit }))
+            .collect::<Vec<_>>()
+            .into();
+        v
+    }
+
     fn status(&self, ctx: &ForwarderCtx<'_>) -> Value {
         let now = ctx.now_ms;
         let secs = |ms: u64| now.saturating_sub(ms) / 1000;
@@ -2594,6 +2657,20 @@ impl Forwarder for Router {
             },
             "lifetimes": lifetimes,
         })
+    }
+}
+
+/// A frame's kind, for the radio log.
+const fn body_kind(b: &Body) -> &'static str {
+    match b {
+        Body::Ident { .. } => "ident",
+        Body::Hello(_) => "hello",
+        Body::Bundle(_) => "bundle",
+        Body::Ack { .. } => "ack",
+        Body::Frag { .. } => "fragment",
+        Body::Name(_) => "name",
+        Body::Beacon(_) => "beacon",
+        Body::Gateway(_) => "gateway",
     }
 }
 
