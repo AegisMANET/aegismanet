@@ -442,6 +442,12 @@ pub struct RouteOverride {
     /// Lower is preferred.
     #[serde(default)]
     pub preference: u8,
+    /// Largest bundle offered on the carrier, bytes (0: no cap).
+    #[serde(default)]
+    pub max_bytes: u32,
+    /// Longest airtime per bundle at the link's bit rate, ms (0: no cap).
+    #[serde(default)]
+    pub max_airtime_ms: u32,
 }
 
 impl Scenario {
@@ -472,6 +478,8 @@ impl Scenario {
             *m.rule_mut(o.mode, o.carrier, o.tier) = dtn_core::RouteRule {
                 enabled: o.enabled,
                 preference: o.preference,
+                max_bytes: o.max_bytes,
+                max_airtime_ms: o.max_airtime_ms,
             };
         }
         m

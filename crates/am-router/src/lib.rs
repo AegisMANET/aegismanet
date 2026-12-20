@@ -98,6 +98,77 @@ pub struct RouterConfig {
     /// 12,400 km².
     #[serde(default)]
     pub position: Option<[f64; 2]>,
+    /// Size caps for messages on radio links (`[components.forwarder.config.radio_caps]`).
+    #[serde(default)]
+    pub radio_caps: RadioCaps,
+}
+
+/// Size caps for messages on licence-free and amateur links, so one big message does
+/// not hold a slow shared channel for minutes. A message over the cap is not refused:
+/// it is held for a contact on a carrier it fits (a LAN, Wi-Fi, the backbone, or a
+/// faster radio). SOS messages are never capped. The caps count message bytes; the
+/// frame adds about 200 bytes of addressing and signature.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RadioCaps {
+    /// Longest airtime one message may take at the link's bit rate, in seconds, in
+    /// normal mode (0: no cap). Links that do not report a bit rate use `max_bytes`
+    /// alone.
+    #[serde(default = "d_airtime")]
+    pub airtime_s: u32,
+    /// The same in emergency mode, when longer messages are worth the channel time.
+    #[serde(default = "d_emergency_airtime")]
+    pub emergency_airtime_s: u32,
+    /// Largest message in bytes in normal mode, whatever the bit rate (0: no cap).
+    #[serde(default)]
+    pub max_bytes: u32,
+    /// The same in emergency mode (0: no cap).
+    #[serde(default)]
+    pub emergency_max_bytes: u32,
+}
+
+impl Default for RadioCaps {
+    fn default() -> Self {
+        Self {
+            airtime_s: d_airtime(),
+            emergency_airtime_s: d_emergency_airtime(),
+            max_bytes: 0,
+            emergency_max_bytes: 0,
+        }
+    }
+}
+
+impl RadioCaps {
+    /// The routing matrix that applies these caps.
+    #[must_use]
+    pub fn routing_matrix(&self) -> dtn_core::RoutingMatrix {
+        use am_types::{CarrierClass, MeshMode, Priority};
+        let mut m = dtn_core::RoutingMatrix::NEUTRAL;
+        for (mode, air, bytes) in [
+            (MeshMode::Normal, self.airtime_s, self.max_bytes),
+            (
+                MeshMode::Emergency,
+                self.emergency_airtime_s,
+                self.emergency_max_bytes,
+            ),
+        ] {
+            for carrier in [CarrierClass::LicenceFree, CarrierClass::Amateur] {
+                for tier in [Priority::Responder, Priority::Civilian] {
+                    let r = m.rule_mut(mode, carrier, tier);
+                    r.max_airtime_ms = air.saturating_mul(1000);
+                    r.max_bytes = bytes;
+                }
+            }
+        }
+        m
+    }
+}
+
+const fn d_airtime() -> u32 {
+    60
+}
+const fn d_emergency_airtime() -> u32 {
+    240
 }
 
 const fn d_copies() -> u16 {
@@ -220,6 +291,26 @@ mod tests {
         assert_eq!(c.lifetime_cap_s(MessageClass::Chat, false), 600);
         // Never longer than the class allows.
         assert_eq!(c.lifetime_cap_s(MessageClass::Sos, false), 72 * 3600);
+        assert_eq!(c.radio_caps, RadioCaps::default());
+        let m = c.radio_caps.routing_matrix();
+        let rule = |mode, tier| {
+            m.rule(mode, am_types::CarrierClass::Amateur, tier)
+                .size_cap(1_200)
+        };
+        use am_types::{MeshMode, Priority};
+        // 60 s at 1200 bit/s; four times that in an emergency; SOS never capped.
+        assert_eq!(rule(MeshMode::Normal, Priority::Civilian), Some(9_000));
+        assert_eq!(rule(MeshMode::Emergency, Priority::Civilian), Some(36_000));
+        assert_eq!(rule(MeshMode::Normal, Priority::Sos), None);
+        assert_eq!(
+            m.rule(
+                MeshMode::Normal,
+                am_types::CarrierClass::Wired,
+                Priority::Civilian
+            )
+            .size_cap(1_200),
+            None
+        );
         let bad: RouterConfig = toml::from_str("lifetime_s = { gossip = 1 }").unwrap();
         assert!(bad.validate().is_err());
     }

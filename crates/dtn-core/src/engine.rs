@@ -669,6 +669,13 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             if !route.enabled {
                 continue;
             }
+            // Over the carrier's size cap: held for a contact on a better carrier.
+            if route
+                .size_cap(p.link.bitrate_bps)
+                .is_some_and(|cap| m.size > cap)
+            {
+                continue;
+            }
             let delivery =
                 m.dst.is(peer) || m.dst.channel().is_some_and(|c| p.channels.contains(&c));
             let mut handoff = false;
@@ -1449,6 +1456,47 @@ mod tests {
         connect(&mut a, &mut b, LF);
         assert_eq!(pump(&mut a, &mut b), 1, "only the SOS bundle");
         assert!(b.store().iter().all(|m| m.tier == Priority::Sos));
+    }
+
+    #[test]
+    fn bundles_over_a_carriers_size_cap_wait_for_a_better_one() {
+        let reg = RegProfile::default();
+        let mut a: Engine<Epidemic, 8, 4> = Engine::new(n(1), reg, Epidemic);
+        let mut b: Engine<Epidemic, 8, 4> = Engine::new(n(2), reg, Epidemic);
+        let mut m = RoutingMatrix::NEUTRAL;
+        // 1 s of airtime at 5,000 bit/s: 625 bytes.
+        m.rule_mut(
+            MeshMode::Normal,
+            CarrierClass::LicenceFree,
+            Priority::Civilian,
+        )
+        .max_airtime_ms = 1_000;
+        a.set_routing_matrix(m);
+        let t = Timestamp(0);
+        for size in [500, 1_000] {
+            a.originate(
+                Destination::Node(n(9)),
+                MessageClass::Chat,
+                Priority::Civilian,
+                Protection::SignedOnly,
+                size,
+                None,
+                t,
+            )
+            .unwrap();
+        }
+        connect(&mut a, &mut b, LF);
+        assert_eq!(pump(&mut a, &mut b), 1, "only the small bundle");
+        assert!(b.store().iter().all(|m| m.size == 500));
+        // The big one is still held, and goes on an uncapped carrier.
+        assert_eq!(a.store().len(), 2);
+        let wired = LinkProfile {
+            carrier: CarrierClass::Wired,
+            bitrate_bps: 0,
+            duty_cycle_permille: 1000,
+        };
+        connect(&mut a, &mut b, wired);
+        assert_eq!(pump_on(&mut a, &mut b, CarrierClass::Wired), 1);
     }
 
     fn chat_to_channel<P: ForwardingPolicy, const N: usize, const K: usize>(

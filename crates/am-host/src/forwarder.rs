@@ -54,6 +54,8 @@ pub enum ForwarderInput<'a> {
         link: &'a LinkId,
         /// Bytes.
         data: &'a [u8],
+        /// Signal quality and sender details, where the driver knows them.
+        meta: &'a crate::driver::FrameMeta,
     },
     /// A link came up.
     LinkUp(&'a LinkId),
@@ -269,7 +271,7 @@ impl Forwarder for FloodTest {
                 }
                 out
             }
-            ForwarderInput::Frame { link, data } => {
+            ForwarderInput::Frame { link, data, .. } => {
                 let Some(mut b) = TestBundle::decode(data) else {
                     return Vec::new();
                 };

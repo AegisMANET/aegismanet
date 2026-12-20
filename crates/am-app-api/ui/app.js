@@ -1093,6 +1093,8 @@ const views = {
     const arrow = { sent: "\u2191 sent", received: "\u2193 received", overheard: "\u2193 overheard" };
     const when = (ms) => (ms ? new Date(ms).toLocaleString() : "");
     const ago = (s) => (s == null ? el("span", { class: "muted" }, "never") : dur(s) + " ago");
+    const quality = (last, avg, unit) => (last == null ? el("span", { class: "muted" }, "not reported")
+      : [Number(last).toFixed(1) + unit, avg != null ? el("span", { class: "muted" }, " (avg " + Number(avg).toFixed(1) + ")") : ""]);
     const draw = async () => {
       const r = await api("GET", "/radio-log?limit=500");
       if (!r) { v.replaceChildren(el("p", {}, "The active forwarder keeps no radio log. Choose the 'dtn' forwarder on the Mode page.")); return; }
@@ -1102,18 +1104,22 @@ const views = {
       const pick = (id) => el("a", { href: "#", on: { click: (e) => { e.preventDefault(); only = only === id ? null : id; draw(); } } }, nodeRef(id));
       redraw(v,
         el("p", { class: "muted" }, "Refreshes every 5 s. Radio links: " +
-          (r.radio_links.length ? r.radio_links.map((l) => l.id + " (" + l.carrier + (l.transmit ? "" : ", receive only") + ")").join(", ") : "none up now") +
+          (r.radio_links.length ? r.radio_links.map((l) => l.id + " (" + l.carrier + (l.transmit ? "" : ", receive only") +
+            (l.size_cap_bytes != null ? ", messages up to " + l.size_cap_bytes + " bytes" : "") + ")").join(", ") : "none up now") +
           ". Only mesh nodes appear, by the id their frames carry; no message content is logged."),
         el("h3", {}, "Stations (" + r.stations.length + ")"),
-        r.stations.length ? table(["Station", "Status", "Carriers", "Last link", "First heard", "Last heard", "Last sent", "Frames in / out", "Overheard", "Messages in / out", "Confirmed"],
-          r.stations.map((x) => [pick(x.peer), st(x), x.carriers.join(", "), x.last_link, when(x.first_ms), ago(x.last_heard_s), ago(x.last_sent_s),
-            x.frames_received + " / " + x.frames_sent, x.overheard, x.bundles_received + " / " + x.bundles_sent, x.confirmed]))
+        r.stations.length ? table(["Station", "Callsign", "Status", "Carriers", "Last link", "First heard", "Last heard", "Last sent", "SNR", "RSSI", "Frames in / out", "Overheard", "Messages in / out", "Confirmed / lost"],
+          r.stations.map((x) => [pick(x.peer), x.callsign || "", st(x), x.carriers.join(", "), x.last_link, when(x.first_ms), ago(x.last_heard_s), ago(x.last_sent_s),
+            quality(x.snr_db, x.avg_snr_db, " dB"), quality(x.rssi_dbm, x.avg_rssi_dbm, " dBm"),
+            x.frames_received + " / " + x.frames_sent, x.overheard, x.bundles_received + " / " + x.bundles_sent,
+            x.confirmed + " / " + x.lost + (x.loss != null ? " (" + Math.round(x.loss * 100) + "% lost)" : "")]))
           : el("p", { class: "muted" }, "No stations yet. Nodes appear here once a frame of theirs is heard, or this node sends to them, on a radio link."),
-        el("p", { class: "muted" }, "Heard: only their frames reached this node. Called: this node sent, nothing came back. Two-way (QSO): they sent to this node and were heard. Confirmed (QSL): they acknowledged a message from this node. Click a station to show only its timeline."),
+        el("p", { class: "muted" }, "SNR and RSSI: last frame, with the running average, where the radio reports them. Lost: messages sent to the station whose acknowledgement never came. Heard: only their frames reached this node. Called: this node sent, nothing came back. Two-way (QSO): they sent to this node and were heard. Confirmed (QSL): they acknowledged a message from this node. Click a station to show only its timeline."),
         el("h3", {}, "Timeline" + (only ? " with " : ""), only ? nodeRef(only) : "", only ? [" ", el("a", { href: "#", on: { click: (e) => { e.preventDefault(); only = null; draw(); } } }, "(show all)")] : ""),
-        tl.length ? table(["When", "Link", "Direction", "Station", "Frame", "Bytes"],
+        tl.length ? table(["When", "Link", "Direction", "Station", "Frame", "Bytes", "Signal"],
           tl.map((e) => [e.count > 1 ? when(e.at_ms) + " \u2013 " + new Date(e.last_ms).toLocaleTimeString() + " (\u00d7" + e.count + ")" : when(e.at_ms),
-            e.link, arrow[e.dir] || e.dir, e.peer ? nodeRef(e.peer) : el("span", { class: "muted" }, "everyone"), e.kind, e.bytes]))
+            e.link, arrow[e.dir] || e.dir, e.peer ? nodeRef(e.peer) : el("span", { class: "muted" }, "everyone"), e.kind, e.bytes,
+            [e.snr_db != null ? e.snr_db.toFixed(1) + " dB" : "", e.rssi_dbm != null ? e.rssi_dbm + " dBm" : ""].filter(Boolean).join(", ")]))
           : el("p", { class: "muted" }, "Nothing sent or heard on radio links yet."),
         el("p", { class: "muted" }, "Newest first; " + r.timeline_kept + " of at most " + r.timeline_limit + " entries kept. Repeats of the same frame between the same stations fold into one line."));
     };
