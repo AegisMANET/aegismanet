@@ -122,6 +122,139 @@ function gatewayTable(r) {
       dur(g.first_heard_s - g.last_heard_s), dur(g.last_heard_s) + " ago",
       el("span", { class: g.verified ? "ok" : "warn", title: "Gateway credentials are not exchanged over radio yet." }, g.verified ? "verified" : "not verified")])));
 }
+// The gateway map: where backbone gateways are and the regions they say they serve,
+// drawn over a bundled world outline (Natural Earth, public domain; /world.json), with
+// no map service. Hexagons are H3 cells: home cells about 17 km across, served regions
+// about 120 km. They are what each gateway declares in its signed record, not measured
+// radio coverage.
+let world = null;
+async function loadWorld() {
+  if (world) return world;
+  const r = await fetch("/world.json");
+  if (!r.ok) throw new Error("world outline: HTTP " + r.status);
+  const w = await r.json();
+  // Delta-encoded [lng, lat] pairs in 1/scale degrees; keep each line's bounding box.
+  const decode = (ls) => ls.map((d) => {
+    const pts = []; let x = 0, y = 0, x0 = 180, x1 = -180, y0 = 90, y1 = -90;
+    for (let i = 0; i < d.length; i += 2) {
+      x += d[i]; y += d[i + 1];
+      const lng = x / w.scale, lat = y / w.scale;
+      pts.push([lng, lat]);
+      x0 = Math.min(x0, lng); x1 = Math.max(x1, lng); y0 = Math.min(y0, lat); y1 = Math.max(y1, lat);
+    }
+    return { pts, box: [x0, y0, x1, y1] };
+  });
+  world = { land: decode(w.land), borders: decode(w.borders) };
+  return world;
+}
+const SVG = "http://www.w3.org/2000/svg";
+function svg(tag, attrs = {}, ...kids) {
+  const e = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  for (const k of kids.flat()) if (k != null) e.append(k);
+  return e;
+}
+const EGRESS = [[1, "licence-free"], [2, "amateur"], [4, "bridge"]];
+const egressText = (b) => EGRESS.filter(([f]) => b & f).map(([, t]) => t).join(", ") || "none";
+// One colour per organisation, from its id; grey when none was checked.
+function orgColour(org) {
+  if (!org) return "#888";
+  let h = 0;
+  for (const ch of org) h = (h * 31 + ch.charCodeAt(0)) % 360;
+  return "hsl(" + h + " 70% 45%)";
+}
+function gatewayMap(map) {
+  const gws = map.gateways || [];
+  const intro = el("p", { class: "muted" },
+    (map.source === "catalog"
+      ? "From this gateway's backbone catalog. Colours are organisations whose gateway credential this gateway checked; grey has none. "
+      : "Learned from neighbours on local links (LAN, Wi-Fi, BLE), never over long-range radio. Each record is signed by its gateway, but credentials are checked only on gateways, so all are grey here. ") +
+    "Small hexagons are where each gateway is, to about 17 km; large ones are the regions it says it serves. That is a claim, not measured radio coverage.");
+  if (!gws.length) return el("div", {}, intro, el("p", { class: "muted" }, map.source === "catalog"
+    ? "The catalog is empty: no other gateway is connected yet."
+    : "No gateways known yet. They appear once a neighbour on a local link has the map, or this node is near a gateway."));
+  const out = map.outlines || {};
+  const lat0 = gws.reduce((a, g) => a + g.center[0], 0) / gws.length;
+  const k = Math.cos(lat0 * Math.PI / 180);
+  const P = ([lat, lng]) => [lng * k, -lat];
+  // Fit every outline, with a margin; at least ~3 degrees across.
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const g of gws) for (const c of [g.home_outline, ...g.regions]) for (const p of out[c] || []) {
+    const [x, y] = P(p); x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+  }
+  const pad = Math.max(1.5, (x1 - x0) * 0.25, (y1 - y0) * 0.25);
+  const fit = [x0 - pad, y0 - pad, x1 - x0 + 2 * pad, y1 - y0 + 2 * pad];
+  let vb = fit.slice();
+  const pts = (ps) => ps.map((p) => P(p).map((n) => n.toFixed(4)).join(",")).join(" ");
+  const sw = () => (vb[2] / 600).toFixed(5);
+  const base = svg("g");
+  const drawBase = () => {
+    base.replaceChildren();
+    if (!world) return;
+    const vx0 = vb[0] / k, vx1 = (vb[0] + vb[2]) / k, vy0 = -(vb[1] + vb[3]), vy1 = -vb[1];
+    const seen = (b) => b[2] >= vx0 && b[0] <= vx1 && b[3] >= vy0 && b[1] <= vy1;
+    const path = (ls, close) => ls.filter((l) => seen(l.box)).map((l) =>
+      "M" + l.pts.map(([lng, lat]) => (lng * k).toFixed(3) + "," + (-lat).toFixed(3)).join("L") + (close ? "Z" : "")).join("");
+    base.append(svg("path", { d: path(world.land, true), fill: "#8882", stroke: "#8888", "stroke-width": sw() }),
+      svg("path", { d: path(world.borders, false), fill: "none", stroke: "#888a", "stroke-width": sw(), "stroke-dasharray": (vb[2] / 150).toFixed(4) }));
+  };
+  const layer = svg("g");
+  const regionsDrawn = new Set();
+  for (const g of gws) {
+    const col = orgColour(g.org);
+    for (const r of g.regions) {
+      const key = r + "|" + (g.org || "");
+      if (regionsDrawn.has(key)) continue;
+      regionsDrawn.add(key);
+      layer.append(svg("polygon", { points: pts(out[r] || []), fill: col, "fill-opacity": "0.12", stroke: col, "stroke-opacity": "0.6", class: "gw-line" }));
+    }
+  }
+  for (const g of gws) {
+    const col = orgColour(g.org);
+    const name = nodeNames[g.node_id];
+    const tip = (name ? name + " " : "") + shortId(g.node_id) + (g.me ? " (this gateway)" : "") +
+      "\nRadio out: " + egressText(g.egress) + "\nOrganisation: " + (g.org || (map.source === "catalog" ? "none checked" : "not checked here")) +
+      "\nServes " + g.regions.length + " region" + (g.regions.length === 1 ? "" : "s") + "\nRecord expires in " + g.expires_in_min + " min";
+    layer.append(svg("polygon", { points: pts(out[g.home_outline] || []), fill: col, "fill-opacity": g.me ? "0.9" : "0.6", stroke: g.me ? "currentColor" : col, class: "gw-line" },
+      svg("title", {}, tip)));
+  }
+  const map_ = svg("svg", { viewBox: vb.join(" "), role: "img", "aria-label": "Map of " + gws.length + " gateways and their regions",
+    style: "width: 100%; max-width: 48rem; height: 28rem; border: 1px solid var(--b); border-radius: 8px; touch-action: none; cursor: grab" }, base, layer);
+  const apply = () => {
+    map_.setAttribute("viewBox", vb.join(" "));
+    for (const e of layer.querySelectorAll(".gw-line")) e.setAttribute("stroke-width", sw());
+    drawBase();
+  };
+  map_.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const r = map_.getBoundingClientRect();
+    const fx = (e.clientX - r.left) / r.width, fy = (e.clientY - r.top) / r.height;
+    const z = e.deltaY > 0 ? 1.25 : 0.8;
+    const w = Math.min(Math.max(vb[2] * z, 0.2), 400), h = vb[3] * (w / vb[2]);
+    vb = [vb[0] + (vb[2] - w) * fx, vb[1] + (vb[3] - h) * fy, w, h];
+    apply();
+  }, { passive: false });
+  let drag = null;
+  map_.addEventListener("pointerdown", (e) => { drag = [e.clientX, e.clientY, vb[0], vb[1]]; map_.setPointerCapture(e.pointerId); });
+  map_.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const r = map_.getBoundingClientRect();
+    const s = Math.max(vb[2] / r.width, vb[3] / r.height);
+    vb = [drag[2] - (e.clientX - drag[0]) * s, drag[3] - (e.clientY - drag[1]) * s, vb[2], vb[3]];
+    map_.setAttribute("viewBox", vb.join(" "));
+  });
+  map_.addEventListener("pointerup", () => { if (drag) { drag = null; drawBase(); } });
+  apply();
+  loadWorld().then(drawBase).catch((e) => console.warn(e));
+  const rows = gws.slice().sort((a, b) => (b.me - a.me) || a.node_id.localeCompare(b.node_id)).map((g) => [
+    el("span", {}, el("span", { style: "color: " + orgColour(g.org) }, "\u2b22 "), nodeRef(g.node_id), g.me ? " (this gateway)" : ""),
+    egressText(g.egress), g.regions.length, g.org ? el("code", {}, g.org) : el("span", { class: "muted" }, map.source === "catalog" ? "none" : "not checked here"),
+    g.expires_in_min + " min"]);
+  return el("div", {}, intro, map_,
+    el("div", {}, el("button", { class: "act", on: { click: () => { vb = fit.slice(); apply(); } } }, "Fit gateways"),
+      el("span", { class: "muted" }, " Scroll to zoom, drag to move. Hover a small hexagon for details.")),
+    table(["Gateway", "Radio out", "Regions", "Organisation", "Record expires in"], rows));
+}
 let refreshTimer = null;
 let toastTimer;
 function toast(m, kind) {
@@ -617,6 +750,7 @@ const views = {
       ["Operator", s.attended ? "attended" : "unattended"],
     ].concat(r && r.gateways ? [["Internet gateways", gatewaySummary(r)]] : [])));
     if (r) v.append(el("h3", {}, "Nodes in contact"), neighbours(r));
+    if (r && r.backbone && r.backbone.map) v.append(el("h3", {}, "Gateway map"), gatewayMap(r.backbone.map));
     if (r && r.backbone && r.backbone.driver) v.append(thisGateway(s, r));
     else if (s.gateway) v.append(el("p", { class: "muted" }, "Designated a gateway, but no backbone driver is running: add one on the Drivers page to connect to other gateways. Node key ", el("code", {}, s.node_key), "."));
   },

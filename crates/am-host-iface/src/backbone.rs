@@ -1669,6 +1669,8 @@ fn share(
                 .map(|c| format!("{:x}", c.to_u64()))
                 .collect(),
             reach: e.record.reach.0,
+            egress: e.record.egress.0,
+            org: e.org.map(|o| hex(&o)),
             credentialed: e.org.is_some(),
             connected: e.record.key == st.me || st.bb.connected(&e.record.key),
             expires_in_min: i64::from(e.record.expires) - i64::from(now),
@@ -1681,6 +1683,14 @@ fn share(
     g.detail = serving.err().unwrap_or_default();
     g.reach = st.checked.as_ref().map(|c| c.reach.0);
     g.catalog = catalog;
+    g.records = st
+        .catalog
+        .iter()
+        .map(|e| am_host::gateway::SharedRecord {
+            bytes: e.record.encode(),
+            org: e.org,
+        })
+        .collect();
     g.exits = exits;
 }
 

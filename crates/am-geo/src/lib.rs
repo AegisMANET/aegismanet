@@ -156,6 +156,17 @@ impl Cell {
         (p.lat(), p.lng())
     }
 
+    /// The outline in degrees, `(lat, lng)` per corner, in order (six corners, five for
+    /// a pentagon, a few more where the edge crosses an icosahedron face).
+    #[must_use]
+    pub fn boundary(self) -> Vec<(f64, f64)> {
+        self.0
+            .boundary()
+            .iter()
+            .map(|p| (p.lat(), p.lng()))
+            .collect()
+    }
+
     /// Whether the cell is one of the twelve pentagons of its resolution (five
     /// neighbours instead of six; almost all lie at sea).
     #[must_use]
@@ -233,6 +244,18 @@ mod tests {
 
     // Valencia, Spain.
     const VLC: (f64, f64) = (39.4699, -0.3763);
+
+    #[test]
+    fn boundary_surrounds_the_centre() {
+        let c = Cell::from_lat_lng(VLC.0, VLC.1, Cell::REGION_RES).unwrap();
+        let b = c.boundary();
+        assert_eq!(b.len(), 6);
+        let (lat, lng) = c.center();
+        // Every corner is within one cell width (~120 km, about 1.5 degrees) of the centre.
+        assert!(b
+            .iter()
+            .all(|&(a, o)| (a - lat).abs() < 1.5 && (o - lng).abs() < 2.0));
+    }
 
     #[test]
     fn round_trips() {

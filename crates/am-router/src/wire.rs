@@ -14,6 +14,8 @@
 //! | `Ack` | bundle id and what the receiver did with it |
 //! | `Frag` | message number, index, count, piece |
 //! | `Name` | public key (32), name length (1), name (UTF-8), Ed25519 signature (64): the sender's display name |
+//! | `Beacon` | a gateway's signed backbone beacon (`am_catalog::beacon`), opaque |
+//! | `Gateway` | one gateway's signed catalog record (`am_catalog::Record`), opaque: for the gateway map, on local links only |
 //!
 //! This is the router's own framing until `am-wire` defines the mesh-wide bundle
 //! format; the version byte lets the two coexist.
@@ -53,6 +55,10 @@ const K_ACK: u8 = 4;
 const K_FRAG: u8 = 5;
 const K_NAME: u8 = 6;
 const K_BEACON: u8 = 7;
+const K_GATEWAY: u8 = 8;
+/// Longest gateway record carried, in bytes (a record with a full credential chain is
+/// under 3 KB).
+pub const GATEWAY_MAX_BYTES: usize = 4096;
 /// Longest backbone beacon carried, in bytes.
 pub const BEACON_MAX_BYTES: usize = 320;
 
@@ -117,6 +123,9 @@ pub enum Body {
     /// A gateway's backbone beacon (`am_catalog::beacon`), from the gateway itself or
     /// carried by the sender. Opaque here; gateways verify it.
     Beacon(Vec<u8>),
+    /// One gateway's signed catalog record (`am_catalog::Record`), handed on over local
+    /// links for the gateway map. Opaque here; the router verifies it.
+    Gateway(Vec<u8>),
 }
 
 /// What a receiver did with a bundle.
@@ -523,6 +532,7 @@ impl Frame {
             Body::Frag { .. } => K_FRAG,
             Body::Name(_) => K_NAME,
             Body::Beacon(_) => K_BEACON,
+            Body::Gateway(_) => K_GATEWAY,
         });
         w.extend_from_slice(&self.from);
         w.extend_from_slice(&self.to);
@@ -588,6 +598,7 @@ impl Frame {
                 w.extend_from_slice(&n.sig);
             }
             Body::Beacon(b) => w.extend_from_slice(&b[..b.len().min(BEACON_MAX_BYTES)]),
+            Body::Gateway(b) => w.extend_from_slice(&b[..b.len().min(GATEWAY_MAX_BYTES)]),
         }
         w
     }
@@ -691,6 +702,14 @@ impl Frame {
                 let b = r.0.to_vec();
                 r.0 = &[];
                 Body::Beacon(b)
+            }
+            K_GATEWAY => {
+                if r.0.is_empty() || r.0.len() > GATEWAY_MAX_BYTES {
+                    return None;
+                }
+                let b = r.0.to_vec();
+                r.0 = &[];
+                Body::Gateway(b)
             }
             _ => return None,
         };
@@ -939,6 +958,22 @@ mod tests {
         let mut empty = e[..HEADER].to_vec();
         assert_eq!(Frame::decode(&empty), None);
         empty.extend_from_slice(&[0; BEACON_MAX_BYTES + 1]);
+        assert_eq!(Frame::decode(&empty), None);
+    }
+
+    #[test]
+    fn gateway_round_trip() {
+        let f = Frame {
+            from: [1; 16],
+            to: [2; 16],
+            body: Body::Gateway(vec![9; 400]),
+        };
+        let e = f.encode();
+        assert_eq!(e.len(), HEADER + 400);
+        assert_eq!(Frame::decode(&e), Some(f));
+        let mut empty = e[..HEADER].to_vec();
+        assert_eq!(Frame::decode(&empty), None);
+        empty.extend_from_slice(&[0; GATEWAY_MAX_BYTES + 1]);
         assert_eq!(Frame::decode(&empty), None);
     }
 
