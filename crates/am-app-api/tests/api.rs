@@ -1092,3 +1092,57 @@ async fn an_archive_that_needs_its_card_says_so() {
         200
     );
 }
+
+#[tokio::test]
+async fn forms_are_listed_and_sent_as_typed_messages() {
+    let t = start().await;
+    let p = t.port;
+    let h = format!("127.0.0.1:{p}");
+    let (c, body) = req(p, "GET", "/api/v1/forms", &h, Some(&t.user), None).await;
+    assert_eq!(c, 200, "{body}");
+    assert!(
+        body.contains(r#""kind":"ics213""#) && body.contains(r#""kind":"welfare""#),
+        "{body}"
+    );
+    assert!(body.contains(r#""choices":["safe","injured""#), "{body}");
+
+    let welfare = r#"{"class":"reunification","destination":{"kind":"channel","name":"v"},"body":"",
+        "form":{"kind":"welfare","fields":{"name":"Ana Garcia","status":"Safe","time":"now","with":2,"location":""}}}"#;
+    let (c, body) = req(
+        p,
+        "POST",
+        "/api/v1/messages",
+        &h,
+        Some(&t.user),
+        Some(welfare),
+    )
+    .await;
+    assert_eq!(c, 200, "{body}");
+    assert!(body.contains("text/vnd.aegis.form"), "{body}");
+    assert!(
+        body.contains(r#"WELFARE REPORT\nName: Ana Garcia\nStatus: safe\n"#),
+        "{body}"
+    );
+
+    let missing = r#"{"class":"reunification","destination":{"kind":"channel","name":"v"},"body":"",
+        "form":{"kind":"welfare","fields":{"name":"Ana"}}}"#;
+    let (c, body) = req(
+        p,
+        "POST",
+        "/api/v1/messages",
+        &h,
+        Some(&t.user),
+        Some(missing),
+    )
+    .await;
+    assert_eq!(c, 422, "{body}");
+    assert!(body.contains("status"), "{body}");
+    let bad = r#"{"class":"chat","destination":{"kind":"channel","name":"v"},"body":"",
+        "form":{"kind":"welfare","fields":{"status":"fine"}}}"#;
+    assert_eq!(
+        req(p, "POST", "/api/v1/messages", &h, Some(&t.user), Some(bad))
+            .await
+            .0,
+        400
+    );
+}

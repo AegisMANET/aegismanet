@@ -157,6 +157,7 @@ pub fn router(st: AppState) -> Router {
         .route("/whoami", get(h::whoami))
         .route("/messages", get(h::list_messages).post(h::submit))
         .route("/messages/{id}", get(h::get_message))
+        .route("/forms", get(h::forms))
         .route(
             "/messages/{id}/cancel",
             axum::routing::post(h::cancel_message),

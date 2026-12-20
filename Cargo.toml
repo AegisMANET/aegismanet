@@ -46,6 +46,7 @@ am-types = { path = "crates/am-types", version = "0.1.0" }
 am-wire = { path = "crates/am-wire", version = "0.1.0" }
 am-crypto = { path = "crates/am-crypto", version = "0.1.0", default-features = false }
 am-identity = { path = "crates/am-identity", version = "0.1.0" }
+am-forms = { path = "crates/am-forms", version = "0.1.0" }
 am-geo = { path = "crates/am-geo", version = "0.1.0" }
 am-trust = { path = "crates/am-trust", version = "0.1.0" }
 am-catalog = { path = "crates/am-catalog", version = "0.1.0" }

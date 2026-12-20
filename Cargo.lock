@@ -50,6 +50,7 @@ dependencies = [
 name = "am-app-api"
 version = "0.1.0"
 dependencies = [
+ "am-forms",
  "am-host",
  "axum",
  "base64 0.23.1",
@@ -156,6 +157,7 @@ name = "am-host"
 version = "0.1.0"
 dependencies = [
  "am-crypto",
+ "am-forms",
  "am-geo",
  "am-identity",
  "am-trust",
