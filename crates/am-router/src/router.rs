@@ -302,6 +302,8 @@ struct LinkInfo {
     air_free_ms: u64,
     /// The link's transmit queue, as the host last reported it.
     queue: am_host::txq::QueueView,
+    /// Duty-cycle limit in force, permille (1000: none).
+    duty_permille: u16,
 }
 
 /// Most short ids remembered per link.
@@ -431,6 +433,11 @@ struct Flight {
     wire: Box<WireBundle>,
     /// Its estimated airtime, ms (0 off radio).
     air_ms: u64,
+    /// When the current copy was queued, and whether it has left the link's queue. A
+    /// copy still queued (waiting behind more urgent frames, or for duty-cycle budget)
+    /// does not time out, for up to [`UNSENT_MAX_MS`].
+    queued_ms: u64,
+    sent: bool,
     admit: Box<MessageRecord>,
 }
 
@@ -463,6 +470,9 @@ struct Contact {
     last_heard_ms: u64,
     flight: Option<Flight>,
     paused_until: u64,
+    /// Until then only SOS bundles are offered: an ordinary one was taken back for
+    /// want of duty-cycle budget (issue 62).
+    sos_only_until: u64,
     sent: u64,
     received: u64,
     retries: u64,
@@ -530,6 +540,8 @@ struct Counters {
     bundles_held_back: u64,
     /// Of those, bundles the destination's summary later listed: delivered.
     delivered_by_summary: u64,
+    /// Flights taken back because their bundle was waiting for duty-cycle budget.
+    held_for_airtime: u64,
     /// Bundles a peer refused (rejected, expired, invalid), not offered to it again
     /// during that contact.
     bundles_refused_by_peer: u64,
@@ -1270,8 +1282,10 @@ impl Router {
             shorts: BTreeMap::new(),
             air_free_ms: 0,
             queue: l.queue,
+            duty_permille: 1000,
         });
         info.queue = l.queue;
+        info.duty_permille = l.envelope.duty_cycle_cap_permille.clamp(1, 1000);
         info.learn_short(self.me, 0);
         info.frequency_hz = single_frequency(&l.caps);
         let idle = crate::slots::idle_ms(l.caps.mtu, bitrate(&l.caps));
@@ -1458,7 +1472,7 @@ impl Router {
         let lp = LinkProfile {
             carrier,
             bitrate_bps: self.links.get(link).map_or(0, |l| l.bitrate_bps),
-            duty_cycle_permille: 1000,
+            duty_cycle_permille: self.links.get(link).map_or(1000, |l| l.duty_permille),
         };
         let hello = match self.engine.contact_up(peer, lp, ts(now)) {
             Ok(h) => h,
@@ -1477,6 +1491,7 @@ impl Router {
             last_heard_ms: now,
             flight: None,
             paused_until: 0,
+            sos_only_until: 0,
             sent: 0,
             received: 0,
             retries: 0,
@@ -1511,7 +1526,7 @@ impl Router {
         let lp = LinkProfile {
             carrier,
             bitrate_bps: self.links.get(link).map_or(0, |l| l.bitrate_bps),
-            duty_cycle_permille: 1000,
+            duty_cycle_permille: self.links.get(link).map_or(1000, |l| l.duty_permille),
         };
         if let Err(e) = self.engine.contact_up(peer, lp, ts(now)) {
             tracing::warn!(peer = %hex(peer), error = ?e, "cannot open leaf contact");
@@ -1545,6 +1560,7 @@ impl Router {
                 last_heard_ms: now,
                 flight: None,
                 paused_until: 0,
+                sos_only_until: 0,
                 sent: 0,
                 received: 0,
                 retries: 0,
@@ -2468,7 +2484,23 @@ impl Router {
                 self.close_contact(key, now);
                 continue;
             }
-            if c.flight.as_ref().is_some_and(|f| now > f.deadline_ms) {
+            if c.flight.as_ref().is_some_and(|f| {
+                !f.sent
+                    && f.wire.tier != Priority::Sos as u8
+                    && self
+                        .links
+                        .get(&c.link)
+                        .is_some_and(|l| l.queue.budget_frees_ms.is_some())
+            }) {
+                // Waiting in the queue for duty-cycle budget: take it back without
+                // counting a failure, so an SOS for this neighbour is not stuck behind
+                // it; it is offered again when there is budget (issue 62).
+                self.hold_for_airtime(key, now, out);
+                continue;
+            }
+            if c.flight.as_ref().is_some_and(|f| {
+                now > f.deadline_ms && (f.sent || now > f.queued_ms + UNSENT_MAX_MS)
+            }) {
                 self.flight_timed_out(key, now, out);
             }
             let Some(c) = self.contacts.get(&key) else {
@@ -2875,7 +2907,31 @@ impl Router {
         let off_air = now + frame + f.air_ms;
         let ack = 2 * frame + airtime_ms(ACK_AIR_BYTES as usize, bitrate);
         let allowance = f.air_ms.max(2_000) << u32::from(f.sends.saturating_sub(1)).min(4);
+        f.sent = true;
         f.deadline_ms = f.deadline_ms.max(off_air + ack + allowance);
+    }
+
+    /// Take back a flight whose bundle is still waiting in the link's queue for
+    /// duty-cycle budget. Not a failure: the engine offers the bundle again later.
+    fn hold_for_airtime(&mut self, key: (NodeId, CarrierClass), now: u64, out: &mut Vec<Action>) {
+        let frees = self
+            .contacts
+            .get(&key)
+            .and_then(|c| self.links.get(&c.link))
+            .and_then(|l| l.queue.budget_frees_ms);
+        let Some(c) = self.contacts.get_mut(&key) else {
+            return;
+        };
+        let Some(f) = c.flight.take() else {
+            return;
+        };
+        c.sos_only_until = frees.unwrap_or(now + 60_000).max(now + 10_000);
+        out.push(Action::Withdraw {
+            link: c.link.clone(),
+            key: bundle_tx_key(key.0 .0, &f.wire),
+        });
+        self.stats.held_for_airtime += 1;
+        self.engine.tx_done(key.0, key.1, false, ts(now));
     }
 
     /// No ack before the deadline: send the bundle again in the same flight, or give
@@ -2908,6 +2964,8 @@ impl Router {
                 fl.sends += 1;
                 fl.deadline_ms = deadline_ms;
                 fl.air_ms = air_ms;
+                fl.queued_ms = now;
+                fl.sent = false;
             }
             return;
         }
@@ -2962,7 +3020,11 @@ impl Router {
             };
             // A link whose queue is backed up takes only SOS bundles until it drains
             // (issue 63): anything else would wait longer than its ack time-out.
-            let tier = if paused || backed_up(&l.queue) {
+            let tier = if paused
+                || now < c.sos_only_until
+                || backed_up(&l.queue)
+                || !bulk_room(&l.queue, l.mtu, l.bitrate_bps)
+            {
                 Priority::Sos
             } else {
                 Priority::Civilian
@@ -3012,6 +3074,8 @@ impl Router {
                         delivery: offer.delivery,
                         wire,
                         air_ms: self.last_air_ms,
+                        queued_ms: now,
+                        sent: false,
                         admit: Box::new(admit),
                     });
                 }
@@ -3250,6 +3314,8 @@ impl Forwarder for Router {
                     "transmit": l.may_transmit,
                     "carries_names": l.names && !l.leaf,
                     "peers": l.peers.keys().map(|p| hex(*p)).collect::<Vec<_>>(),
+                    // The host's transmit queue and duty-cycle meter (issues 62, 63).
+                    "queue": ctx.links.iter().find(|v| &v.id == id).map(|v| v.queue),
                 })
             })
             .collect();
@@ -3391,14 +3457,31 @@ fn tx_class_key(to: [u8; 16], body: &Body) -> (TxClass, Option<u64>) {
     }
 }
 
+/// Longest a bundle may wait in the link's queue before its flight can time out
+/// anyway (a link that never reports it sent), ms.
+const UNSENT_MAX_MS: u64 = 10 * 60 * 1000;
+
 /// Queued airtime past which a link takes only SOS bundles, ms.
 const BACKED_UP_AIR_MS: u64 = 10_000;
 /// Queued units past which a link without a known bit rate takes only SOS bundles.
 const BACKED_UP_UNITS: usize = 256;
 
 /// Whether a link's transmit queue is too long to offer it more ordinary bundles.
+/// Whether a duty-cycle-limited link has budget left for another ordinary frame of up
+/// to `mtu` bytes (issue 62). Bulk may use 80 % of the budget, leaving the rest for
+/// acks and SOS traffic.
+fn bulk_room(q: &am_host::txq::QueueView, mtu: usize, bitrate_bps: u32) -> bool {
+    if q.air_budget_ms == 0 {
+        return true;
+    }
+    let frame =
+        am_host::txq::metered_air_ms(Some(u64::from(bitrate_bps)).filter(|b| *b > 0), mtu, 1);
+    q.air_used_ms + q.air_ms + frame <= q.air_budget_ms * 8 / 10
+}
+
+/// Also when frames are waiting for duty-cycle budget (issue 62).
 const fn backed_up(q: &am_host::txq::QueueView) -> bool {
-    q.air_ms > BACKED_UP_AIR_MS || q.units > BACKED_UP_UNITS
+    q.air_ms > BACKED_UP_AIR_MS || q.units > BACKED_UP_UNITS || q.budget_frees_ms.is_some()
 }
 
 /// The transmit-queue key of bundle `b` sent to `to`.

@@ -89,6 +89,11 @@ pub struct KissConfig {
     /// policy once regional tables exist).
     #[serde(default)]
     pub frequency_hz: Option<u64>,
+    /// The most of any hour this station may transmit, in permille, where the operator
+    /// knows a limit for the band. On a licence-free link in 863-870 MHz the band's own
+    /// limit applies anyway; this can only tighten it.
+    #[serde(default)]
+    pub duty_cycle_permille: Option<u16>,
     /// Rig control: read the radio back before transmitting (see [`crate::rig`]).
     /// Needs `frequency_hz`.
     #[serde(default)]
@@ -166,6 +171,7 @@ impl KissDriver {
                 attestation: Attestation::Declared,
                 leaf: false,
                 slots: self.slot_count(),
+                duty_cycle_permille: self.cfg.duty_cycle_permille,
             },
             RadioProfile::ReferenceNode => LinkCapabilities {
                 interface: InterfaceKind::AttachedRadio,
@@ -180,6 +186,17 @@ impl KissDriver {
                 attestation: Attestation::Declared,
                 leaf: false,
                 slots: self.slot_count(),
+                // The band's limit where the frequency is known and the table covers it,
+                // tightened (never loosened) by the configuration.
+                duty_cycle_permille: match (
+                    self.cfg
+                        .frequency_hz
+                        .and_then(am_host::caps::srd_duty_cycle_permille),
+                    self.cfg.duty_cycle_permille,
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                },
             },
         }
     }

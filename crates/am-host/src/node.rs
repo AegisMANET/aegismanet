@@ -168,7 +168,7 @@ struct LinkEntry {
 impl LinkEntry {
     fn view(&self) -> LinkView {
         let mut v = self.view.clone();
-        v.queue = self.queue.lock().expect("lock").view();
+        v.queue = self.queue.lock().expect("lock").view(util::now_ms());
         v
     }
 }
@@ -204,6 +204,9 @@ struct Inner {
     /// On a gateway: registrations and identity documents that came apart.
     joiner: Mutex<crate::dirmsg::Joiner>,
     links: RwLock<BTreeMap<LinkId, LinkEntry>>,
+    /// Airtime meters of links that went down, kept so that a link that comes back
+    /// does not start with a fresh duty-cycle budget.
+    meters: Mutex<HashMap<LinkId, crate::txq::DutyMeter>>,
     drivers: Mutex<BTreeMap<String, DriverInstance>>,
     link_tx: mpsc::Sender<LinkEvent>,
     bus: broadcast::Sender<NodeEvent>,
@@ -421,6 +424,7 @@ impl Node {
                 asked: Mutex::new(HashMap::new()),
                 joiner: Mutex::new(crate::dirmsg::Joiner::default()),
                 links: RwLock::new(BTreeMap::new()),
+                meters: Mutex::new(HashMap::new()),
                 drivers: Mutex::new(BTreeMap::new()),
                 link_tx,
                 bus,
@@ -1610,6 +1614,10 @@ impl Node {
                 let Some(l) = links.get_mut(&id) else {
                     continue;
                 };
+                l.queue
+                    .lock()
+                    .expect("lock")
+                    .set_duty(env.duty_cycle_cap_permille);
                 l.view.envelope = env;
                 l.view.clone()
             };
@@ -1632,7 +1640,13 @@ impl Node {
                 if !envelope.reasons.is_empty() {
                     tracing::info!(link = %id, reasons = ?envelope.reasons, "link restricted");
                 }
-                let queue = Arc::new(Mutex::new(crate::txq::TxQueue::new(caps.bitrate_bps)));
+                let mut q = crate::txq::TxQueue::new(caps.bitrate_bps);
+                q.set_duty(envelope.duty_cycle_cap_permille);
+                // Airtime spent before the link went down still counts (issue 62).
+                if let Some(m) = self.inner.meters.lock().expect("lock").remove(&id) {
+                    q.restore_meter(m);
+                }
+                let queue = Arc::new(Mutex::new(q));
                 let view = LinkView {
                     id: id.clone(),
                     caps,
@@ -1673,6 +1687,12 @@ impl Node {
                 let gone = self.inner.links.write().expect("lock").remove(&id);
                 if let Some(l) = gone {
                     l.stop.cancel();
+                    let m = l.queue.lock().expect("lock").take_meter();
+                    self.inner
+                        .meters
+                        .lock()
+                        .expect("lock")
+                        .insert(id.clone(), m);
                     self.emit(NodeEvent::LinkDown { id: id.clone() });
                     self.run_forwarder(ForwarderInput::LinkDown(&id));
                 }
@@ -2517,14 +2537,23 @@ async fn feed(
                 Err(_) => return,
             },
         };
-        let next = queue.lock().expect("lock").pop();
+        let (next, frees) = {
+            let mut q = queue.lock().expect("lock");
+            let next = q.pop(util::now_ms());
+            (next, q.budget_frees_ms())
+        };
         match next {
             None => {
                 drop(permit);
+                // Frames waiting for duty-cycle budget (issue 62) go when it frees.
+                let wait = frees.map_or(Duration::from_secs(3600), |t| {
+                    Duration::from_millis(t.saturating_sub(util::now_ms()).max(1000))
+                });
                 tokio::select! {
                     () = stop.cancelled() => return,
                     () = tx.closed() => return,
                     () = wake.notified() => {}
+                    () = tokio::time::sleep(wait) => {}
                 }
             }
             Some(TxNext::Frame {

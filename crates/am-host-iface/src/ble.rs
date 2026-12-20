@@ -116,6 +116,7 @@ pub fn phone_link_caps(mtu: usize) -> LinkCapabilities {
         attestation: Attestation::Reported,
         leaf: true,
         slots: 0,
+        duty_cycle_permille: None,
     }
 }
 

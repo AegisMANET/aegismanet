@@ -128,6 +128,7 @@ pub fn adhoc_caps(channel: u8) -> LinkCapabilities {
         attestation: Attestation::Declared,
         leaf: false,
         slots: 0,
+        duty_cycle_permille: None,
     }
 }
 
