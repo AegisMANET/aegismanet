@@ -214,11 +214,38 @@ pub struct Submission {
     pub region: Option<String>,
 }
 
+/// Content type of a typed form (see `am-forms`): the body is the form's text
+/// rendering, which reads back into the form. Readable as it stands on every hop.
+pub const FORM_CONTENT_TYPE: &str = "text/vnd.aegis.form; charset=utf-8";
+
 fn default_content_type() -> String {
     "text/plain; charset=utf-8".into()
 }
 
 impl Submission {
+    /// A submission carrying a typed form; the body is the form's text rendering.
+    #[must_use]
+    pub fn with_form(class: MessageClass, destination: Destination, form: &am_forms::Form) -> Self {
+        Self {
+            class,
+            priority: None,
+            destination,
+            lifetime_s: None,
+            protection: Protection::Signed,
+            content_type: FORM_CONTENT_TYPE.into(),
+            body: form.to_text(),
+            region: None,
+        }
+    }
+
+    /// The typed form this message carries, if it is one and reads back.
+    #[must_use]
+    pub fn form(&self) -> Option<am_forms::Form> {
+        is_form(&self.content_type)
+            .then(|| am_forms::Form::from_text(&self.body).ok())
+            .flatten()
+    }
+
     /// Apply the class rules for a local sender: size limit, credential, tier cap, default
     /// lifetime. A local submission that breaks a rule is refused with a reason rather
     /// than silently lowered, so the user can fix it.
@@ -240,6 +267,15 @@ impl Submission {
                 self.class.name()
             )));
         }
+        if is_form(&self.content_type) {
+            let form = am_forms::Form::from_text(&self.body)
+                .map_err(|e| HostError::Refused(format!("form: {e}")))?;
+            form.complete()
+                .map_err(|e| HostError::Refused(format!("form: {e}")))?;
+            // One rendering per form, whatever the sender typed.
+            self.body = form.to_text();
+            self.content_type = FORM_CONTENT_TYPE.into();
+        }
         let wanted = self.priority.unwrap_or(self.class.default_tier());
         // Lower discriminant is more urgent, so the cap is a max().
         self.priority = Some(wanted.max(self.class.max_tier()));
@@ -247,6 +283,15 @@ impl Submission {
         self.lifetime_s = Some(lifetime.min(self.class.default_lifetime_s()));
         Ok(self)
     }
+}
+
+/// Whether a content type names a typed form (parameters ignored).
+#[must_use]
+pub fn is_form(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("text/vnd.aegis.form"))
 }
 
 /// Message identifier: 16 random bytes, shown as hex.
@@ -438,5 +483,38 @@ mod tests {
         for c in MessageClass::ALL {
             assert_eq!(MessageClass::parse(c.name()), Some(c));
         }
+    }
+
+    #[test]
+    fn forms_are_checked_and_rendered_once() {
+        let mut f = am_forms::Form::new(am_forms::FormKind::Welfare);
+        f.text("name", "Ana").unwrap();
+        f.choose("status", "safe").unwrap();
+        f.set("time", am_forms::Value::Time(1_797_690_600)).unwrap();
+        let mut s = Submission::with_form(
+            MessageClass::Reunification,
+            Destination::Channel { name: "x".into() },
+            &f,
+        );
+        s.content_type = "TEXT/vnd.aegis.form".into();
+        // Extra blank lines are tidied away.
+        s.body = s.body.replace('\n', "\n\n");
+        let n = s.normalise(&user()).unwrap();
+        assert_eq!(n.content_type, FORM_CONTENT_TYPE);
+        assert_eq!(n.body, f.to_text());
+        assert_eq!(n.form(), Some(f.clone()));
+
+        let mut incomplete = am_forms::Form::new(am_forms::FormKind::Welfare);
+        incomplete.text("name", "Ana").unwrap();
+        let s = Submission::with_form(
+            MessageClass::Reunification,
+            Destination::Channel { name: "x".into() },
+            &incomplete,
+        );
+        assert!(matches!(s.normalise(&user()), Err(HostError::Refused(m)) if m.contains("status")));
+        assert!(
+            chat("WELFARE REPORT\nName: x\n").form().is_none(),
+            "plain text is not a form"
+        );
     }
 }

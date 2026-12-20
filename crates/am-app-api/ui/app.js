@@ -341,6 +341,16 @@ $("#apply").addEventListener("click", () => applyPending(false));
 $("#apply-save").addEventListener("click", () => applyPending(true));
 $("#discard").addEventListener("click", () => show(current, true));
 $("#save-now").addEventListener("click", () => saveFile().catch(() => {}));
+$("#emergency-toggle").addEventListener("click", () => {
+  const on = !emergency;
+  if (!on && emergencyByNode && !confirm("This node is in emergency mode. Show the full screen anyway?")) return;
+  if (on) localStorage.setItem("am-emergency", "1");
+  else if (emergencyByNode) localStorage.setItem("am-emergency", "0");
+  else localStorage.removeItem("am-emergency");
+  setEmergency(on);
+  drawTabs();
+  show(on ? "messages" : me.person ? "me" : "status");
+});
 window.addEventListener("beforeunload", (e) => { if (isDirty()) { e.preventDefault(); e.returnValue = ""; } });
 
 // The host's own network hardware (GET /interfaces), shown on the Drivers page next to the
@@ -903,18 +913,56 @@ const views = {
   async messages(v) {
     const [inbox] = await Promise.all([api("GET", "/messages?view=inbox&limit=100"), loadNames()]);
     const sent = await api("GET", "/messages?view=sent&limit=100");
+    if (!formDefs) formDefs = await api("GET", "/forms").catch(() => []);
     const cls = el("select", {}, ["chat", "reunification", "status", "experiment", "sos", "triage", "bulletin", "responder-ops", "sos-ack"].map((x) => el("option", {}, x)));
     const kind = el("select", {}, ["node", "channel", "area", "role", "neighbourhood"].map((x) => el("option", {}, x)));
     const to = el("input", { placeholder: "node id / channel / H3 cell / role / hops", size: 36 });
     const body = el("textarea", { placeholder: "Message" });
-    const send = async () => {
+    const destination = () => {
       const k = kind.value, t = to.value.trim();
-      const dest = k === "node" ? { kind: k, id: t } : k === "channel" ? { kind: k, name: t } : k === "area" ? { kind: k, cell: t }
+      return k === "node" ? { kind: k, id: t } : k === "channel" ? { kind: k, name: t } : k === "area" ? { kind: k, cell: t }
         : k === "role" ? { kind: k, role: t } : { kind: k, hops: Number(t) || 1 };
-      await api("POST", "/messages", { class: cls.value, destination: dest, body: body.value });
+    };
+    const send = async () => {
+      await api("POST", "/messages", { class: cls.value, destination: destination(), body: body.value });
       body.value = ""; show("messages");
     };
-    const fmt = (m) => [new Date(m.created_ms).toLocaleString(), m.message.class, nodeRef(m.source_node), m.state.state, m.message.body];
+    // Typed forms (ICS-213, resource request, welfare): fields from the node's public tables.
+    const pickForm = el("select", {}, formDefs.map((f) => el("option", { value: f.kind }, f.title)));
+    const grid = el("div", { class: "formgrid" });
+    let inputs = {};
+    const localNow = () => { const d = new Date(); d.setSeconds(0, 0); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
+    const drawForm = () => {
+      const f = formDefs.find((x) => x.kind === pickForm.value);
+      if (!f) { grid.replaceChildren(); return; }
+      cls.value = f.class;
+      inputs = {};
+      grid.replaceChildren(...f.fields.flatMap((d) => {
+        const id = "form-" + d.name;
+        const input = d.type === "choice" ? el("select", { id }, el("option", { value: "" }, ""), d.choices.map((c) => el("option", { value: c }, c)))
+          : d.type === "time" ? el("input", { id, type: "datetime-local" })
+          : d.type === "count" ? el("input", { id, type: "number", min: "0" })
+          : d.max > 200 ? el("textarea", { id, maxlength: String(d.max) })
+          : el("input", { id, size: 40, maxlength: String(d.max) });
+        if (d.type === "time" && d.name === "time") input.value = localNow();
+        inputs[d.name] = [d, input];
+        return [el("label", { for: id }, d.label + (d.required ? " *" : "")), input];
+      }));
+    };
+    pickForm.addEventListener("change", drawForm);
+    drawForm();
+    const sendForm = async () => {
+      const fields = {};
+      for (const [name, [d, input]] of Object.entries(inputs)) {
+        const x = input.value.trim();
+        if (!x) continue;
+        fields[name] = d.type === "time" ? Math.floor(new Date(x).getTime() / 1000) : d.type === "count" ? Number(x) : x;
+      }
+      await api("POST", "/messages", { class: cls.value, destination: destination(), body: "", form: { kind: pickForm.value, fields } });
+      showOk("Form sent"); show("messages");
+    };
+    const text = (b) => el("div", { class: "pre" }, b);
+    const fmt = (m) => [new Date(m.created_ms).toLocaleString(), m.message.class, nodeRef(m.source_node), m.state.state, text(m.message.body)];
     const dest = (d) => d.kind === "node" ? nodeRef(d.id, "node ") : d.kind === "channel" ? "#" + d.name : d.kind === "role" ? "role " + d.role
       : d.kind === "area" ? "area " + d.cell : "neighbourhood (" + d.hops + " hops)";
     const pending = (m) => m.state.state === "queued" || m.state.state === "forwarded";
@@ -924,11 +972,15 @@ const views = {
           if (!confirm("Withdraw this message? Copies already delivered stay delivered.")) return;
           await api("POST", "/messages/" + m.id + "/cancel"); showOk("Cancelled; the cancel is spreading"); show("messages", true);
         } } }, "Cancel") : "";
+    const where = el("p", {}, "To ", kind, " ", to, " as ", cls);
+    const formBox = el("fieldset", {}, el("legend", {}, "Send a form"), pickForm, grid, el("button", { class: "act", on: { click: sendForm } }, "Send form"));
+    const textBox = el("fieldset", {}, el("legend", {}, "Send text"), body, el("button", { class: "act", on: { click: send } }, "Send"));
     v.replaceChildren(
-      el("fieldset", {}, el("legend", {}, "Send"), cls, " ", kind, " ", to, body, el("button", { class: "act", on: { click: send } }, "Send")),
+      where,
+      ...(emergency ? [formBox, el("details", {}, el("summary", {}, "Free text"), textBox)] : [textBox, el("details", {}, el("summary", {}, "Forms (ICS-213, resource request, welfare)"), formBox)]),
       el("h3", {}, "Inbox"), table(["When", "Class", "From", "State", "Body"], inbox.reverse().map(fmt)),
       el("h3", {}, "Sent"), table(["When", "Class", "To", "State", "Body", ""],
-        sent.reverse().map((m) => [new Date(m.created_ms).toLocaleString(), m.message.class, dest(m.message.destination), state(m), m.message.body, cancel(m)])));
+        sent.reverse().map((m) => [new Date(m.created_ms).toLocaleString(), m.message.class, dest(m.message.destination), state(m), text(m.message.body), cancel(m)])));
   },
   async router(v) {
     const draw = async () => {
@@ -1133,6 +1185,29 @@ function onAlert(a) {
   }
 }
 
+// Emergency mode: forms first and fewer tabs. On by hand (drills), or by itself while the
+// node's mode profile is an emergency one.
+let formDefs = null;
+let emergency = false;
+let emergencyByNode = false;
+function setEmergency(on) {
+  emergency = on;
+  document.body.classList.toggle("emergency", on);
+  const b = $("#emergency-toggle");
+  b.classList.toggle("on", on);
+  b.setAttribute("aria-pressed", String(on));
+  b.textContent = on ? "Emergency mode on" : "Emergency mode";
+}
+
+let radioTab = [];
+function drawTabs() {
+  const tabs = emergency
+    ? ["messages", "directory"].concat(me.person ? ["me"] : [], ["status", "router"], radioTab, ["links"], me.admin ? ["drivers", "mode", "users", "events"] : [])
+    : (me.person ? ["me"] : []).concat(["status", "router"], radioTab, ["links", "drivers", "mode", "messages", "directory"], me.admin ? ["users", "events"] : []);
+  const label = { users: "People", radio: "Radio log" };
+  $("#tabs").replaceChildren(...tabs.map((t) => el("button", { "data-v": t, on: { click: () => show(t) } }, label[t] || t[0].toUpperCase() + t.slice(1))));
+}
+
 async function start() {
   try { me = await api("GET", "/whoami"); } catch { $("#login").classList.remove("hidden"); return; }
   sessionStorage.setItem("am-token", token);
@@ -1141,12 +1216,17 @@ async function start() {
   $("#who").textContent = (me.person ? me.person.address : me.name) + (me.admin ? " (admin)" : "");
   // The radio log tab is for nodes with a radio link, or a log from one.
   const rl = await api("GET", "/radio-log?limit=0").catch(() => null);
-  const radio = rl && (rl.radio_links.length || rl.stations.length) ? ["radio"] : [];
-  const tabs = (me.person ? ["me"] : []).concat(["status", "router"], radio, ["links", "drivers", "mode", "messages", "directory"], me.admin ? ["users", "events"] : []);
-  const label = { users: "People", radio: "Radio log" };
-  $("#tabs").replaceChildren(...tabs.map((t) => el("button", { "data-v": t, on: { click: () => show(t) } }, label[t] || t[0].toUpperCase() + t.slice(1))));
-  show(me.person ? "me" : "status");
-  api("GET", "/status").then((s) => showNodeName(s.name)).catch(() => {});
+  radioTab = rl && (rl.radio_links.length || rl.stations.length) ? ["radio"] : [];
+  const st = await api("GET", "/status").catch(() => ({}));
+  emergencyByNode = st.mesh_mode === "emergency";
+  let pref = localStorage.getItem("am-emergency");
+  // "Off" only overrides the emergency it was chosen in.
+  if (pref === "0" && !emergencyByNode) { localStorage.removeItem("am-emergency"); pref = null; }
+  setEmergency(pref === null ? emergencyByNode : pref === "1");
+  $("#emergency-toggle").classList.remove("hidden");
+  drawTabs();
+  show(emergency ? "messages" : me.person ? "me" : "status");
+  if (st.name) showNodeName(st.name);
   refreshSaved();
   events().catch(() => {});
 }

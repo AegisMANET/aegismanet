@@ -36,12 +36,17 @@
   tr.removed td { text-decoration: line-through; opacity: .6; }
   code.addr { font-size: 1.15rem; user-select: all; }
   .changed { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .pre { white-space: pre-wrap; }
+  body.emergency header { border-top: 6px solid #dc2626; }
+  #emergency-toggle.on { background: #dc2626; color: #fff; border-color: #dc2626; }
+  .formgrid { display: grid; grid-template-columns: max-content 1fr; gap: .3rem .6rem; align-items: start; margin: .5rem 0; }
 </style>
 </head>
 <body>
 <header>
   <h1>AegisMANET node <span id="node-name"></span></h1>
   <span id="who" class="muted"></span>
+  <button class="act hidden" id="emergency-toggle" type="button" aria-pressed="false" title="Forms first and a simpler screen. On by itself while the node is in emergency mode.">Emergency mode</button>
   <nav id="tabs"></nav>
 </header>
 <div id="unsaved" class="hidden" role="status">

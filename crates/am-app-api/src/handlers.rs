@@ -110,6 +110,84 @@ pub struct SubmitBody {
     message: Submission,
     #[serde(default)]
     sender_name: Option<String>,
+    /// A typed form to send instead of `body`.
+    #[serde(default)]
+    form: Option<FormInput>,
+}
+
+/// A form as a client fills it in: field name to value. Text and choice fields take
+/// strings, time and count fields numbers (Unix seconds for times); a time field also
+/// takes `"now"`. Empty strings are left out.
+#[derive(Deserialize)]
+pub struct FormInput {
+    kind: String,
+    fields: std::collections::BTreeMap<String, Value>,
+}
+
+fn build_form(f: &FormInput) -> Result<am_forms::Form, ApiError> {
+    use am_forms::{FieldType, Form, FormKind, Value as V};
+    let kind = FormKind::ALL
+        .into_iter()
+        .find(|k| k.name() == f.kind)
+        .ok_or_else(|| ApiError::bad(format!("unknown form {:?}", f.kind)))?;
+    let mut form = Form::new(kind);
+    let bad = |e: am_forms::FormError| ApiError::bad(e.to_string());
+    for (name, v) in &f.fields {
+        let def = kind
+            .field(name)
+            .ok_or_else(|| ApiError::bad(format!("no field {name:?} in this form")))?;
+        match (def.ty, v) {
+            (_, Value::Null) => {}
+            (_, Value::String(t)) if t.trim().is_empty() => {}
+            (FieldType::Text(_), Value::String(t)) => {
+                form.text(name, t).map_err(bad)?;
+            }
+            (FieldType::Choice(_), Value::String(t)) => {
+                form.choose(name, t).map_err(bad)?;
+            }
+            (FieldType::Time, Value::String(t)) if t == "now" => {
+                let now = am_host::util::now_ms() / 1000;
+                form.set(name, V::Time(now)).map_err(bad)?;
+            }
+            (FieldType::Time, Value::Number(n)) if n.as_u64().is_some() => {
+                form.set(name, V::Time(n.as_u64().unwrap_or(0)))
+                    .map_err(bad)?;
+            }
+            (FieldType::Count, Value::Number(n)) if n.as_u64().is_some() => {
+                form.set(name, V::Count(n.as_u64().unwrap_or(0)))
+                    .map_err(bad)?;
+            }
+            _ => return Err(ApiError::bad(format!("field {name}: wrong type"))),
+        }
+    }
+    Ok(form)
+}
+
+/// The forms this node can send, with their public field tables.
+pub async fn forms(State(st): State<AppState>, h: HeaderMap) -> R<Value> {
+    principal(&st, &h)?;
+    use am_forms::FieldType;
+    let forms: Vec<Value> = am_forms::FormKind::ALL
+        .into_iter()
+        .map(|k| {
+            let fields: Vec<Value> = k
+                .fields()
+                .iter()
+                .map(|d| {
+                    let (ty, max, choices) = match d.ty {
+                        FieldType::Text(m) => ("text", Some(m), None),
+                        FieldType::Time => ("time", None, None),
+                        FieldType::Count => ("count", None, None),
+                        FieldType::Choice(c) => ("choice", None, Some(c)),
+                    };
+                    json!({"name": d.name, "label": d.label, "type": ty, "required": d.required,
+                           "max": max, "choices": choices})
+                })
+                .collect();
+            json!({"kind": k.name(), "title": k.title(), "class": k.class(), "fields": fields})
+        })
+        .collect();
+    Ok(Json(json!(forms)))
 }
 
 pub async fn submit(
@@ -118,7 +196,13 @@ pub async fn submit(
     Json(b): Json<SubmitBody>,
 ) -> R<am_host::MessageRecord> {
     let p = principal(&st, &h)?;
-    Ok(Json(st.node.submit(&p, b.message, b.sender_name)?))
+    let mut message = b.message;
+    if let Some(f) = &b.form {
+        let form = build_form(f)?;
+        message.body = form.to_text();
+        message.content_type = am_host::message::FORM_CONTENT_TYPE.into();
+    }
+    Ok(Json(st.node.submit(&p, message, b.sender_name)?))
 }
 
 pub async fn get_message(
