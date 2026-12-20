@@ -48,6 +48,23 @@
 //! Faster idents cost delivery on duty-cycled radios, so there is no emergency
 //! speed-up.
 //!
+//! ## Gateway map
+//!
+//! Every backbone gateway holds the whole gateway catalog: each gateway's signed record
+//! with its home cell (H3 resolution 5, about 17 km across) and the regions it serves
+//! (resolution 3, about 120 km). The router keeps those records for the gateway map on
+//! the status page. A gateway takes them from its backbone driver, which has checked
+//! their credentials. Other nodes learn them from neighbours, one [`Body::Gateway`]
+//! frame per record, but only on the links that carry node names (see "Node names"),
+//! never on leaf links or the backbone itself: a map costs no long-range airtime. A
+//! node checks each record's signature, its dates and the shape of its claims (served
+//! regions next to its home), keeps the newest record of each gateway, at most
+//! [`GATEWAY_MAP_KEPT`], and hands a new one on at once to its other neighbours on such
+//! links. A gateway's record goes to the same neighbour at most every
+//! [`GATEWAY_MAP_RESEND_MS`] (gateways publish a new one every 10 minutes, valid for
+//! 30), except the first one it hears of. The map shows what gateways claim; only a
+//! gateway's own map says whose credential checked.
+//!
 //! ## Backbone beacons
 //!
 //! The radio mesh carries news of backbone splits across cuts in the internet (see
@@ -144,6 +161,12 @@ pub const BEACONS_PER_MEETING: usize = 2;
 pub const BEACON_RESEND_MS: u64 = 30 * 60_000;
 /// ...and at most this often otherwise.
 pub const BEACON_CALM_RESEND_MS: u64 = 3 * 3_600_000;
+/// Most gateways on the gateway map (see "Gateway map" above).
+pub const GATEWAY_MAP_KEPT: usize = 1024;
+/// A gateway's record goes to the same neighbour at most this often.
+pub const GATEWAY_MAP_RESEND_MS: u64 = 20 * 60_000;
+/// How far ahead of this node's clock a record's issue time may be (minutes).
+const GATEWAY_MAP_SKEW_MIN: u32 = 10;
 /// Beacons waiting for this node's backbone driver, at most.
 const BEACONS_FOR_DRIVER: usize = 64;
 const FRAG_TTL_MS: u64 = 30_000;
@@ -376,6 +399,15 @@ pub struct Router {
     beacons_for_driver: Vec<Vec<u8>>,
     /// The view tags each neighbour's last hello listed.
     peer_views: HashMap<NodeId, Vec<ViewTag>>,
+    /// Gateway records for the gateway map, by gateway key.
+    map: BTreeMap<[u8; 32], MapEntry>,
+    /// The backbone driver's records as last taken, to notice changes.
+    map_from_driver: Vec<am_host::gateway::SharedRecord>,
+    /// This node runs a backbone driver: its map is the driver's catalog.
+    map_is_catalog: bool,
+    /// The record sequence of each gateway last sent to, or received from, each
+    /// neighbour, and when.
+    map_sent: HashMap<(NodeId, [u8; 32]), (u64, u64)>,
     stats: Counters,
     /// Time of the input being handled, for frame bookkeeping.
     now_ms: u64,
@@ -663,6 +695,10 @@ impl Router {
             beacon_sent: HashMap::new(),
             beacons_for_driver: Vec::new(),
             peer_views: HashMap::new(),
+            map: BTreeMap::new(),
+            map_from_driver: Vec::new(),
+            map_is_catalog: false,
+            map_sent: HashMap::new(),
             stats: Counters::default(),
             now_ms: 0,
             frag_msg: 0,
@@ -940,6 +976,29 @@ impl Router {
                 g.beacons_in.extend(self.beacons_for_driver.drain(..n));
             }
             self.beacons_for_driver.clear();
+            if g.driver != self.map_is_catalog {
+                self.map_is_catalog = g.driver;
+                self.map.clear();
+                self.map_from_driver.clear();
+            }
+            if g.driver && g.records != self.map_from_driver {
+                self.map_from_driver.clone_from(&g.records);
+                self.map = self
+                    .map_from_driver
+                    .iter()
+                    .filter_map(|r| {
+                        let record = am_catalog::Record::decode(&r.bytes).ok()?;
+                        Some((
+                            record.key,
+                            MapEntry {
+                                record,
+                                bytes: r.bytes.clone(),
+                                org: r.org,
+                            },
+                        ))
+                    })
+                    .collect();
+            }
             let exits = if serving {
                 g.exits
                     .iter()
@@ -1344,6 +1403,7 @@ impl Router {
             Body::Hello(h) => self.on_hello(peer, carrier, link, h, now, out),
             Body::Name(n) => self.on_name(peer, &n, now),
             Body::Beacon(b) => self.on_beacon(peer, &b, now, out),
+            Body::Gateway(b) => self.on_gateway_record(peer, b, now, out),
             Body::Bundle(b) => self.on_bundle(peer, carrier, link, *b, now, out),
             Body::Ack { src, seq, status } => {
                 self.on_ack(
@@ -1407,6 +1467,7 @@ impl Router {
             self.peer_views.insert(peer, wh.views.clone());
         }
         self.hand_beacons(peer, link, now, out);
+        self.hand_map(peer, link, now, out);
         let key = (peer, carrier);
         let reopen = match self.contacts.get(&key) {
             None => true,
@@ -1889,6 +1950,12 @@ impl Router {
         }
         if now.saturating_sub(self.last_gc_ms) >= GC_MS {
             self.last_gc_ms = now;
+            let min = minute(now);
+            self.map.retain(|_, e| e.record.expires > min);
+            let map = &self.map;
+            self.map_sent.retain(|(_, k), (_, t)| {
+                map.contains_key(k) && now.saturating_sub(*t) < 2 * GATEWAY_MAP_RESEND_MS
+            });
             let gone: Vec<_> = self
                 .held
                 .keys()
@@ -2011,6 +2078,141 @@ impl Router {
                 self.hand_beacons(peer, &link, now, out);
             }
         }
+    }
+
+    /// Hand `peer` the gateway records it has not had lately, if `link` carries the
+    /// gateway map (see "Gateway map").
+    fn hand_map(&mut self, peer: NodeId, link: &LinkId, now: u64, out: &mut Vec<Action>) {
+        if !self
+            .links
+            .get(link)
+            .is_some_and(|l| l.names && !l.leaf && l.interface != InterfaceKind::Backbone)
+        {
+            return;
+        }
+        let min = minute(now);
+        let give: Vec<([u8; 32], u64, Vec<u8>)> = self
+            .map
+            .iter()
+            .filter(|(k, e)| e.record.expires > min && k[..16] != peer.0)
+            .filter(|(k, e)| {
+                self.map_sent.get(&(peer, **k)).is_none_or(|(seq, t)| {
+                    *seq < e.record.seq && now.saturating_sub(*t) >= GATEWAY_MAP_RESEND_MS
+                })
+            })
+            .map(|(k, e)| (*k, e.record.seq, e.bytes.clone()))
+            .collect();
+        for (k, seq, b) in give {
+            if self.send(link, peer.0, Body::Gateway(b), None, out) {
+                self.map_sent.insert((peer, k), (seq, now));
+            }
+        }
+    }
+
+    /// A gateway record from a neighbour: check it, keep it if it is the newest of that
+    /// gateway, and hand it on at once to the neighbours on map links.
+    fn on_gateway_record(&mut self, from: NodeId, b: Vec<u8>, now: u64, out: &mut Vec<Action>) {
+        if self.map_is_catalog {
+            // A gateway's map is its backbone catalog, whose credentials it checked.
+            return;
+        }
+        let Ok(record) = am_catalog::Record::decode(&b) else {
+            return;
+        };
+        let min = minute(now);
+        if !map_record_ok(&record, min) {
+            return;
+        }
+        let key = record.key;
+        let seq = record.seq;
+        // `from` has this one: do not hand it back.
+        let sent = self.map_sent.entry((from, key)).or_insert((seq, now));
+        if sent.0 < seq {
+            *sent = (seq, now);
+        }
+        if self
+            .map
+            .get(&key)
+            .is_some_and(|e| e.record.expires > min && e.record.seq >= seq)
+        {
+            return;
+        }
+        if self.map.len() >= GATEWAY_MAP_KEPT && !self.map.contains_key(&key) {
+            let soonest = self
+                .map
+                .iter()
+                .min_by_key(|(_, e)| e.record.expires)
+                .map(|(k, _)| *k);
+            if let Some(k) = soonest {
+                self.map.remove(&k);
+            }
+        }
+        let first = !self.map.contains_key(&key);
+        self.map.insert(
+            key,
+            MapEntry {
+                record,
+                bytes: b,
+                org: None,
+            },
+        );
+        if first {
+            tracing::debug!(gateway = %hex(NodeId(key[..16].try_into().unwrap_or_default())), "gateway added to the map");
+        }
+        let open: Vec<(NodeId, LinkId)> = self
+            .contacts
+            .iter()
+            .filter(|((peer, _), c)| c.hello_rcvd_ms.is_some() && *peer != from)
+            .map(|((peer, _), c)| (*peer, c.link.clone()))
+            .collect();
+        for (peer, link) in open {
+            self.hand_map(peer, &link, now, out);
+        }
+    }
+
+    /// The gateway map for the status page: each gateway's home and served regions,
+    /// with region outlines (latitude, longitude) given once.
+    fn map_json(&self, now: u64) -> Value {
+        let min = minute(now);
+        let mut outlines: BTreeMap<String, Value> = BTreeMap::new();
+        let mut outline = |c: am_geo::Cell| -> String {
+            let h = format!("{:x}", c.to_u64());
+            outlines.entry(h.clone()).or_insert_with(|| {
+                json!(c
+                    .boundary()
+                    .iter()
+                    .map(|(a, o)| [round4(*a), round4(*o)])
+                    .collect::<Vec<_>>())
+            });
+            h
+        };
+        let gateways: Vec<Value> = self
+            .map
+            .values()
+            .filter(|e| e.record.expires > min)
+            .map(|e| {
+                let r = &e.record;
+                let (lat, lng) = r.home.center();
+                let id = NodeId(r.key[..16].try_into().unwrap_or_default());
+                json!({
+                    "node_id": hex(id),
+                    "me": id == self.me,
+                    "home": format!("{:x}", r.home.to_u64()),
+                    "center": [round4(lat), round4(lng)],
+                    "home_outline": outline(r.home),
+                    "regions": r.regions.iter().map(|c| outline(*c)).collect::<Vec<_>>(),
+                    "egress": r.egress.0,
+                    "reach": r.reach.0,
+                    "org": e.org.map(|o| o.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                    "expires_in_min": i64::from(r.expires) - i64::from(min),
+                })
+            })
+            .collect();
+        json!({
+            "source": if self.map_is_catalog { "catalog" } else { "neighbours" },
+            "gateways": gateways,
+            "outlines": outlines,
+        })
     }
 
     /// Remember (or forget) a neighbour by what its latest hello says about being a
@@ -2355,6 +2557,7 @@ impl Forwarder for Router {
                     "open": e.open.iter().flatten().map(|n| hex(*n)).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
                 "known_regions": self.regions.len(),
+                "map": self.map_json(now),
             })
         };
         let police = self.engine.police_stats();
@@ -2395,6 +2598,38 @@ impl Forwarder for Router {
 }
 
 /// Minutes since the epoch, as beacons count time.
+/// A gateway record on the map.
+struct MapEntry {
+    record: am_catalog::Record,
+    /// Wire form, as received or as the driver gave it.
+    bytes: Vec<u8>,
+    /// Organisation of its checked credential (on a gateway; `None` elsewhere).
+    org: Option<[u8; 4]>,
+}
+
+/// Whether a gateway record may go on the map: current, not issued in the future, a
+/// home area cell, and served regions next to the home region (the catalog's rules).
+fn map_record_ok(r: &am_catalog::Record, min: u32) -> bool {
+    use am_geo::Cell;
+    if r.expires <= min || r.issued > min.saturating_add(GATEWAY_MAP_SKEW_MIN) {
+        return false;
+    }
+    if r.home.resolution() != Cell::AREA_RES {
+        return false;
+    }
+    let Some(home) = r.home.parent(Cell::REGION_RES) else {
+        return false;
+    };
+    r.regions
+        .iter()
+        .all(|c| c.resolution() == Cell::REGION_RES && home.distance(*c).is_some_and(|d| d <= 1))
+}
+
+/// Degrees to four places (about 10 m), to keep the status JSON short.
+fn round4(x: f64) -> f64 {
+    (x * 10_000.0).round() / 10_000.0
+}
+
 fn minute(now_ms: u64) -> u32 {
     u32::try_from(now_ms / 60_000).unwrap_or(u32::MAX)
 }

@@ -32,6 +32,10 @@ pub struct GatewayView {
     pub regions: Vec<String>,
     /// Reach byte.
     pub reach: u8,
+    /// Radio egress (`am_catalog::Egress` bits: 1 licence-free, 2 amateur, 4 bridge).
+    pub egress: u8,
+    /// Organisation of its checked credential, hex, if any.
+    pub org: Option<String>,
     /// Credentialed (`gateway.operate`).
     pub credentialed: bool,
     /// Connected over the backbone now.
@@ -48,6 +52,16 @@ pub struct EndpointView {
     /// The dial-back check: `Some(true)` another gateway reached it, `Some(false)` it
     /// did not, `None` not checked (no other gateway connected yet, or a relay).
     pub answered: Option<bool>,
+}
+
+/// One signed gateway record from the catalog, for the router.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedRecord {
+    /// `am_catalog::Record` wire form.
+    pub bytes: Vec<u8>,
+    /// Organisation of its checked credential chain (`None` if it has none or it did
+    /// not verify).
+    pub org: Option<[u8; 4]>,
 }
 
 /// The shared state.
@@ -84,6 +98,11 @@ pub struct GatewayState {
     pub beacons_in: Vec<Vec<u8>>,
     /// Driver: gateways in the catalog.
     pub catalog: Vec<GatewayView>,
+    /// Driver: the catalog's signed records (`am_catalog::Record` wire form), each with
+    /// the organisation of its checked `gateway.operate` credential, if any. The router
+    /// draws the gateway map from them and hands them to neighbours on local links.
+    #[serde(skip)]
+    pub records: Vec<SharedRecord>,
     /// Driver: exits per region, from the catalog.
     pub exits: Vec<ExitView>,
 }
