@@ -617,3 +617,56 @@ async fn hellos_to_a_station_that_never_answers_back_off_and_stop() {
         n.shutdown();
     }
 }
+
+/// Issue 65: when a piece of a fragmented bundle is lost, the receiver reports the
+/// pieces it holds and only the missing one goes again. `lost` is the index of the
+/// piece lost on its first send (4: the last, which the receiver notices by the pause).
+async fn one_lost_piece_is_sent_again_alone(lost: usize) {
+    let (ns, log) = nodes(
+        2,
+        Arc::new(move |from, kind, nth, _| {
+            if from == 0 && kind == K_FRAG && nth == lost {
+                Fate::Lost
+            } else {
+                Fate::Arrives
+            }
+        }),
+    )
+    .await;
+    until("contacts", 60, || {
+        (open_contacts(&ns[0]) == 1 && open_contacts(&ns[1]) == 1).then_some(())
+    })
+    .await;
+    let rec = ns[0]
+        .submit(&Principal::user("u"), chat(&ns[1], 1000), None)
+        .unwrap();
+    until("delivered and acked", 90, || {
+        (received(&ns[1], 1000) && ns[0].message(&rec.id)?.state == Lifecycle::Delivered)
+            .then_some(())
+    })
+    .await;
+    let c = counters(&ns[0]);
+    assert_eq!(c["bundle_resends"], 0, "{c}");
+    assert_eq!(c["pieces_resent"], 1, "{c}");
+    assert_eq!(counters(&ns[1])["piece_reports_sent"], 1);
+    let pieces = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.from == 0 && e.kind == K_FRAG)
+        .count();
+    assert_eq!(pieces, 6, "five pieces and the lost one again");
+    for n in ns {
+        n.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_piece_is_sent_again_alone() {
+    one_lost_piece_is_sent_again_alone(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_last_piece_is_sent_again_alone() {
+    one_lost_piece_is_sent_again_alone(4).await;
+}
