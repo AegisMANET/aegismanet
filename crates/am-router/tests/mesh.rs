@@ -625,3 +625,12 @@ async fn the_gateway_map_crosses_local_links_only() {
         n.shutdown();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_page_gets_the_gateway_ticket() {
+    let gw = node(&[], "gateway = true").await;
+    assert_eq!(status(&gw)["backbone"]["ticket"], Value::Null);
+    gw.gateway().lock().unwrap().ticket = "aegisgw1:test".into();
+    assert_eq!(status(&gw)["backbone"]["ticket"], "aegisgw1:test");
+    gw.shutdown();
+}
