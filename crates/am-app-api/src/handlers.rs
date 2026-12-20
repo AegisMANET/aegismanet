@@ -283,6 +283,86 @@ pub async fn radio_log(State(st): State<AppState>, h: HeaderMap, Q(q): Q<LogQuer
     Ok(Json(st.node.radio_log(limit)))
 }
 
+/// The radio log's amateur contacts as an ADIF file, for the operator's logging
+/// program (see [`adif_contacts`]).
+pub async fn radio_log_adif(
+    State(st): State<AppState>,
+    h: HeaderMap,
+) -> Result<impl axum::response::IntoResponse, ApiError> {
+    principal(&st, &h)?;
+    let station = st
+        .node
+        .config()
+        .operator
+        .callsign
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| ApiError::bad("no operator callsign: amateur contacts need one"))?;
+    let log = st.node.radio_log(0);
+    let text = am_rig::adif::log(
+        "AegisMANET",
+        env!("CARGO_PKG_VERSION"),
+        &adif_contacts(&log, &station),
+    );
+    Ok((
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"aegismanet.adi\"",
+            ),
+        ],
+        text,
+    ))
+}
+
+/// Contacts for ADIF from the radio log view: one per station that has a callsign,
+/// was worked both ways (`two-way` or `confirmed`) on an amateur link, and whose last
+/// link reports one frequency. A record runs from when the station was first logged to
+/// when it was last heard; `RST_RCVD` is the last SNR in dB, where the driver measured
+/// one. No message content goes into the file.
+#[must_use]
+pub fn adif_contacts(log: &Value, station_call: &str) -> Vec<am_rig::adif::Contact> {
+    let links: std::collections::HashMap<&str, &Value> = log["radio_links"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| Some((l["id"].as_str()?, l)))
+        .collect();
+    let mut out: Vec<am_rig::adif::Contact> = log["stations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| matches!(s["status"].as_str(), Some("two-way" | "confirmed")))
+        .filter_map(|s| {
+            let call = s["callsign"].as_str()?;
+            let link = links.get(s["last_link"].as_str()?)?;
+            if link["carrier"] != "amateur" {
+                return None;
+            }
+            let freq_hz = link["frequency_hz"].as_u64()?;
+            let start = s["first_ms"].as_u64()? / 1000;
+            let end = s["last_heard_ms"].as_u64().map(|ms| ms / 1000);
+            Some(am_rig::adif::Contact {
+                call: call.to_string(),
+                station_call: station_call.to_string(),
+                start_unix: start,
+                end_unix: end.filter(|e| *e >= start),
+                freq_hz,
+                // AX.25 packet through a TNC, the only amateur radio link so far.
+                mode: "PKT".into(),
+                submode: None,
+                rst_sent: None,
+                rst_rcvd: s["snr_db"].as_f64().map(|x| format!("{:.0}", x)),
+            })
+        })
+        .collect();
+    out.sort_by_key(|c| c.start_unix);
+    out
+}
+
 pub async fn events(
     State(st): State<AppState>,
     h: HeaderMap,
@@ -1024,4 +1104,44 @@ pub async fn create_person(
         "file_name": format!("{handle}.aegis"),
         "archive": base64::engine::general_purpose::STANDARD.encode(&p.archive),
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adif_takes_two_way_amateur_contacts_with_callsign_and_frequency() {
+        let log = json!({
+            "radio_links": [
+                {"id": "tnc/air", "carrier": "amateur", "frequency_hz": 433_775_000u64},
+                {"id": "lora/air", "carrier": "licence-free", "frequency_hz": 869_525_000u64},
+                {"id": "tnc2/air", "carrier": "amateur", "frequency_hz": null},
+            ],
+            "stations": [
+                {"status": "two-way", "callsign": "EA4ABC-3", "last_link": "tnc/air",
+                 "first_ms": 1_766_000_000_000u64, "last_heard_ms": 1_766_000_600_000u64,
+                 "snr_db": 7.6},
+                {"status": "heard", "callsign": "EA4HRD", "last_link": "tnc/air",
+                 "first_ms": 1u64},
+                {"status": "confirmed", "callsign": null, "last_link": "tnc/air",
+                 "first_ms": 1u64},
+                {"status": "confirmed", "callsign": "EA4LOR", "last_link": "lora/air",
+                 "first_ms": 1u64},
+                {"status": "confirmed", "callsign": "EA4NOF", "last_link": "tnc2/air",
+                 "first_ms": 1u64},
+            ],
+        });
+        let c = adif_contacts(&log, "EA4ME");
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].call, "EA4ABC-3");
+        assert_eq!(c[0].station_call, "EA4ME");
+        assert_eq!(c[0].freq_hz, 433_775_000);
+        assert_eq!(c[0].start_unix, 1_766_000_000);
+        assert_eq!(c[0].end_unix, Some(1_766_000_600));
+        assert_eq!(c[0].rst_rcvd.as_deref(), Some("8"));
+        let text = am_rig::adif::log("AegisMANET", "0", &c);
+        assert!(text.contains("<BAND:4>70cm"));
+        assert!(text.contains("<MODE:3>PKT"));
+    }
 }

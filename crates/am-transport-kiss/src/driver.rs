@@ -5,7 +5,7 @@ use std::time::Duration;
 use am_host::caps::{
     Attestation, CarrierClass, Certification, Direction, InterfaceKind, LinkCapabilities, Tuning,
 };
-use am_host::driver::{parse_config, Driver, DriverContext, DriverState};
+use am_host::driver::{parse_config, Driver, DriverContext, DriverState, FrameMeta};
 use am_host::HostError;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -324,14 +324,20 @@ impl KissDriver {
                         if cmd != kiss::data_cmd(self.cfg.port) {
                             continue;
                         }
-                        let info = match self.cfg.profile {
+                        let (info, meta) = match self.cfg.profile {
                             RadioProfile::AmateurTnc => match ax25::decode_ui(&data) {
-                                Some((_src, info)) => info.to_vec(),
+                                Some((src, info)) => (
+                                    info.to_vec(),
+                                    FrameMeta {
+                                        callsign: Some(src.to_string()),
+                                        ..FrameMeta::default()
+                                    },
+                                ),
                                 None => continue,
                             },
-                            RadioProfile::ReferenceNode => data,
+                            RadioProfile::ReferenceNode => (data, FrameMeta::default()),
                         };
-                        ctx.sink.frame(&id, info).await;
+                        ctx.sink.frame_with(&id, info, meta).await;
                     }
                 }
             }

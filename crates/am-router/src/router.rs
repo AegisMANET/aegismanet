@@ -271,6 +271,17 @@ struct LinkInfo {
     leaf: bool,
     /// Node names are sent here (see "Node names" above).
     names: bool,
+    /// The one frequency the driver reports for this link, if it reports exactly one
+    /// (a radio tuned to a channel), for the radio log's contact export.
+    frequency_hz: Option<u64>,
+}
+
+/// The single frequency a link is on, if its capabilities name exactly one.
+fn single_frequency(caps: &am_host::caps::LinkCapabilities) -> Option<u64> {
+    match caps.frequencies.as_slice() {
+        [f] if f.low_hz == f.high_hz && f.low_hz > 0 => Some(f.low_hz),
+        _ => None,
+    }
 }
 
 /// Whether a link carries node names: wired, internet and proximity links, and any
@@ -1080,7 +1091,9 @@ impl Router {
             reasm: crate::wire::Reassembly::default(),
             leaf: l.caps.leaf,
             names: carries_names(&l.caps),
+            frequency_hz: single_frequency(&l.caps),
         });
+        info.frequency_hz = single_frequency(&l.caps);
         info.carrier = core_carrier(l.caps.carrier);
         info.leaf = l.caps.leaf;
         info.names = carries_names(&l.caps);
@@ -2513,6 +2526,8 @@ impl Forwarder for Router {
                     "carrier": carrier_name(l.carrier),
                     "transmit": l.may_transmit,
                     "bitrate_bps": (l.bitrate_bps > 0).then_some(l.bitrate_bps),
+                    "frequency_hz": l.frequency_hz,
+                    "interface": l.interface,
                     // Largest message offered here now (SOS excepted); null: no cap.
                     "size_cap_bytes": caps
                         .rule(mode, l.carrier, Priority::Civilian)

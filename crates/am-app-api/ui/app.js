@@ -348,6 +348,16 @@ async function api(method, path, body, raw) {
   return data;
 }
 
+// Save the radio log's amateur contacts as an ADIF file (the request needs the session
+// token, so it goes through fetch rather than a plain link).
+async function downloadAdif() {
+  const r = await fetch("/api/v1/radio-log/adif", { headers: { Authorization: "Bearer " + token } });
+  if (!r.ok) { const t = await r.text(); let m; try { m = JSON.parse(t).error; } catch { m = t; } showErr(m || r.statusText); return; }
+  const a = el("a", { href: URL.createObjectURL(await r.blob()), download: "aegismanet.adi" });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
 // Forget the session and everything shown under it, and show the sign-in form.
 let eventsAbort = null;
 function signedOut() {
@@ -1108,6 +1118,8 @@ const views = {
             (l.size_cap_bytes != null ? ", messages up to " + l.size_cap_bytes + " bytes" : "") + ")").join(", ") : "none up now") +
           ". Only mesh nodes appear, by the id their frames carry; no message content is logged."),
         el("h3", {}, "Stations (" + r.stations.length + ")"),
+        el("p", {}, el("button", { on: { click: downloadAdif } }, "Download ADIF"),
+          el("span", { class: "muted" }, " Amateur contacts worked both ways, with a callsign and a known frequency, for your logging program.")),
         r.stations.length ? table(["Station", "Callsign", "Status", "Carriers", "Last link", "First heard", "Last heard", "Last sent", "SNR", "RSSI", "Frames in / out", "Overheard", "Messages in / out", "Confirmed / lost"],
           r.stations.map((x) => [pick(x.peer), x.callsign || "", st(x), x.carriers.join(", "), x.last_link, when(x.first_ms), ago(x.last_heard_s), ago(x.last_sent_s),
             quality(x.snr_db, x.avg_snr_db, " dB"), quality(x.rssi_dbm, x.avg_rssi_dbm, " dBm"),
