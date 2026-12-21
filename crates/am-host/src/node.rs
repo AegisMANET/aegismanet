@@ -74,6 +74,10 @@ pub enum NodeEvent {
         /// When, ms since the Unix epoch.
         at_ms: u64,
     },
+    /// A forwarder or the runtime raised (or cleared) a condition the operator should
+    /// know about: a backed-up link, a spent airtime budget, a neighbour that stopped
+    /// acknowledging (issue 72).
+    Notice(crate::forwarder::Notice),
     /// A received message matched an alert rule (see [`crate::alerts`]).
     Alert {
         /// The rule's name.
@@ -156,6 +160,8 @@ pub struct NodeStatus {
     pub gateway: bool,
     /// When the licence was declared.
     pub licence_declared_ms: Option<u64>,
+    /// The operator ordered radio silence: no radio link transmits (issue 72).
+    pub radio_silence: bool,
     /// The running configuration differs from the config file (changes applied but not
     /// saved). `None` when the node was started without a file.
     pub config_unsaved: Option<bool>,
@@ -241,11 +247,18 @@ struct Inner {
     attended_until: Mutex<Option<u64>>,
     /// The lapse warning for the current period went out.
     attendance_warned: std::sync::atomic::AtomicBool,
+    /// Radio silence and receive-only links (issue 72).
+    radio: Mutex<crate::radio_controls::RadioControls>,
+    /// Link conditions raised to the operator and not yet cleared (issue 72).
+    raised: Mutex<std::collections::BTreeSet<(LinkId, &'static str)>>,
     drivers: Mutex<BTreeMap<String, DriverInstance>>,
     link_tx: mpsc::Sender<LinkEvent>,
     bus: broadcast::Sender<NodeEvent>,
     cancel: CancellationToken,
 }
+
+/// A link whose oldest queued unit has waited this long is reported backed up.
+const BACKED_UP_MS: u64 = 5 * 60_000;
 
 /// Who directory messages are sent as (not a valid user name, so no mailbox).
 const DIRECTORY_SENDER: &str = "@directory";
@@ -458,6 +471,10 @@ impl Node {
                 .flatten(),
             attended: attended_until.is_some(),
         };
+        let radio = crate::radio_controls::RadioControls::load(&state_dir);
+        if radio.silence {
+            tracing::warn!("radio silence ordered by the operator is in force");
+        }
         let node = Self {
             inner: Arc::new(Inner {
                 gateway: crate::gateway::GatewayDirectory::default(),
@@ -486,6 +503,8 @@ impl Node {
                 operator_call: tokio::sync::watch::Sender::new(operator_call),
                 attended_until: Mutex::new(attended_until),
                 attendance_warned: std::sync::atomic::AtomicBool::new(false),
+                radio: Mutex::new(radio),
+                raised: Mutex::new(std::collections::BTreeSet::new()),
                 drivers: Mutex::new(BTreeMap::new()),
                 link_tx,
                 bus,
@@ -1572,6 +1591,7 @@ impl Node {
             amateur_mode: cfg.operator.licensed(),
             gateway: self.is_gateway(),
             licence_declared_ms: cfg.operator.licence_declared_ms,
+            radio_silence: self.inner.radio.lock().expect("lock").silence,
             config_unsaved,
         }
     }
@@ -1664,7 +1684,13 @@ impl Node {
             unattended: cfg.operator.unattended_for(id),
         };
         let policy = self.inner.policy.read().expect("lock").clone();
-        policy.envelope(&ctx, caps)
+        let mut env = policy.envelope(&ctx, caps);
+        // The operator's own controls come on top of the policy (issue 72).
+        if let Some(why) = self.inner.radio.lock().expect("lock").holds(id, caps) {
+            env.may_transmit = false;
+            env.reasons.push(why.to_string());
+        }
+        env
     }
 
     fn recompute_envelopes(&self) {
@@ -1893,6 +1919,7 @@ impl Node {
     fn on_tick(&self) {
         self.check_attendance();
         self.run_forwarder(ForwarderInput::Tick);
+        self.check_queues();
         let now = util::now_ms();
         let q = Query {
             flow: Some(Flow::Outbound),
@@ -2033,6 +2060,7 @@ impl Node {
                 }
                 Action::SetState { id, state } => self.set_state(&id, state),
                 Action::Tune { link, slot } => self.tune(&link, slot),
+                Action::Notify(n) => self.notify(n),
                 Action::Withdraw { link, key } => {
                     if let Some(l) = self.inner.links.read().expect("lock").get(&link) {
                         l.queue.lock().expect("lock").withdraw(key);
@@ -2265,6 +2293,202 @@ impl Node {
             .lock()
             .expect("lock")
             .is_some_and(|t| util::now_ms() < t)
+    }
+
+    // ---- operator transmit controls (issue 72) ----------------------------------------
+
+    /// The operator's transmit controls.
+    #[must_use]
+    pub fn radio_controls(&self) -> crate::radio_controls::RadioControls {
+        self.inner.radio.lock().expect("lock").clone()
+    }
+
+    /// Order or lift radio silence: no radio link transmits, and what waits in their
+    /// queues is dropped at once. Kept across restarts.
+    ///
+    /// # Errors
+    /// The setting could not be saved (it is in force anyway).
+    pub fn set_radio_silence(&self, on: bool) -> Result<(), HostError> {
+        let saved = self.change_controls(|c| c.silence = on);
+        if on {
+            tracing::warn!("radio silence ordered by the operator");
+        } else {
+            tracing::info!("radio silence lifted by the operator");
+        }
+        saved
+    }
+
+    /// Set one link to receive only, or back to normal. Kept across restarts.
+    ///
+    /// # Errors
+    /// Unknown link, or the setting could not be saved (it is in force anyway).
+    pub fn set_receive_only(&self, link: &str, on: bool) -> Result<(), HostError> {
+        let known = self.inner.links.read().expect("lock").contains_key(link)
+            || self
+                .inner
+                .radio
+                .lock()
+                .expect("lock")
+                .receive_only
+                .contains(link);
+        if !known {
+            return Err(HostError::NotFound(format!("link {link}")));
+        }
+        tracing::info!(%link, receive_only = on, "operator transmit control");
+        self.change_controls(|c| {
+            if on {
+                c.receive_only.insert(link.to_string());
+            } else {
+                c.receive_only.remove(link);
+            }
+        })
+    }
+
+    fn change_controls(
+        &self,
+        f: impl FnOnce(&mut crate::radio_controls::RadioControls),
+    ) -> Result<(), HostError> {
+        let saved = {
+            let mut c = self.inner.radio.lock().expect("lock");
+            f(&mut c);
+            c.save(&self.inner.state_dir)
+        };
+        self.recompute_envelopes();
+        let stopped: Vec<LinkId> = self
+            .inner
+            .links
+            .read()
+            .expect("lock")
+            .iter()
+            .filter(|(_, l)| !l.view.envelope.may_transmit)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stopped {
+            self.flush_queue(&id, "transmission stopped by the operator");
+        }
+        self.emit(NodeEvent::Config);
+        saved.map_err(HostError::Io)
+    }
+
+    /// Drop everything waiting in a link's transmit queue. Returns how many units.
+    ///
+    /// # Errors
+    /// Unknown link.
+    pub fn flush_link(&self, link: &str) -> Result<usize, HostError> {
+        if !self.inner.links.read().expect("lock").contains_key(link) {
+            return Err(HostError::NotFound(format!("link {link}")));
+        }
+        Ok(self.flush_queue(link, "flushed by the operator"))
+    }
+
+    fn flush_queue(&self, link: &str, reason: &str) -> usize {
+        let keys = match self.inner.links.read().expect("lock").get(link) {
+            Some(l) => l.queue.lock().expect("lock").flush(),
+            None => return 0,
+        };
+        if !keys.is_empty() {
+            tracing::info!(%link, units = keys.len(), reason, "transmit queue flushed");
+        }
+        let link = link.to_string();
+        for key in keys.iter().flatten() {
+            self.run_forwarder(ForwarderInput::NotSent {
+                link: &link,
+                key: *key,
+                reason,
+            });
+        }
+        keys.len()
+    }
+
+    /// Ask the forwarder to do something on a link now: identify, or go back to the
+    /// calling channel.
+    ///
+    /// # Errors
+    /// Unknown link.
+    pub fn link_command(
+        &self,
+        link: &str,
+        command: crate::forwarder::OperatorCommand,
+    ) -> Result<(), HostError> {
+        if !self.inner.links.read().expect("lock").contains_key(link) {
+            return Err(HostError::NotFound(format!("link {link}")));
+        }
+        let link = link.to_string();
+        self.run_forwarder(ForwarderInput::Operator {
+            link: &link,
+            command,
+        });
+        Ok(())
+    }
+
+    fn notify(&self, n: crate::forwarder::Notice) {
+        if n.cleared {
+            tracing::info!(link = ?n.link, condition = n.condition, detail = %n.detail, "condition cleared");
+        } else {
+            tracing::warn!(link = ?n.link, condition = n.condition, detail = %n.detail, "condition");
+        }
+        self.emit(NodeEvent::Notice(n));
+    }
+
+    /// Raise or clear the queue conditions of each link: backed up (the oldest unit
+    /// has waited [`BACKED_UP_MS`]) and out of airtime budget (issue 72).
+    fn check_queues(&self) {
+        let now = util::now_ms();
+        let views: Vec<(LinkId, crate::txq::QueueView)> = self
+            .inner
+            .links
+            .read()
+            .expect("lock")
+            .iter()
+            .map(|(id, l)| (id.clone(), l.queue.lock().expect("lock").view(now)))
+            .collect();
+        let mut raised = self.inner.raised.lock().expect("lock");
+        let mut notices = Vec::new();
+        for (id, q) in &views {
+            let backed = q.oldest_ms > 0 && now.saturating_sub(q.oldest_ms) >= BACKED_UP_MS;
+            let spent = q.budget_frees_ms.is_some();
+            for (cond, on, detail) in [
+                (
+                    "backed-up",
+                    backed,
+                    format!(
+                        "{} units waiting, the oldest for {} s",
+                        q.units,
+                        now.saturating_sub(q.oldest_ms) / 1000
+                    ),
+                ),
+                (
+                    "airtime-spent",
+                    spent,
+                    format!(
+                        "hourly airtime budget used ({} of {} s); frames wait for it",
+                        q.air_used_ms / 1000,
+                        q.air_budget_ms / 1000
+                    ),
+                ),
+            ] {
+                let k = (id.clone(), cond);
+                if on == raised.contains(&k) {
+                    continue;
+                }
+                if on {
+                    raised.insert(k);
+                } else {
+                    raised.remove(&k);
+                }
+                notices.push(crate::forwarder::Notice {
+                    link: Some(id.clone()),
+                    condition: cond,
+                    detail: if on { detail } else { "back to normal".into() },
+                    cleared: !on,
+                });
+            }
+        }
+        raised.retain(|(id, _)| views.iter().any(|(v, _)| v == id));
+        drop(raised);
+        for n in notices {
+            self.notify(n);
+        }
     }
 
     /// An operator did something at this node (an admin's request): attendance, where

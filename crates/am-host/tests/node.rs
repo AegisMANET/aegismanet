@@ -432,3 +432,70 @@ async fn attendance_lapses_and_unattended_mode_decides() {
     assert!(!a.attended_now());
     a.shutdown();
 }
+
+#[tokio::test]
+async fn radio_silence_and_receive_only_stop_transmission_and_survive_a_restart() {
+    let dir = temp_dir();
+    let config = |dir: &std::path::Path| {
+        let mut cfg = NodeConfig::default();
+        cfg.node.state_dir = dir.to_path_buf();
+        cfg.components.forwarder = ComponentRef {
+            kind: "flood-test".into(),
+            config: toml::Table::new(),
+        };
+        cfg.components.store = ComponentRef {
+            kind: "memory".into(),
+            config: toml::Table::new(),
+        };
+        cfg.drivers
+            .push(sim("air", "m-silence", "carrier = 'licence-free'"));
+        cfg.drivers
+            .push(sim("lan", "m-silence2", "carrier = 'internet'"));
+        cfg
+    };
+    let a = Node::start(config(&dir), Registry::with_builtins(), None)
+        .await
+        .unwrap();
+    wait_links(&a, 2).await;
+    let env = |n: &Node, inst: &str| {
+        n.links()
+            .into_iter()
+            .find(|l| l.id.starts_with(inst))
+            .unwrap()
+            .envelope
+    };
+    assert!(env(&a, "air/").may_transmit && env(&a, "lan/").may_transmit);
+
+    // Radio silence: the radio link stops, the wired one does not.
+    a.set_radio_silence(true).unwrap();
+    assert!(a.status().radio_silence);
+    let air = env(&a, "air/");
+    assert!(!air.may_transmit, "{air:?}");
+    assert!(air.reasons.iter().any(|r| r.contains("radio silence")));
+    assert!(env(&a, "lan/").may_transmit);
+
+    // Receive only on one link, whatever its carrier.
+    let lan = a
+        .links()
+        .into_iter()
+        .find(|l| l.id.starts_with("lan/"))
+        .unwrap()
+        .id;
+    a.set_receive_only(&lan, true).unwrap();
+    assert!(!env(&a, "lan/").may_transmit);
+    assert!(a.set_receive_only("nope", true).is_err());
+    assert_eq!(a.flush_link(&lan).unwrap(), 0);
+    a.shutdown();
+
+    // A restart keeps both.
+    let b = Node::start(config(&dir), Registry::with_builtins(), None)
+        .await
+        .unwrap();
+    wait_links(&b, 2).await;
+    assert!(b.status().radio_silence);
+    assert!(!env(&b, "air/").may_transmit && !env(&b, "lan/").may_transmit);
+    b.set_radio_silence(false).unwrap();
+    b.set_receive_only(&lan, false).unwrap();
+    assert!(env(&b, "air/").may_transmit && env(&b, "lan/").may_transmit);
+    b.shutdown();
+}

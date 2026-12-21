@@ -1831,10 +1831,12 @@ impl Reassembly {
             .collect()
     }
 
-    /// Forget partial frames that no piece has come for in `ttl_ms`.
-    pub fn expire(&mut self, now_ms: u64, ttl_ms: u64) {
+    /// Forget partial frames that no piece has come for in `ttl_ms`. Returns how many.
+    pub fn expire(&mut self, now_ms: u64, ttl_ms: u64) -> usize {
+        let before = self.partial.len();
         self.partial
             .retain(|_, p| now_ms.saturating_sub(p.last_ms) < ttl_ms);
+        before - self.partial.len()
     }
 }
 

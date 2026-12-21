@@ -225,6 +225,8 @@ pub struct QueueView {
     pub dropped_stale: u64,
     /// Units handed to the driver.
     pub sent: u64,
+    /// Units the operator flushed (issue 72).
+    pub flushed: u64,
     /// Duty-cycle limit in force, permille (1000: none).
     pub duty_permille: u16,
     /// Airtime spent in the last hour, ms (counted only under a duty-cycle limit).
@@ -247,6 +249,7 @@ pub struct TxQueue {
     refused: u64,
     dropped_stale: u64,
     sent: u64,
+    flushed: u64,
     duty_permille: u16,
     meter: DutyMeter,
     /// The last pop found frames waiting but no budget for them.
@@ -266,6 +269,7 @@ impl TxQueue {
             refused: 0,
             dropped_stale: 0,
             sent: 0,
+            flushed: 0,
             duty_permille: 1000,
             meter: DutyMeter::default(),
             starved: false,
@@ -364,6 +368,19 @@ impl TxQueue {
             }
         }
         false
+    }
+
+    /// Drop everything waiting (the rest of a part-sent unit too), keeping retunes.
+    /// Returns the dropped units' keys, `None` for units without one (issue 72).
+    pub fn flush(&mut self) -> Vec<Option<u64>> {
+        let keys: Vec<_> = self
+            .lanes
+            .iter_mut()
+            .flat_map(|l| l.drain(..))
+            .map(|u| u.key)
+            .collect();
+        self.flushed += keys.len() as u64;
+        keys
     }
 
     /// Retune to `slot` once everything queued so far has gone out. Units queued after
@@ -470,6 +487,7 @@ impl TxQueue {
             refused: self.refused,
             dropped_stale: self.dropped_stale,
             sent: self.sent,
+            flushed: self.flushed,
             duty_permille: self.duty_permille,
             air_used_ms: meter.used(now_ms),
             air_budget_ms: self.budget_ms().unwrap_or(0),
@@ -545,6 +563,20 @@ mod tests {
         assert!(q.withdraw(9));
         assert!(!q.withdraw(9));
         assert_eq!(tags(&mut q), ["2"]);
+    }
+
+    #[test]
+    fn a_flush_drops_every_unit_and_keeps_the_retune() {
+        let mut q = TxQueue::new(None);
+        q.push(unit(1, TxClass::Bulk, Some(9))).unwrap();
+        q.tune(2);
+        q.push(unit(2, TxClass::Urgent, None)).unwrap();
+        let mut keys = q.flush();
+        keys.sort();
+        assert_eq!(keys, [None, Some(9)]);
+        assert_eq!(q.view(0).flushed, 2);
+        assert!(matches!(q.pop(0), Some(TxNext::Tune(2))));
+        assert!(q.pop(0).is_none());
     }
 
     #[test]

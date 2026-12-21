@@ -441,6 +441,92 @@ pub async fn links(
     Ok(Json(st.node.links()))
 }
 
+#[derive(Deserialize)]
+pub struct TransmitBody {
+    enabled: bool,
+}
+
+/// Set a link to receive only (`enabled: false`) or back to normal (admin, issue 72).
+/// Takes effect at once: what waits in the link's queue is dropped. Kept across
+/// restarts.
+pub async fn set_link_transmit(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<TransmitBody>,
+) -> R {
+    admin(&st, &h)?;
+    st.node.set_receive_only(&id, !b.enabled)?;
+    Ok(Json(json!(st.node.radio_controls())))
+}
+
+/// Drop everything waiting in a link's transmit queue (admin, issue 72).
+pub async fn flush_link(State(st): State<AppState>, h: HeaderMap, Path(id): Path<String>) -> R {
+    admin(&st, &h)?;
+    let units = st.node.flush_link(&id)?;
+    Ok(Json(json!({ "flushed": units })))
+}
+
+/// Identify the station on a link now (admin, issue 72).
+pub async fn send_ident(State(st): State<AppState>, h: HeaderMap, Path(id): Path<String>) -> R {
+    admin(&st, &h)?;
+    st.node
+        .link_command(&id, am_host::forwarder::OperatorCommand::SendIdent)?;
+    ok()
+}
+
+/// Leave any working slot and return to the calling channel (admin, issue 72).
+pub async fn calling_channel(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> R {
+    admin(&st, &h)?;
+    st.node
+        .link_command(&id, am_host::forwarder::OperatorCommand::CallingChannel)?;
+    ok()
+}
+
+/// Radio silence and the links set to receive only.
+pub async fn radio_controls(State(st): State<AppState>, h: HeaderMap) -> R {
+    principal(&st, &h)?;
+    Ok(Json(json!(st.node.radio_controls())))
+}
+
+#[derive(Deserialize)]
+pub struct SilenceBody {
+    on: bool,
+}
+
+/// Order or lift radio silence (admin, issue 72): no radio link transmits, and what
+/// waits in their queues is dropped at once. Kept across restarts.
+pub async fn set_radio_silence(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<SilenceBody>,
+) -> R {
+    admin(&st, &h)?;
+    st.node.set_radio_silence(b.on)?;
+    Ok(Json(json!(st.node.radio_controls())))
+}
+
+/// Counters in the Prometheus text format (issue 72).
+pub async fn metrics(
+    State(st): State<AppState>,
+    h: HeaderMap,
+) -> Result<impl axum::response::IntoResponse, ApiError> {
+    principal(&st, &h)?;
+    let status = serde_json::to_value(st.node.status()).unwrap_or(Value::Null);
+    let text = crate::metrics::render(&status, &st.node.forwarder_status());
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        text,
+    ))
+}
+
 pub async fn interfaces(State(st): State<AppState>, h: HeaderMap) -> R {
     admin(&st, &h)?;
     Ok(Json((st.interfaces)()))

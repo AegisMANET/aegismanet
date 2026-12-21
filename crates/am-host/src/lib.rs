@@ -40,6 +40,7 @@ pub mod persons;
 pub mod policy;
 pub mod profile;
 pub mod qr;
+pub mod radio_controls;
 pub mod registry;
 pub mod sim;
 pub mod station_id;

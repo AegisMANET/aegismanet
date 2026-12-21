@@ -162,7 +162,7 @@
 //! on leaf links or over the backbone itself. They are signed, not encrypted, so they
 //! may use amateur links.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use am_catalog::beacon::{peek as peek_beacon, tag as view_tag, BeaconCache, ViewTag};
 use std::path::{Path, PathBuf};
@@ -170,7 +170,9 @@ use std::path::{Path, PathBuf};
 use am_crypto::NodeKey;
 use am_host::caps::{CarrierClass as HostCarrier, InterfaceKind};
 use am_host::driver::FrameMeta;
-use am_host::forwarder::{Action, Forwarder, ForwarderCtx, ForwarderInput, LinkView};
+use am_host::forwarder::{
+    Action, Forwarder, ForwarderCtx, ForwarderInput, LinkView, Notice, OperatorCommand,
+};
 use am_host::gateway::GatewayDirectory;
 use am_host::message::{
     Destination, Flow, Lifecycle, MessageClass as HostClass, MessageId, MessageRecord,
@@ -835,6 +837,14 @@ pub struct Router {
     peer_seals: HashMap<NodeId, PeerSeal>,
     /// Radio units queued and not yet reported sent, by key (issue 71).
     pending_tx: HashMap<u64, PendingTx>,
+    /// What each link carried, kept while the link is down (issue 72).
+    link_stats: BTreeMap<LinkId, crate::linkstats::LinkStats>,
+    /// Links whose driver is dropping frames, told to the operator (issue 72).
+    not_sending: BTreeSet<LinkId>,
+    /// Conditions for the operator, handed out with the next actions.
+    notices: Vec<Notice>,
+    /// The frame being handled was joined from pieces already counted as heard.
+    rejoined: bool,
     /// Counter for [`OWN_KEY_BIT`] keys.
     own_keys: u64,
     /// Append-only transmit log on disk.
@@ -1181,6 +1191,10 @@ impl Router {
             pair_keys: HashMap::new(),
             peer_seals: HashMap::new(),
             pending_tx: HashMap::new(),
+            link_stats: BTreeMap::new(),
+            not_sending: BTreeSet::new(),
+            notices: Vec::new(),
+            rejoined: false,
             own_keys: 0,
             tx_log: crate::radiolog::TxLog::new(None),
         };
@@ -1803,6 +1817,13 @@ impl Router {
         } else {
             self.stats.frames_out += pieces.len() as u64;
             self.stats.bytes_out += pieces.iter().map(|p| p.len() as u64).sum::<u64>();
+            self.link_stats.entry(link.clone()).or_default().sent(
+                self.now_ms,
+                kind,
+                pieces.len(),
+                pieces.iter().map(Vec::len).sum(),
+                0,
+            );
         }
         // The pieces go out as one unit, so a frame is never half sent (issue 63).
         out.push(Action::Transmit {
@@ -2256,7 +2277,24 @@ impl Router {
             shorts: self.links.get(link).map(|l| &l.shorts),
             keys: &self.keys,
         };
-        let Some((f, opened)) = Frame::decode_sealed(data, &dir) else {
+        let decoded = Frame::decode_sealed(data, &dir);
+        // What the link carries, both ways (issue 72); joined frames were counted as
+        // their pieces.
+        if !std::mem::take(&mut self.rejoined) {
+            let kind = decoded
+                .as_ref()
+                .map_or("undecodable", |(f, _)| body_kind(&f.body));
+            let air = self
+                .links
+                .get(link)
+                .filter(|l| crate::radiolog::is_radio(l.carrier) && l.bitrate_bps > 0)
+                .map_or(0, |l| airtime_ms(data.len(), l.bitrate_bps));
+            self.link_stats
+                .entry(link.clone())
+                .or_default()
+                .heard(now, kind, data.len(), air);
+        }
+        let Some((f, opened)) = decoded else {
             return;
         };
         if f.from == self.me.0 {
@@ -2406,6 +2444,7 @@ impl Router {
                     self.stats.frames_in -= 1;
                     self.stats.bytes_in -= whole.len() as u64;
                     if Frame::decode(&whole).is_some_and(|g| !matches!(g.body, Body::Frag { .. })) {
+                        self.rejoined = true;
                         self.frame(link, &whole, meta, now, out);
                     }
                 }
@@ -2900,6 +2939,9 @@ impl Router {
             self.radio.confirmed(now, peer);
         }
         if ok {
+            if c.failures >= ONE_WAY_AFTER {
+                self.notices.push(no_acks_cleared(&c.link, peer));
+            }
             c.sent += 1;
             c.failures = 0;
             c.lost = None;
@@ -2950,6 +2992,9 @@ impl Router {
         };
         if !status.taken() {
             return;
+        }
+        if c.failures >= ONE_WAY_AFTER {
+            self.notices.push(no_acks_cleared(&c.link, peer));
         }
         c.sent += 1;
         c.failures = 0;
@@ -3390,7 +3435,13 @@ impl Router {
             } else {
                 0
             };
-            l.reasm.expire(now, FRAG_TTL_MS.max(16 * piece_ms));
+            let expired = l.reasm.expire(now, FRAG_TTL_MS.max(16 * piece_ms));
+            if expired > 0 {
+                self.link_stats
+                    .entry(id.clone())
+                    .or_default()
+                    .partials_expired += expired as u64;
+            }
             let reports = l.reasm.idle_reports(now, FRAG_IDLE_MS + 3 * piece_ms);
             for (from, msg, have) in reports {
                 pending_reports.push((id.clone(), from, msg, have));
@@ -3906,6 +3957,10 @@ impl Router {
             out,
         );
         self.stats.pieces_resent += n;
+        self.link_stats
+            .entry(link.clone())
+            .or_default()
+            .pieces_resent += n;
         if let Some(fl) = self.contacts.get_mut(&key).and_then(|c| c.flight.as_mut()) {
             // The ack is awaited again once these have gone.
             fl.sent = false;
@@ -3927,6 +3982,10 @@ impl Router {
         let Some(f) = c.flight.clone() else {
             return;
         };
+        self.link_stats
+            .entry(link.clone())
+            .or_default()
+            .ack_timeouts += 1;
         let slotted = self.links.get(&link).is_some_and(|l| l.slots.is_some());
         if f.sends < FLIGHT_SENDS && !slotted {
             if let Some((_, pieces)) = &f.frag {
@@ -3945,6 +4004,7 @@ impl Router {
                     out,
                 );
                 self.stats.bundle_resends += 1;
+                self.link_stats.entry(link.clone()).or_default().resends += 1;
                 let deadline_ms = self.ack_deadline(&link, f.sends + 1, now);
                 if let Some(fl) = self.contacts.get_mut(&key).and_then(|c| c.flight.as_mut()) {
                     fl.sends += 1;
@@ -3965,6 +4025,7 @@ impl Router {
             )
         {
             self.stats.bundle_resends += 1;
+            self.link_stats.entry(link.clone()).or_default().resends += 1;
             let deadline_ms = self.ack_deadline(&link, f.sends + 1, now);
             let air_ms = self.last_air_ms;
             let frag = self.last_frag.take();
@@ -3997,8 +4058,24 @@ impl Router {
         c.paused_until = now + failure_pause_ms(c.failures);
         if c.failures == ONE_WAY_AFTER {
             tracing::warn!(peer = %hex(key.0), link = %c.link, "no acks from this neighbour: treating the contact as one-way for now");
+            self.notices.push(Notice {
+                link: Some(c.link.clone()),
+                condition: "no-acks",
+                detail: format!(
+                    "{} has not acknowledged {} bundles in a row",
+                    self.names
+                        .get(&key.0)
+                        .map_or_else(|| hex(key.0), |k| k.name.clone()),
+                    ONE_WAY_AFTER
+                ),
+                cleared: false,
+            });
         }
         self.stats.flights_given_up += 1;
+        self.link_stats
+            .entry(link.clone())
+            .or_default()
+            .flights_given_up += 1;
         self.engine.tx_done(key.0, key.1, false, ts(now));
         // Hold this bundle back on this contact so the others get their turn (issue 66).
         let n = self
@@ -4007,6 +4084,18 @@ impl Router {
         self.stats.bundles_held_back += 1;
         if n >= 3 {
             tracing::warn!(peer = %hex(key.0), id = %short(&f.id), failures = n, "stuck bundle: no answer to it on this contact");
+            if n == 3 {
+                self.notices.push(Notice {
+                    link: Some(link.clone()),
+                    condition: "stuck-bundle",
+                    detail: format!(
+                        "bundle {} to {} went unanswered {n} times",
+                        short(&f.id),
+                        hex(key.0)
+                    ),
+                    cleared: false,
+                });
+            }
         }
     }
 
@@ -4113,6 +4202,18 @@ impl Router {
         };
         self.stats.frames_out += p.frames as u64;
         self.stats.bytes_out += p.bytes as u64;
+        self.link_stats
+            .entry(p.link.clone())
+            .or_default()
+            .sent(now, p.kind, p.frames, p.bytes, p.air_ms);
+        if self.not_sending.remove(&p.link) {
+            self.notices.push(Notice {
+                link: Some(p.link.clone()),
+                condition: "not-sending",
+                detail: "frames go on the air again".into(),
+                cleared: true,
+            });
+        }
         let hz = frequency_hz.or_else(|| self.links.get(&p.link).and_then(|l| l.frequency_hz));
         self.radio
             .sent(now, &p.link, p.carrier, p.peer, p.kind, p.bytes, hz);
@@ -4135,6 +4236,18 @@ impl Router {
     fn not_sent(&mut self, link: &LinkId, key: u64, reason: &str, now: u64) {
         let frames = self.pending_tx.remove(&key).map_or(1, |p| p.frames);
         self.stats.frames_not_sent += frames as u64;
+        let ls = self.link_stats.entry(link.clone()).or_default();
+        ls.not_sent += frames as u64;
+        ls.last_not_sent = Some(reason.to_string());
+        // The operator's own flush is no fault of the radio.
+        if !reason.contains("operator") && self.not_sending.insert(link.clone()) {
+            self.notices.push(Notice {
+                link: Some(link.clone()),
+                condition: "not-sending",
+                detail: format!("the radio driver drops frames: {reason}"),
+                cleared: false,
+            });
+        }
         if self.stats.last_not_sent.as_deref() != Some(reason) {
             tracing::info!(%link, reason, "radio driver did not send");
             self.stats.last_not_sent = Some(reason.to_string());
@@ -4152,6 +4265,34 @@ impl Router {
                 c.paused_until = now + 10 * PAUSE_MS;
             }
             self.engine.tx_done(k.0, k.1, false, ts(now));
+        }
+    }
+
+    /// The operator asked for something on a link (issue 72).
+    fn operator(
+        &mut self,
+        link: &LinkId,
+        command: OperatorCommand,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        match command {
+            OperatorCommand::SendIdent => {
+                tracing::info!(%link, "ident sent on the operator's request");
+                self.ident(link, now, out);
+            }
+            OperatorCommand::CallingChannel => {
+                let e = self
+                    .links
+                    .get_mut(link)
+                    .and_then(|l| l.slots.as_mut())
+                    .map(|sl| sl.abort(now))
+                    .unwrap_or_default();
+                if !e.is_empty() {
+                    tracing::info!(%link, "back to the calling channel on the operator's request");
+                }
+                self.slot_effects(link, e, out);
+            }
         }
     }
 
@@ -4223,9 +4364,13 @@ impl Forwarder for Router {
                     self.slot_effects(link, e, &mut out);
                 }
             }
+            ForwarderInput::Operator { link, command } => {
+                self.operator(link, command, now, &mut out)
+            }
             ForwarderInput::ProfileChanged => {}
         }
         self.pump(now, &mut out);
+        out.extend(self.notices.drain(..).map(Action::Notify));
         for a in &out {
             if let Action::Withdraw { key, .. } = a {
                 self.pending_tx.remove(key);
@@ -4415,6 +4560,18 @@ impl Forwarder for Router {
                     "peers": l.peers.keys().map(|p| hex(*p)).collect::<Vec<_>>(),
                     // The host's transmit queue and duty-cycle meter (issues 62, 63).
                     "queue": ctx.links.iter().find(|v| &v.id == id).map(|v| v.queue),
+                    "why_not_transmitting": ctx.links.iter().find(|v| &v.id == id).filter(|v| !v.envelope.may_transmit).map(|v| v.envelope.reasons.join("; ")),
+                    "bitrate_bps": (l.bitrate_bps > 0).then_some(l.bitrate_bps),
+                    "frequency_hz": l.frequency_hz,
+                    // What the link carried (issue 72).
+                    "stats": self.link_stats.get(id).map(|s| s.view(now)),
+                    "slot": l.slots.as_ref().map(|sl| json!({
+                        "here": sl.here(),
+                        "count": sl.count(),
+                        "partner": sl.pair().map(hex),
+                        "held": sl.held_count(),
+                    })),
+                    "sending_problem": self.not_sending.contains(id),
                 })
             })
             .collect();
@@ -4609,6 +4766,16 @@ fn tx_key(tag: &[u8], to: &[u8; 16], extra: &[u8]) -> u64 {
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
+}
+
+/// A neighbour that had stopped acknowledging did so again (issue 72).
+fn no_acks_cleared(link: &LinkId, peer: NodeId) -> Notice {
+    Notice {
+        link: Some(link.clone()),
+        condition: "no-acks",
+        detail: format!("{} acknowledges again", hex(peer)),
+        cleared: true,
+    }
 }
 
 const fn body_kind(b: &Body) -> &'static str {
