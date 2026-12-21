@@ -38,4 +38,4 @@ pub use law::{
 pub use mode::{Declaration, ModeConfig, ModeSource, ModeState};
 pub use police::{PoliceStats, Policing};
 pub use policy::{Ctx, Forward, ForwardingPolicy};
-pub use profile::{RouteRule, RoutingMatrix};
+pub use profile::{AirCost, RouteRule, RoutingMatrix};

@@ -1123,6 +1123,8 @@ impl<P: ForwardingPolicy> World<P> {
             carrier: r.carrier,
             bitrate_bps: r.bitrate_bps,
             duty_cycle_permille: r.duty_cycle_permille,
+            // The simulator's caps count body bits only, as its own airtime model does.
+            air: dtn_core::AirCost::NONE,
         };
         // Law-oblivious engines are told the amateur link is an encryption-permitting
         // carrier. Internet is used as the label so it stays distinct from the

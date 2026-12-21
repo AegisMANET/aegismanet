@@ -187,8 +187,8 @@ use dtn_core::policy::{
     Backbone, BackboneGossip, BackboneParams, Epidemic, ExitRoute, SprayAndWait,
 };
 use dtn_core::{
-    Auth, BundleId, BundleMeta, Ctx, Engine, Forward, ForwardingPolicy, LinkProfile, Originate,
-    Received, RegProfile, Tombstone, UNLIMITED_COPIES,
+    AirCost, Auth, BundleId, BundleMeta, Ctx, Engine, Forward, ForwardingPolicy, LinkProfile,
+    Originate, Received, RegProfile, Tombstone, UNLIMITED_COPIES,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -727,6 +727,9 @@ struct Counters {
     /// Frames not sent on respond-only links: to everyone, or to a station that had
     /// not called (issue 73).
     respond_only_withheld: u64,
+    /// Times a shared radio channel went to SOS only because this node had used its
+    /// hourly share of it (issue 77).
+    airtime_share_reached: u64,
 }
 
 /// A unit queued on a radio link whose transmission the driver has not reported yet.
@@ -843,6 +846,8 @@ pub struct Router {
     not_sending: BTreeSet<LinkId>,
     /// Conditions for the operator, handed out with the next actions.
     notices: Vec<Notice>,
+    /// Shared radio channels on which this node used its hourly share (issue 77).
+    over_share: BTreeSet<LinkId>,
     /// The frame being handled was joined from pieces already counted as heard.
     rejoined: bool,
     /// Counter for [`OWN_KEY_BIT`] keys.
@@ -1194,6 +1199,7 @@ impl Router {
             link_stats: BTreeMap::new(),
             not_sending: BTreeSet::new(),
             notices: Vec::new(),
+            over_share: BTreeSet::new(),
             rejoined: false,
             own_keys: 0,
             tx_log: crate::radiolog::TxLog::new(None),
@@ -1895,6 +1901,10 @@ impl Router {
             carrier,
             bitrate_bps: self.links.get(link).map_or(0, |l| l.bitrate_bps),
             duty_cycle_permille: self.links.get(link).map_or(1000, |l| l.duty_permille),
+            air: self
+                .links
+                .get(link)
+                .map_or(AirCost::NONE, LinkInfo::air_cost),
         };
         let hello = match self.engine.contact_up(peer, lp, ts(now)) {
             Ok(h) => h,
@@ -2098,6 +2108,10 @@ impl Router {
             carrier,
             bitrate_bps: self.links.get(link).map_or(0, |l| l.bitrate_bps),
             duty_cycle_permille: self.links.get(link).map_or(1000, |l| l.duty_permille),
+            air: self
+                .links
+                .get(link)
+                .map_or(AirCost::NONE, LinkInfo::air_cost),
         };
         if let Err(e) = self.engine.contact_up(peer, lp, ts(now)) {
             tracing::warn!(peer = %hex(peer), error = ?e, "cannot open leaf contact");
@@ -3863,6 +3877,53 @@ impl Router {
         f.deadline_ms = f.deadline_ms.max(off_air + ack + allowance);
     }
 
+    /// Shared radio channels on which this node has used its share of the last hour
+    /// (issue 77): only SOS bundles are offered there until it falls back. Tells the
+    /// operator when a link goes over or comes back under.
+    fn check_shares(&mut self, now: u64) -> BTreeSet<LinkId> {
+        let share = u64::from(self.cfg.radio_caps.share_permille(self.engine.reg().mode));
+        let over: BTreeSet<LinkId> = self
+            .links
+            .iter()
+            .filter(|(_, l)| {
+                share > 0
+                    && share < 1000
+                    && !l.leaf
+                    && crate::radiolog::is_radio(l.carrier)
+                    && l.ident_every_ms.is_some()
+            })
+            .filter(|(id, _)| {
+                self.link_stats
+                    .get(*id)
+                    .is_some_and(|s| s.air_sent.last(now, 3_600_000) * 1000 >= share * 3_600_000)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in over.difference(&self.over_share) {
+            self.stats.airtime_share_reached += 1;
+            tracing::info!(link = %id, share_permille = share, "airtime share for the hour used: SOS only here for now");
+            self.notices.push(Notice {
+                link: Some(id.clone()),
+                condition: "airtime-share",
+                detail: format!(
+                    "this node used its share of the channel ({} % of the last hour): only SOS goes until it falls back",
+                    share / 10
+                ),
+                cleared: false,
+            });
+        }
+        for id in self.over_share.difference(&over) {
+            self.notices.push(Notice {
+                link: Some(id.clone()),
+                condition: "airtime-share",
+                detail: "back under this node's share of the channel".into(),
+                cleared: true,
+            });
+        }
+        self.over_share.clone_from(&over);
+        over
+    }
+
     /// Take back a flight whose bundle is still waiting in the link's queue for
     /// duty-cycle budget. Not a failure: the engine offers the bundle again later.
     fn hold_for_airtime(&mut self, key: (NodeId, CarrierClass), now: u64, out: &mut Vec<Action>) {
@@ -4101,6 +4162,7 @@ impl Router {
 
     /// Offer each idle, open contact its next bundle.
     fn pump(&mut self, now: u64, out: &mut Vec<Action>) {
+        let over_share = self.check_shares(now);
         let keys: Vec<_> = self.contacts.keys().copied().collect();
         for key in keys {
             let Some(c) = self.contacts.get(&key) else {
@@ -4120,6 +4182,7 @@ impl Router {
             // (issue 63): anything else would wait longer than its ack time-out.
             let tier = if paused
                 || now < c.sos_only_until
+                || over_share.contains(&link)
                 || backed_up(&l.queue)
                 || !bulk_room(&l.queue, l.mtu, l.bitrate_bps)
             {
@@ -4468,7 +4531,7 @@ impl Forwarder for Router {
                     // Largest message offered here now (SOS excepted); null: no cap.
                     "size_cap_bytes": caps
                         .rule(mode, l.carrier, Priority::Civilian)
-                        .size_cap(l.bitrate_bps),
+                        .size_cap(l.bitrate_bps, &l.air_cost()),
                 })
             })
             .collect::<Vec<_>>()
@@ -4572,6 +4635,8 @@ impl Forwarder for Router {
                         "held": sl.held_count(),
                     })),
                     "sending_problem": self.not_sending.contains(id),
+                    // This node used its hourly share of the channel (issue 77).
+                    "over_airtime_share": self.over_share.contains(id),
                 })
             })
             .collect();
@@ -4775,6 +4840,26 @@ fn no_acks_cleared(link: &LinkId, peer: NodeId) -> Notice {
         condition: "no-acks",
         detail: format!("{} acknowledges again", hex(peer)),
         cleared: true,
+    }
+}
+
+impl LinkInfo {
+    /// What a bundle costs on this link beyond its body's bits, for the size caps
+    /// (issue 77): on radio links with a known bit rate, the bundle's fields, each
+    /// frame's headers and framing, and its key-up.
+    fn air_cost(&self) -> AirCost {
+        if !crate::radiolog::is_radio(self.carrier) || self.bitrate_bps == 0 {
+            return AirCost::NONE;
+        }
+        let small = |n: u64| u16::try_from(n).unwrap_or(u16::MAX);
+        AirCost {
+            per_bundle_bytes: small(BUNDLE_OVERHEAD_BYTES as u64),
+            mtu: small(self.mtu as u64),
+            per_frame_bytes: small(
+                (crate::wire::HEADER + crate::wire::FRAG_HEADER) as u64 + LINK_OVERHEAD_BYTES,
+            ),
+            per_frame_ms: small(KEYUP_MS),
+        }
     }
 }
 

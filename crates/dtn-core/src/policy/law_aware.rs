@@ -216,6 +216,7 @@ mod tests {
             carrier: CarrierClass::Amateur,
             bitrate_bps: 1200,
             duty_cycle_permille: 1000,
+            air: crate::profile::AirCost::NONE,
         };
         let env = envelope(&ham, &licensed, &licensed);
         r.on_contact_up(peer, &env, None, Timestamp(0));

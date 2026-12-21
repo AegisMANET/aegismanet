@@ -243,6 +243,7 @@ mod tests {
             carrier: CarrierClass::LicenceFree,
             bitrate_bps: 5000,
             duty_cycle_permille: 1000,
+            air: crate::profile::AirCost::NONE,
         };
         let reg = RegProfile::default();
         let env = envelope(&link, &reg, &reg);

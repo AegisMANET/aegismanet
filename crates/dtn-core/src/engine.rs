@@ -724,7 +724,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             }
             // Over the carrier's size cap: held for a contact on a better carrier.
             if route
-                .size_cap(p.link.bitrate_bps)
+                .size_cap(p.link.bitrate_bps, &p.link.air)
                 .is_some_and(|cap| m.size > cap)
             {
                 continue;
@@ -1220,11 +1220,13 @@ mod tests {
         carrier: CarrierClass::LicenceFree,
         bitrate_bps: 5_000,
         duty_cycle_permille: 10,
+        air: crate::profile::AirCost::NONE,
     };
     const HAM: LinkProfile = LinkProfile {
         carrier: CarrierClass::Amateur,
         bitrate_bps: 1_200,
         duty_cycle_permille: 1000,
+        air: crate::profile::AirCost::NONE,
     };
 
     fn n(i: u32) -> NodeId {
@@ -1694,6 +1696,7 @@ mod tests {
             carrier: CarrierClass::Wired,
             bitrate_bps: 0,
             duty_cycle_permille: 1000,
+            air: crate::profile::AirCost::NONE,
         };
         connect(&mut a, &mut b, wired);
         assert_eq!(pump_on(&mut a, &mut b, CarrierClass::Wired), 1);
