@@ -123,6 +123,10 @@ pub struct LinkProfile {
     pub bitrate_bps: u32,
     /// Duty-cycle limit in permille (1000 = no limit).
     pub duty_cycle_permille: u16,
+    /// What a bundle costs on the link beyond its body's bits, for the airtime caps
+    /// (issue 77).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub air: crate::profile::AirCost,
 }
 
 /// The legal envelope: link capabilities ∩ regulatory region ∩ licence profile ∩ mesh mode.
@@ -286,6 +290,7 @@ mod tests {
         carrier: CarrierClass::Amateur,
         bitrate_bps: 1200,
         duty_cycle_permille: 1000,
+        air: crate::profile::AirCost::NONE,
     };
     const LICENSED: RegProfile = RegProfile {
         amateur_licensed: true,
@@ -356,6 +361,7 @@ mod tests {
             carrier: CarrierClass::LicenceFree,
             bitrate_bps: 5000,
             duty_cycle_permille: 10,
+            air: crate::profile::AirCost::NONE,
         };
         let open = RegProfile::default();
         assert_eq!(

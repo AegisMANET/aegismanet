@@ -107,10 +107,14 @@ pub struct RouterConfig {
 }
 
 /// Size caps for messages on licence-free and amateur links, so one big message does
-/// not hold a slow shared channel for minutes. A message over the cap is not refused:
-/// it is held for a contact on a carrier it fits (a LAN, Wi-Fi, the backbone, or a
-/// faster radio). SOS messages are never capped. The caps count message bytes; the
-/// frame adds about 200 bytes of addressing and signature.
+/// not hold a slow shared channel for minutes, and this node's share of such a
+/// channel. A message over the cap is not refused: it is held for a contact on a
+/// carrier it fits (a LAN, Wi-Fi, the backbone, or a faster radio). SOS messages are
+/// never capped or held, though their airtime counts towards the share.
+///
+/// The airtime caps count the estimated time on air (issue 77): the message, about 200
+/// bytes of bundle fields and signature, every frame it is cut into for the link's MTU
+/// with its headers and framing, and each frame's key-up.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RadioCaps {
@@ -128,6 +132,21 @@ pub struct RadioCaps {
     /// The same in emergency mode (0: no cap).
     #[serde(default)]
     pub emergency_max_bytes: u32,
+    /// Largest message in bytes on radio links that report no bit rate, where the
+    /// airtime cap cannot be checked, in normal mode (0: no cap).
+    #[serde(default = "d_unknown_rate_bytes")]
+    pub unknown_rate_max_bytes: u32,
+    /// The same in emergency mode.
+    #[serde(default = "d_emergency_unknown_rate_bytes")]
+    pub emergency_unknown_rate_max_bytes: u32,
+    /// Most of any hour this node may spend transmitting on a shared radio channel, in
+    /// permille, in normal mode (0: no limit). Beyond it only SOS bundles are offered
+    /// there until the hour's airtime falls back under the share.
+    #[serde(default = "d_share")]
+    pub airtime_share_permille: u16,
+    /// The same in emergency mode.
+    #[serde(default = "d_emergency_share")]
+    pub emergency_airtime_share_permille: u16,
 }
 
 impl Default for RadioCaps {
@@ -137,6 +156,10 @@ impl Default for RadioCaps {
             emergency_airtime_s: d_emergency_airtime(),
             max_bytes: 0,
             emergency_max_bytes: 0,
+            unknown_rate_max_bytes: d_unknown_rate_bytes(),
+            emergency_unknown_rate_max_bytes: d_emergency_unknown_rate_bytes(),
+            airtime_share_permille: d_share(),
+            emergency_airtime_share_permille: d_emergency_share(),
         }
     }
 }
@@ -147,12 +170,18 @@ impl RadioCaps {
     pub fn routing_matrix(&self) -> dtn_core::RoutingMatrix {
         use am_types::{CarrierClass, MeshMode, Priority};
         let mut m = dtn_core::RoutingMatrix::NEUTRAL;
-        for (mode, air, bytes) in [
-            (MeshMode::Normal, self.airtime_s, self.max_bytes),
+        for (mode, air, bytes, unknown) in [
+            (
+                MeshMode::Normal,
+                self.airtime_s,
+                self.max_bytes,
+                self.unknown_rate_max_bytes,
+            ),
             (
                 MeshMode::Emergency,
                 self.emergency_airtime_s,
                 self.emergency_max_bytes,
+                self.emergency_unknown_rate_max_bytes,
             ),
         ] {
             for carrier in [CarrierClass::LicenceFree, CarrierClass::Amateur] {
@@ -160,6 +189,7 @@ impl RadioCaps {
                     let r = m.rule_mut(mode, carrier, tier);
                     r.max_airtime_ms = air.saturating_mul(1000);
                     r.max_bytes = bytes;
+                    r.max_bytes_unknown_rate = unknown;
                 }
             }
         }
@@ -172,6 +202,29 @@ const fn d_airtime() -> u32 {
 }
 const fn d_emergency_airtime() -> u32 {
     240
+}
+const fn d_unknown_rate_bytes() -> u32 {
+    2048
+}
+const fn d_emergency_unknown_rate_bytes() -> u32 {
+    4096
+}
+const fn d_share() -> u16 {
+    250
+}
+const fn d_emergency_share() -> u16 {
+    500
+}
+
+impl RadioCaps {
+    /// This node's share of a shared radio channel in `mode`, permille (0: none).
+    #[must_use]
+    pub const fn share_permille(&self, mode: am_types::MeshMode) -> u16 {
+        match mode {
+            am_types::MeshMode::Normal => self.airtime_share_permille,
+            am_types::MeshMode::Emergency => self.emergency_airtime_share_permille,
+        }
+    }
 }
 
 const fn d_copies() -> u16 {
@@ -296,22 +349,34 @@ mod tests {
         assert_eq!(c.lifetime_cap_s(MessageClass::Sos, false), 72 * 3600);
         assert_eq!(c.radio_caps, RadioCaps::default());
         let m = c.radio_caps.routing_matrix();
+        let none = dtn_core::AirCost::NONE;
         let rule = |mode, tier| {
             m.rule(mode, am_types::CarrierClass::Amateur, tier)
-                .size_cap(1_200)
+                .size_cap(1_200, &none)
         };
         use am_types::{MeshMode, Priority};
         // 60 s at 1200 bit/s; four times that in an emergency; SOS never capped.
         assert_eq!(rule(MeshMode::Normal, Priority::Civilian), Some(9_000));
         assert_eq!(rule(MeshMode::Emergency, Priority::Civilian), Some(36_000));
         assert_eq!(rule(MeshMode::Normal, Priority::Sos), None);
+        // A link with no known rate gets a byte cap.
+        assert_eq!(
+            m.rule(
+                MeshMode::Normal,
+                am_types::CarrierClass::Amateur,
+                Priority::Civilian
+            )
+            .size_cap(0, &none),
+            Some(2_048)
+        );
+        assert_eq!(c.radio_caps.share_permille(MeshMode::Normal), 250);
         assert_eq!(
             m.rule(
                 MeshMode::Normal,
                 am_types::CarrierClass::Wired,
                 Priority::Civilian
             )
-            .size_cap(1_200),
+            .size_cap(1_200, &none),
             None
         );
         let bad: RouterConfig = toml::from_str("lifetime_s = { gossip = 1 }").unwrap();

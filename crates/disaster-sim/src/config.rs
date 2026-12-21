@@ -480,6 +480,7 @@ impl Scenario {
                 preference: o.preference,
                 max_bytes: o.max_bytes,
                 max_airtime_ms: o.max_airtime_ms,
+                max_bytes_unknown_rate: 0,
             };
         }
         m
