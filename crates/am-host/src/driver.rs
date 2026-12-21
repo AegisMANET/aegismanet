@@ -399,10 +399,20 @@ pub struct DriverContext {
     /// The configured `[trust]` roots (trust model level 2), for drivers that check
     /// credentials (the backbone driver's `gateway.operate` chains).
     pub trust: am_trust::TrustConfig,
-    /// The operator's callsign while amateur mode is on (`None` otherwise), kept current
-    /// as the operator changes it. Amateur drivers identify with it (issue 75, see
-    /// [`crate::station_id`]).
-    pub operator_callsign: tokio::sync::watch::Receiver<Option<String>>,
+    /// The operator's callsign while amateur mode is on, and whether anyone is present,
+    /// kept current as they change. Amateur drivers identify with the callsign (issue
+    /// 75, see [`crate::station_id`]) and keep unattended transmissions inside their
+    /// unattended segments (issue 73).
+    pub operator: tokio::sync::watch::Receiver<OperatorOnAir>,
+}
+
+/// What drivers need to know about the operator.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OperatorOnAir {
+    /// The operator's callsign while amateur mode is on.
+    pub callsign: Option<String>,
+    /// An operator is present (attendance confirmed and not lapsed).
+    pub attended: bool,
 }
 
 /// The node key's 32-byte Ed25519 seed. `Debug` does not show it.

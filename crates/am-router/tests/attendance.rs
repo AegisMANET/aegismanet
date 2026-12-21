@@ -1,0 +1,65 @@
+//! Issue 73: with nobody present, an amateur link set to respond-only sends nothing to
+//! everyone and nothing unprompted.
+
+use std::time::Duration;
+
+use am_host::config::{ComponentRef, DriverConfig, NodeConfig, UnattendedMode};
+use am_host::{Node, Registry};
+
+async fn ham_node(medium: &str, unattended: UnattendedMode) -> Node {
+    let mut cfg = NodeConfig::default();
+    cfg.node.state_dir = std::env::temp_dir().join(format!(
+        "am-attend-{}",
+        am_host::util::hex(&am_host::util::random_bytes::<8>())
+    ));
+    cfg.components.forwarder = ComponentRef {
+        kind: "dtn".into(),
+        config: toml::Table::new(),
+    };
+    cfg.components.store = ComponentRef {
+        kind: "memory".into(),
+        config: toml::Table::new(),
+    };
+    cfg.operator.unattended = unattended;
+    cfg.drivers.push(DriverConfig {
+        name: "air".into(),
+        kind: "sim".into(),
+        enabled: true,
+        config: toml::from_str(&format!(
+            "medium = '{medium}'\ncarrier = 'amateur'\ncertification = 'amateur'\nstation_id = true"
+        ))
+        .unwrap(),
+    });
+    let mut r = Registry::with_builtins();
+    am_router::register(&mut r);
+    let n = Node::start(cfg, r, None).await.unwrap();
+    n.enable_amateur("ea4xx", true, "licensed").unwrap();
+    n
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_respond_only_node_sends_nothing_unprompted() {
+    let m = format!(
+        "attend-{}",
+        am_host::util::hex(&am_host::util::random_bytes::<4>())
+    );
+    // b: nobody present, respond-only.
+    let b = ham_node(&m, UnattendedMode::RespondOnly).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // a: attended, sending as usual.
+    let a = ham_node(&m, UnattendedMode::Off).await;
+    a.set_attended(true);
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+
+    let link = &b.links()[0];
+    assert!(
+        link.envelope.may_transmit && link.envelope.respond_only,
+        "{link:?}"
+    );
+    let c = &b.forwarder_status()["counters"];
+    assert_eq!(c["frames_out"], 0, "{c}");
+    assert!(c["respond_only_withheld"].as_u64().unwrap() > 0, "{c}");
+    assert_eq!(b.radio_log(0)["radio_links"][0]["respond_only"], true);
+    a.shutdown();
+    b.shutdown();
+}

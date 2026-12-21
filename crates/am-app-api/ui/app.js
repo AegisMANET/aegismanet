@@ -823,7 +823,9 @@ const views = {
       ["Profile", s.profile + " / " + s.mesh_mode], ["Links up", s.links],
       ["Policy", s.components.policy], ["Forwarder", s.components.forwarder], ["Store", s.components.store],
       ["Amateur mode", s.amateur_mode ? "on, " + s.callsign + " (declared " + new Date(s.licence_declared_ms).toLocaleString() + ")" : "off"],
-      ["Operator", s.attended ? "attended" : "unattended"],
+      ["Operator", s.attended
+        ? "attended" + (s.attended_until_ms ? " until " + new Date(s.attended_until_ms).toLocaleTimeString() + " unless you act here" : "")
+        : "nobody present (unattended)"],
     ].concat(r && r.gateways ? [["Internet gateways", gatewaySummary(r)]] : [])));
     if (r) v.append(el("h3", {}, "Nodes in contact"), neighbours(r));
     if (r && r.backbone && r.backbone.map) v.append(el("h3", {}, "Gateway map"), gatewayMap(r.backbone.map));
@@ -986,7 +988,10 @@ const views = {
         table(["Id", "Description", "Mesh mode", "Licence"], p.profiles.map((x) => [x.id, x.description, x.mesh_mode, x.requires_licence ? "required" : "none"]))),
       meshMode,
       amateur,
-      el("fieldset", {}, el("legend", {}, "Operator"), el("label", {}, att, " an operator is present (attended operation)")),
+      el("fieldset", {}, el("legend", {}, "Operator"), el("label", {}, att, " an operator is present (attended operation)"),
+        el("p", { class: "muted" }, s.attended && s.attended_until_ms
+          ? "Lapses at " + new Date(s.attended_until_ms).toLocaleTimeString() + " unless someone acts here; any change you make renews it."
+          : "Attendance lapses after a period without operator activity; amateur links then follow their unattended setting.")),
       el("fieldset", {}, el("legend", {}, "Components"), el("div", {}, "policy ", pol), el("div", {}, "forwarder ", fwd)));
   },
   async messages(v) {
@@ -1246,10 +1251,22 @@ async function events() {
       const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
       const data = chunk.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).join("\n");
       if (data && data.includes('"event":"alert"')) { try { onAlert(JSON.parse(data)); } catch {} }
+      if (data && data.includes('"event":"attendance-lapsing"') && me.admin) { try { onLapsing(JSON.parse(data)); } catch {} }
       if (data && /"event":"(config|driver)"/.test(data)) { clearTimeout(savedTimer); savedTimer = setTimeout(refreshSaved, 300); }
       if (data) { const log = $("#log"); log.textContent = new Date().toLocaleTimeString() + " " + data + "\n" + log.textContent.slice(0, 20000); }
     }
   }
+}
+
+// Attendance is about to lapse (issue 73): offer to confirm that someone is still here.
+function onLapsing(ev) {
+  const box = $("#alerts");
+  const row = el("div", { class: "alert" },
+    el("div", {}, el("b", {}, "Operator attendance lapses at " + new Date(ev.at_ms).toLocaleTimeString()),
+      el("span", {}, "Amateur links then follow their unattended setting.")),
+    el("button", { class: "act", on: { click: async () => { await api("PUT", "/operator", { attended: true }); row.remove(); } } }, "I am still here"),
+    el("button", { class: "act", on: { click: () => row.remove() } }, "Dismiss"));
+  box.prepend(row);
 }
 
 // Alerts: a received message matched one of the node's alert rules. Sender and text come

@@ -26,6 +26,10 @@
 //! the driver hands the TNC one frame at a time, so a dial change cannot affect a
 //! backlog.
 //!
+//! **Unattended** (issue 73): while no operator is present, `allowed_unattended`
+//! replaces `allowed` (for example the automatic-control segments of US 47 CFR
+//! 97.221); an HF amateur link without it does not transmit unattended.
+//!
 //! **Transmit watchdog** (issue 76): while the link runs, the driver reads the PTT once
 //! a second. A transmitter keyed well past the end of what the TNC was given (10 s), or
 //! for longer than `max_keyed_s` in one go, is unkeyed through the control program, the
@@ -90,6 +94,12 @@ pub struct RigConfig {
     /// mode are checked.
     #[serde(default)]
     pub allowed: Vec<FrequencyRange>,
+    /// Segments for unattended (automatic) operation, used instead of `allowed` while no
+    /// operator is present (issue 73), for example the automatic-control sub-bands of
+    /// US 47 CFR 97.221. Empty: `allowed` applies, except on HF amateur links, which do
+    /// not transmit unattended without them.
+    #[serde(default)]
+    pub allowed_unattended: Vec<FrequencyRange>,
     /// A good read-back is trusted this long before the next one, seconds (0: read the
     /// dial before every frame).
     #[serde(default = "default_recheck")]
@@ -190,6 +200,7 @@ type Shared = Arc<Mutex<Option<Box<dyn Rig + Send>>>>;
 pub struct RigGuard {
     cfg: RigConfig,
     amateur: bool,
+    attended: bool,
     dial_hz: u64,
     rig: Shared,
     good_until: Option<Instant>,
@@ -211,15 +222,37 @@ impl RigGuard {
         Self {
             cfg,
             amateur,
+            attended: true,
             dial_hz,
             rig: Arc::new(Mutex::new(None)),
             good_until: None,
         }
     }
 
+    /// Whether an operator is present; while not, `allowed_unattended` applies.
+    pub fn set_attended(&mut self, attended: bool) {
+        if attended != self.attended {
+            self.attended = attended;
+            self.good_until = None;
+        }
+    }
+
     fn plan(&self, read_hz: u64) -> DialPlan {
         let [lo, hi] = self.cfg.signal_hz;
-        let allowed = if self.cfg.allowed.is_empty() && self.amateur {
+        let unattended = !self.attended && self.amateur;
+        let allowed = if unattended && !self.cfg.allowed_unattended.is_empty() {
+            self.cfg
+                .allowed_unattended
+                .iter()
+                .map(|r| Segment {
+                    low_hz: r.low_hz,
+                    high_hz: r.high_hz,
+                })
+                .collect()
+        } else if unattended && self.dial_hz < am_rig::bands::HF_TOP_HZ {
+            // Unattended HF without automatic-operation segments: nothing.
+            Vec::new()
+        } else if self.cfg.allowed.is_empty() && self.amateur {
             // No segments given: the amateur band of the frequency the link is meant to
             // be on (none: nothing is allowed).
             am_rig::bands::amateur_band(self.dial_hz)
@@ -412,10 +445,28 @@ mod tests {
             (p.allowed[0].low_hz, p.allowed[0].high_hz),
             (144_000_000, 146_000_000)
         );
-        assert!(RigGuard::new(c, 146_520_000, true)
+        assert!(RigGuard::new(c.clone(), 146_520_000, true)
             .plan(0)
             .allowed
             .is_empty());
+        // Unattended (issue 73): the unattended segments where given; none on HF
+        // without them.
+        let mut u = c;
+        u.allowed = vec![FrequencyRange {
+            low_hz: 14_000_000,
+            high_hz: 14_350_000,
+        }];
+        let mut g = RigGuard::new(u.clone(), 14_105_000, true);
+        assert_eq!(g.plan(14_105_000).allowed.len(), 1);
+        g.set_attended(false);
+        assert!(g.plan(14_105_000).allowed.is_empty());
+        u.allowed_unattended = vec![FrequencyRange {
+            low_hz: 14_101_000,
+            high_hz: 14_112_000,
+        }];
+        let mut g = RigGuard::new(u, 14_105_000, true);
+        g.set_attended(false);
+        assert_eq!(g.plan(14_105_000).allowed[0].low_hz, 14_101_000);
         assert!(toml::from_str::<RigConfig>("kind = \"omnirig\"\naddress = \"x\"\n").is_err());
     }
 

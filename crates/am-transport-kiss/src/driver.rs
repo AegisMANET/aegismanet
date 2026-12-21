@@ -398,7 +398,7 @@ impl KissDriver {
         let mut stuck = false;
         // Station identification (issue 75): the operator's callsign, and plain-text ID
         // frames where the AX.25 address cannot carry it in full.
-        let op_call = ctx.operator_callsign.clone();
+        let op_call = ctx.operator.clone();
         let mut ids = am_host::station_id::IdTimer::new();
         let mut call_refused: Option<String> = None;
         if let Some(g) = guard.as_ref().filter(|g| g.wants_tune()) {
@@ -462,7 +462,7 @@ impl KissDriver {
                 () = tokio::time::sleep_until(next_at), if take && !paced => {}
                 () = sleep_until_opt(ids.due_at()), if ids.due_at().is_some() && !stuck => {
                     // The exchange went quiet: identify in full once.
-                    let call = self.on_air_call(op_call.borrow().as_deref());
+                    let call = self.on_air_call(op_call.borrow().callsign.as_deref());
                     if let Ok((src, Some(full))) = call {
                         let bytes = kiss::encode(self.cfg.port, &ax25::encode_id(&src, &full));
                         if wr.write_all(&bytes).await.is_err() {
@@ -514,6 +514,8 @@ impl KissDriver {
                         continue;
                     }
                     if let Some(g) = guard.as_mut() {
+                        // Nobody present: the unattended segments apply (issue 73).
+                        g.set_attended(op_call.borrow().attended);
                         match g.clear_to_send().await {
                             Ok(()) if refused => {
                                 refused = false;
@@ -534,7 +536,7 @@ impl KissDriver {
                     }
                     let payload = match self.cfg.profile {
                         RadioProfile::AmateurTnc => {
-                            let call = self.on_air_call(op_call.borrow().as_deref());
+                            let call = self.on_air_call(op_call.borrow().callsign.as_deref());
                             let (src, full) = match call {
                                 Ok(c) => {
                                     if call_refused.take().is_some() {

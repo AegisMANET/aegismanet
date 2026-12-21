@@ -69,6 +69,11 @@ pub enum NodeEvent {
     },
     /// Profile, policy, forwarder or operator settings changed.
     Config,
+    /// Operator attendance lapses soon unless the operator confirms (issue 73).
+    AttendanceLapsing {
+        /// When, ms since the Unix epoch.
+        at_ms: u64,
+    },
     /// A received message matched an alert rule (see [`crate::alerts`]).
     Alert {
         /// The rule's name.
@@ -141,6 +146,9 @@ pub struct NodeStatus {
     pub callsign: Option<String>,
     /// Operator present.
     pub attended: bool,
+    /// When attendance lapses without operator activity (ms since the Unix epoch);
+    /// `None` when not attended or when it does not lapse.
+    pub attended_until_ms: Option<u64>,
     /// Amateur mode: callsign plus licence declaration on record.
     pub amateur_mode: bool,
     /// The operator designated this node a gateway: it keeps the shared person
@@ -225,8 +233,14 @@ struct Inner {
     /// Airtime meters of links that went down, kept so that a link that comes back
     /// does not start with a fresh duty-cycle budget.
     meters: Mutex<HashMap<LinkId, crate::txq::DutyMeter>>,
-    /// The operator's callsign in amateur mode, for drivers (issue 75).
-    operator_call: tokio::sync::watch::Sender<Option<String>>,
+    /// The operator's callsign in amateur mode and presence, for drivers (issues 73,
+    /// 75).
+    operator_call: tokio::sync::watch::Sender<crate::driver::OperatorOnAir>,
+    /// Attendance lapses then without operator activity (`u64::MAX`: never); `None`:
+    /// nobody present (issue 73).
+    attended_until: Mutex<Option<u64>>,
+    /// The lapse warning for the current period went out.
+    attendance_warned: std::sync::atomic::AtomicBool,
     drivers: Mutex<BTreeMap<String, DriverInstance>>,
     link_tx: mpsc::Sender<LinkEvent>,
     bus: broadcast::Sender<NodeEvent>,
@@ -360,6 +374,18 @@ impl std::fmt::Debug for Node {
     }
 }
 
+/// When attendance confirmed at `now` lapses: `for_s` later, or never for 0.
+const fn attendance_end(now: u64, for_s: u64) -> u64 {
+    if for_s == 0 {
+        u64::MAX
+    } else {
+        now.saturating_add(for_s.saturating_mul(1000))
+    }
+}
+
+/// Warn this long before attendance lapses.
+const ATTENDANCE_WARN_MS: u64 = 10 * 60_000;
+
 fn check_licence(p: &ModeProfile, cfg: &NodeConfig) -> Result<(), HostError> {
     if p.requires_licence && !cfg.operator.licensed() {
         return Err(HostError::Refused(format!(
@@ -420,11 +446,18 @@ impl Node {
         let (link_tx, link_rx) = mpsc::channel(1024);
         let (bus, _) = broadcast::channel(1024);
         let drivers = cfg.drivers.clone();
-        let operator_call = cfg
+        let attended_until = cfg
             .operator
-            .licensed()
-            .then(|| cfg.operator.callsign.clone())
-            .flatten();
+            .attended
+            .then(|| attendance_end(util::now_ms(), cfg.operator.attended_for_s));
+        let operator_call = crate::driver::OperatorOnAir {
+            callsign: cfg
+                .operator
+                .licensed()
+                .then(|| cfg.operator.callsign.clone())
+                .flatten(),
+            attended: attended_until.is_some(),
+        };
         let node = Self {
             inner: Arc::new(Inner {
                 gateway: crate::gateway::GatewayDirectory::default(),
@@ -451,6 +484,8 @@ impl Node {
                 links: RwLock::new(BTreeMap::new()),
                 meters: Mutex::new(HashMap::new()),
                 operator_call: tokio::sync::watch::Sender::new(operator_call),
+                attended_until: Mutex::new(attended_until),
+                attendance_warned: std::sync::atomic::AtomicBool::new(false),
                 drivers: Mutex::new(BTreeMap::new()),
                 link_tx,
                 bus,
@@ -1527,7 +1562,13 @@ impl Node {
             ]),
             links: self.inner.links.read().expect("lock").len(),
             callsign: cfg.operator.callsign.clone(),
-            attended: cfg.operator.attended,
+            attended: self.attended_now(),
+            attended_until_ms: self
+                .inner
+                .attended_until
+                .lock()
+                .expect("lock")
+                .filter(|t| *t != u64::MAX),
             amateur_mode: cfg.operator.licensed(),
             gateway: self.is_gateway(),
             licence_declared_ms: cfg.operator.licence_declared_ms,
@@ -1607,27 +1648,38 @@ impl Node {
             .collect()
     }
 
-    fn envelope_for(&self, caps: &crate::caps::LinkCapabilities) -> crate::policy::Envelope {
+    fn envelope_for(
+        &self,
+        id: &str,
+        caps: &crate::caps::LinkCapabilities,
+    ) -> crate::policy::Envelope {
+        let attended = self.attended_now();
         let cfg = self.inner.cfg.read().expect("lock");
         let profile = self.active_profile();
         let ctx = PolicyContext {
             profile: &profile,
             callsign: cfg.operator.callsign.as_deref().filter(|c| !c.is_empty()),
-            attended: cfg.operator.attended,
+            attended,
             licence_declared: cfg.operator.licensed(),
+            unattended: cfg.operator.unattended_for(id),
         };
         let policy = self.inner.policy.read().expect("lock").clone();
         policy.envelope(&ctx, caps)
     }
 
     fn recompute_envelopes(&self) {
-        // Every operator change passes here: tell the drivers the callsign to send.
+        // Every operator change passes here: tell the drivers the callsign to send and
+        // whether anyone is present.
         let call = {
             let cfg = self.inner.cfg.read().expect("lock");
-            cfg.operator
-                .licensed()
-                .then(|| cfg.operator.callsign.clone())
-                .flatten()
+            crate::driver::OperatorOnAir {
+                callsign: cfg
+                    .operator
+                    .licensed()
+                    .then(|| cfg.operator.callsign.clone())
+                    .flatten(),
+                attended: self.attended_now(),
+            }
         };
         self.inner.operator_call.send_if_modified(|c| {
             let changed = *c != call;
@@ -1647,7 +1699,7 @@ impl Node {
                 Some(l) => l.view.caps.clone(),
                 None => continue,
             };
-            let env = self.envelope_for(&caps);
+            let env = self.envelope_for(&id, &caps);
             let view = {
                 let mut links = self.inner.links.write().expect("lock");
                 let Some(l) = links.get_mut(&id) else {
@@ -1724,7 +1776,7 @@ impl Node {
                 control,
                 confirms,
             } => {
-                let envelope = self.envelope_for(&caps);
+                let envelope = self.envelope_for(&id, &caps);
                 if !envelope.reasons.is_empty() {
                     tracing::info!(link = %id, reasons = ?envelope.reasons, "link restricted");
                 }
@@ -1839,6 +1891,7 @@ impl Node {
     }
 
     fn on_tick(&self) {
+        self.check_attendance();
         self.run_forwarder(ForwarderInput::Tick);
         let now = util::now_ms();
         let q = Query {
@@ -2203,9 +2256,74 @@ impl Node {
         Ok(name)
     }
 
-    /// Set whether an operator is present; envelopes are recomputed.
+    /// Whether an operator is present now: attendance was confirmed and has not lapsed
+    /// (issue 73).
+    #[must_use]
+    pub fn attended_now(&self) -> bool {
+        self.inner
+            .attended_until
+            .lock()
+            .expect("lock")
+            .is_some_and(|t| util::now_ms() < t)
+    }
+
+    /// An operator did something at this node (an admin's request): attendance, where
+    /// the operator has said they are present, lasts another period.
+    pub fn operator_activity(&self) {
+        let for_s = {
+            let cfg = self.inner.cfg.read().expect("lock");
+            if !cfg.operator.attended {
+                return;
+            }
+            cfg.operator.attended_for_s
+        };
+        let was = self.attended_now();
+        *self.inner.attended_until.lock().expect("lock") =
+            Some(attendance_end(util::now_ms(), for_s));
+        self.inner
+            .attendance_warned
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if !was {
+            tracing::info!("operator back: attended operation");
+            self.recompute_envelopes();
+            self.emit(NodeEvent::Config);
+        }
+    }
+
+    /// Lapse attendance that has run out, and warn before it does (issue 73).
+    fn check_attendance(&self) {
+        use std::sync::atomic::Ordering;
+        let now = util::now_ms();
+        let until = *self.inner.attended_until.lock().expect("lock");
+        let Some(t) = until.filter(|t| *t != u64::MAX) else {
+            return;
+        };
+        if now >= t {
+            *self.inner.attended_until.lock().expect("lock") = None;
+            tracing::warn!("operator attendance lapsed: unattended operation");
+            self.recompute_envelopes();
+            self.emit(NodeEvent::Config);
+        } else if t - now <= ATTENDANCE_WARN_MS
+            && !self.inner.attendance_warned.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(in_s = (t - now) / 1000, "operator attendance lapses soon");
+            self.emit(NodeEvent::AttendanceLapsing { at_ms: t });
+        }
+    }
+
+    /// Set whether an operator is present; envelopes are recomputed. Saying so starts a
+    /// new attendance period.
     pub fn set_attended(&self, attended: bool) {
-        self.inner.cfg.write().expect("lock").operator.attended = attended;
+        let for_s = {
+            let mut cfg = self.inner.cfg.write().expect("lock");
+            cfg.operator.attended = attended;
+            cfg.operator.attended_for_s
+        };
+        *self.inner.attended_until.lock().expect("lock") =
+            attended.then(|| attendance_end(util::now_ms(), for_s));
+        self.inner
+            .attendance_warned
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         self.recompute_envelopes();
         self.emit(NodeEvent::Config);
     }
@@ -2395,6 +2513,14 @@ impl Node {
                 );
             } else {
                 self.inner.cfg.write().expect("lock").operator = new.operator.clone();
+                if new.operator.attended != old.operator.attended
+                    || new.operator.attended_for_s != old.operator.attended_for_s
+                {
+                    *self.inner.attended_until.lock().expect("lock") = new
+                        .operator
+                        .attended
+                        .then(|| attendance_end(util::now_ms(), new.operator.attended_for_s));
+                }
                 r.applied.push("[operator]".into());
                 self.recompute_envelopes();
             }
@@ -2545,7 +2671,7 @@ impl Node {
                             .trust
                             .to_config()
                             .unwrap_or_default(),
-                        operator_callsign: self.inner.operator_call.subscribe(),
+                        operator: self.inner.operator_call.subscribe(),
                     };
                     inst.status = match driver.start(ctx) {
                         Ok(()) => {

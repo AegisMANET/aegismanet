@@ -1,5 +1,6 @@
 //! Daemon configuration (`am-node.toml`).
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -204,7 +205,7 @@ pub fn default_state_dir() -> PathBuf {
 }
 
 /// `[operator]`
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct OperatorSection {
     /// Amateur callsign, if the operator holds a licence.
@@ -214,13 +215,75 @@ pub struct OperatorSection {
     /// Unix epoch). Amateur mode needs both; changing the callsign clears it.
     #[serde(default)]
     pub licence_declared_ms: Option<u64>,
-    /// An operator is present. Amateur transmission needs it until automatic-operation
-    /// segments are modelled.
+    /// An operator is present. It is a statement that lapses: after `attended_for_s`
+    /// without operator activity (a request by an admin, or confirming again) the node
+    /// runs as unattended until the operator returns (issue 73).
     #[serde(default)]
     pub attended: bool,
+    /// How long attendance lasts after the last operator activity, seconds (default four
+    /// hours; 0: it does not lapse).
+    #[serde(default = "default_attended_for")]
+    pub attended_for_s: u64,
+    /// What amateur links do with nobody present: `off` (default, no transmission),
+    /// `respond-only` (no idents, beacons or unsolicited frames; answer stations that
+    /// called this node) or `full`.
+    #[serde(default)]
+    pub unattended: UnattendedMode,
+    /// Per-link exceptions to `unattended`, keyed by link id (`tnc/radio`) or driver
+    /// instance name (`tnc`), so VHF and HF links can differ.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unattended_links: BTreeMap<String, UnattendedMode>,
+}
+
+/// Default attendance period: four hours.
+pub const DEFAULT_ATTENDED_FOR_S: u64 = 4 * 3600;
+
+const fn default_attended_for() -> u64 {
+    DEFAULT_ATTENDED_FOR_S
+}
+
+/// What an amateur link does while no operator is present (issue 73).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnattendedMode {
+    /// Does not transmit.
+    #[default]
+    Off,
+    /// Answers stations that call it; sends nothing unprompted.
+    RespondOnly,
+    /// Operates as when attended (automatic operation the operator is responsible for,
+    /// within the rig's `allowed_unattended` segments where given).
+    Full,
+}
+
+impl Default for OperatorSection {
+    fn default() -> Self {
+        Self {
+            callsign: None,
+            licence_declared_ms: None,
+            attended: false,
+            attended_for_s: DEFAULT_ATTENDED_FOR_S,
+            unattended: UnattendedMode::Off,
+            unattended_links: BTreeMap::new(),
+        }
+    }
 }
 
 impl OperatorSection {
+    /// The unattended mode for a link: its own entry, its driver instance's, or the
+    /// default.
+    #[must_use]
+    pub fn unattended_for(&self, link: &str) -> UnattendedMode {
+        self.unattended_links
+            .get(link)
+            .or_else(|| {
+                link.split_once('/')
+                    .and_then(|(inst, _)| self.unattended_links.get(inst))
+            })
+            .copied()
+            .unwrap_or(self.unattended)
+    }
+
     /// Amateur mode is available: a callsign and a self-declaration of licence.
     #[must_use]
     pub fn licensed(&self) -> bool {

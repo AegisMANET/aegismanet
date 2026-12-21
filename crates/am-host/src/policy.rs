@@ -30,6 +30,10 @@ pub struct Envelope {
     pub allows_public_broadcast: bool,
     /// Every transmission must identify the station.
     pub station_id_required: bool,
+    /// Nobody is present and the link runs respond-only (issue 73): nothing to
+    /// everyone and nothing unsolicited; only answers to stations that called this node.
+    #[serde(default)]
+    pub respond_only: bool,
     /// Duty-cycle cap in permille.
     pub duty_cycle_cap_permille: u16,
     /// Why anything is restricted, for the operator.
@@ -47,6 +51,8 @@ pub struct PolicyContext<'a> {
     pub attended: bool,
     /// The operator has declared a licence for `callsign` (amateur mode).
     pub licence_declared: bool,
+    /// What this link does while nobody is present (issue 73).
+    pub unattended: crate::config::UnattendedMode,
 }
 
 /// Computes envelopes and admits messages to links.
@@ -121,11 +127,26 @@ impl PolicyProvider for BaselinePolicy {
             tx = false;
             reasons.push("unverified transmitters may only be used on amateur bands".into());
         }
+        let mut respond_only = false;
         if tx && amateur && !ctx.attended {
-            // Automatic operation is limited to certain segments (US 47 CFR 97.221);
-            // the segment check needs am-regulatory, so refuse until then.
-            tx = false;
-            reasons.push("unattended amateur operation is not supported yet".into());
+            // Nobody present (attendance lapsed or never confirmed): the link's
+            // unattended mode decides (issue 73). Automatic operation is limited to
+            // certain segments (US 47 CFR 97.221); the rig guard keeps an unattended
+            // link inside `allowed_unattended`.
+            match ctx.unattended {
+                crate::config::UnattendedMode::Off => {
+                    tx = false;
+                    reasons.push(
+                        "no operator present, and unattended amateur operation is off for this link"
+                            .into(),
+                    );
+                }
+                crate::config::UnattendedMode::RespondOnly => {
+                    respond_only = true;
+                    reasons.push("no operator present: respond-only".into());
+                }
+                crate::config::UnattendedMode::Full => {}
+            }
         }
         if tx && amateur && !caps.station_id {
             tx = false;
@@ -139,6 +160,7 @@ impl PolicyProvider for BaselinePolicy {
             allows_encrypted,
             allows_public_broadcast: rule.allows_public_broadcast,
             station_id_required: amateur,
+            respond_only: respond_only && tx,
             // The tighter of the profile's rule and what the link reports for its band.
             duty_cycle_cap_permille: caps
                 .duty_cycle_permille
@@ -200,6 +222,7 @@ mod tests {
             callsign: call,
             attended: true,
             licence_declared: build,
+            unattended: crate::config::UnattendedMode::Off,
         }
     }
 
@@ -223,6 +246,13 @@ mod tests {
         let mut away = ctx(ham, Some("EA4XX"), true);
         away.attended = false;
         assert!(!p.envelope(&away, &handheld()).may_transmit);
+        // Nobody present: the link's unattended mode decides (issue 73).
+        away.unattended = crate::config::UnattendedMode::RespondOnly;
+        let env = p.envelope(&away, &handheld());
+        assert!(env.may_transmit && env.respond_only, "{env:?}");
+        away.unattended = crate::config::UnattendedMode::Full;
+        let env = p.envelope(&away, &handheld());
+        assert!(env.may_transmit && !env.respond_only, "{env:?}");
     }
 
     #[test]
