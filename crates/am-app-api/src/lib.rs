@@ -132,8 +132,16 @@ async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response
     if !host_allowed(req.headers(), &st) {
         return (StatusCode::MISDIRECTED_REQUEST, "unexpected Host header").into_response();
     }
+    // API answers carry archives, recovery codes and messages: never keep them in a cache.
+    let api = req.uri().path().starts_with("/api/");
     let mut r = next.run(req).await;
     let h = r.headers_mut();
+    if api {
+        h.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         header::HeaderValue::from_static("nosniff"),
