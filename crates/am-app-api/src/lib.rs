@@ -137,11 +137,19 @@ async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response
     // Reads (the UI's polling) do not count.
     let changes =
         req.method() != axum::http::Method::GET && req.method() != axum::http::Method::HEAD;
+    // API answers carry archives, recovery codes and messages: never keep them in a cache.
+    let api = req.uri().path().starts_with("/api/");
     let mut r = next.run(req).await;
     if changes && r.status().is_success() {
         st.node.operator_activity();
     }
     let h = r.headers_mut();
+    if api {
+        h.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         header::HeaderValue::from_static("nosniff"),
