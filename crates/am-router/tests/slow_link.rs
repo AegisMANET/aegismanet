@@ -3,8 +3,14 @@
 //! Each node runs the `kiss` driver against its own simulated TNC on a TCP socket. The
 //! TNCs share one half-duplex channel with perfect carrier sense: a frame waits for the
 //! channel, holds it for its key-up plus its bytes at the bit rate, and then reaches
-//! every other TNC. Frames can be dropped on purpose to test recovery. This is kinder
-//! than a real channel (no collisions, no noise), so a failure here is a real one.
+//! every other TNC. Frames can be dropped on purpose to test recovery. By default this
+//! is kinder than a real channel (no collisions, no noise), so a failure here is a real
+//! one. A channel can also be given imperfect carrier sense (a station does not hear a
+//! transmission for its first few ms, so two that start close together collide and
+//! neither frame arrives) with p-persistent access, as KISS TNCs use, and random frame
+//! loss.
+//!
+//! These run in CI with `cargo test --workspace` (about three minutes). Issue 78.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -49,13 +55,50 @@ struct OnAir {
     from: usize,
     kind: u8,
     dropped: bool,
+    /// It overlapped another transmission: nobody received it.
+    collided: bool,
     /// Frames still waiting in the sending TNC behind this one when it went on air.
     behind: usize,
     /// How long it held the channel, ms.
     air_ms: u64,
 }
 
-async fn node(tnc_port: u16, extra: &str) -> Node {
+/// How the simulated channel behaves.
+#[derive(Debug, Clone, Copy)]
+struct Medium {
+    bps: u64,
+    /// A transmission is heard only this long after it starts (0: at once, and no two
+    /// stations ever transmit together).
+    sense_ms: u64,
+}
+
+const SLOW: Medium = Medium {
+    bps: BPS,
+    sense_ms: 0,
+};
+
+/// KISS p-persistence (p = 64/256) and slot time, as TNCs default to.
+const PERSIST: u64 = 64;
+const SLOT_MS: u64 = 100;
+
+/// Loses about `percent` of all frames, the same ones on every run.
+fn random_loss(percent: u64) -> Loss {
+    Arc::new(move |i, kind, nth, _| {
+        let mut x = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (u64::from(kind) << 32)
+            ^ (nth as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 31;
+        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 29;
+        if x % 100 < percent {
+            Fate::Lost
+        } else {
+            Fate::Arrives
+        }
+    })
+}
+
+async fn node_at(tnc_port: u16, extra: &str, bps: u64) -> Node {
     let mut cfg = NodeConfig::default();
     cfg.node.state_dir = std::env::temp_dir().join(format!(
         "am-slow-link-{}",
@@ -70,7 +113,7 @@ async fn node(tnc_port: u16, extra: &str) -> Node {
         config: toml::Table::new(),
     };
     let config: toml::Table = toml::from_str(&format!(
-        "profile = 'reference-node'\nmtu = {MTU}\nbitrate_bps = {BPS}\n\
+        "profile = 'reference-node'\nmtu = {MTU}\nbitrate_bps = {bps}\n\
          link = {{ type = 'tcp', address = '127.0.0.1:{tnc_port}' }}\n{extra}"
     ))
     .unwrap();
@@ -93,16 +136,78 @@ async fn nodes(n: usize, loss: Loss) -> (Vec<Node>, Arc<Mutex<Vec<OnAir>>>) {
 
 /// Start `n` nodes on one simulated channel, with more `kiss` driver settings.
 async fn nodes_with(n: usize, loss: Loss, extra: &str) -> (Vec<Node>, Arc<Mutex<Vec<OnAir>>>) {
+    nodes_on(n, loss, extra, SLOW).await
+}
+
+/// Start `n` nodes on a channel that behaves as `medium` says.
+async fn nodes_on(
+    n: usize,
+    loss: Loss,
+    extra: &str,
+    medium: Medium,
+) -> (Vec<Node>, Arc<Mutex<Vec<OnAir>>>) {
     let mut ns = Vec::new();
     let mut streams = Vec::new();
     for _ in 0..n {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        ns.push(node(l.local_addr().unwrap().port(), extra).await);
+        ns.push(node_at(l.local_addr().unwrap().port(), extra, medium.bps).await);
         streams.push(l.accept().await.unwrap().0);
     }
     let log = Arc::new(Mutex::new(Vec::new()));
-    air(streams, log.clone(), loss);
+    air(streams, log.clone(), loss, medium);
     (ns, log)
+}
+
+/// A transmission in progress on a channel with imperfect carrier sense.
+struct Tx {
+    start: Instant,
+    end: Instant,
+    collided: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Wait for the channel as a p-persistent TNC whose carrier sense is `sense_ms` late,
+/// then take it: returns whether this transmission collided, once it is over.
+async fn transmit(txs: &Mutex<Vec<Tx>>, sense_ms: u64, air_ms: u64, rng: &mut u64) -> bool {
+    use std::sync::atomic::Ordering;
+    let sense = Duration::from_millis(sense_ms);
+    loop {
+        let busy_until = {
+            let mut t = txs.lock().unwrap();
+            let now = Instant::now();
+            t.retain(|x| x.end > now);
+            t.iter()
+                .filter(|x| now.duration_since(x.start) >= sense)
+                .map(|x| x.end)
+                .max()
+        };
+        if let Some(end) = busy_until {
+            tokio::time::sleep_until(end.into()).await;
+            continue;
+        }
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        if *rng % 256 < PERSIST {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(SLOT_MS)).await;
+    }
+    let mine = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let mut t = txs.lock().unwrap();
+        let now = Instant::now();
+        for x in t.iter().filter(|x| x.end > now) {
+            x.collided.store(true, Ordering::Relaxed);
+            mine.store(true, Ordering::Relaxed);
+        }
+        t.push(Tx {
+            start: now,
+            end: now + Duration::from_millis(air_ms),
+            collided: mine.clone(),
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(air_ms)).await;
+    mine.load(Ordering::Relaxed)
 }
 
 /// Router frame kind of a KISS data frame (port byte, then the router frame), without
@@ -111,8 +216,14 @@ fn kind_of(kiss: &[u8]) -> u8 {
     kiss.get(4).map_or(0, |k| k & 0x3f)
 }
 
-fn air(streams: Vec<tokio::net::TcpStream>, log: Arc<Mutex<Vec<OnAir>>>, loss: Loss) {
+fn air(
+    streams: Vec<tokio::net::TcpStream>,
+    log: Arc<Mutex<Vec<OnAir>>>,
+    loss: Loss,
+    medium: Medium,
+) {
     let channel = Arc::new(tokio::sync::Mutex::new(()));
+    let txs = Arc::new(Mutex::new(Vec::<Tx>::new()));
     let mut writers = Vec::new();
     let mut readers = Vec::new();
     for s in streams {
@@ -146,22 +257,33 @@ fn air(streams: Vec<tokio::net::TcpStream>, log: Arc<Mutex<Vec<OnAir>>>, loss: L
         let channel = channel.clone();
         let log = log.clone();
         let loss = loss.clone();
+        let txs = txs.clone();
         tokio::spawn(async move {
             let mut sent_of_kind = [0usize; 16];
+            let mut rng = 0x2545_F491_4F6C_DD1D_u64 ^ (i as u64 + 1);
             while let Some(f) = rx.recv().await {
-                let guard = channel.lock().await;
                 let behind = rx.len();
-                let air_ms = TXDELAY_MS + (f.len() as u64 + 2) * 8 * 1000 / BPS;
-                tokio::time::sleep(Duration::from_millis(air_ms)).await;
-                drop(guard);
+                let air_ms = TXDELAY_MS + (f.len() as u64 + 2) * 8 * 1000 / medium.bps;
+                let collided = if medium.sense_ms == 0 {
+                    let _guard = channel.lock().await;
+                    tokio::time::sleep(Duration::from_millis(air_ms)).await;
+                    false
+                } else {
+                    transmit(&txs, medium.sense_ms, air_ms, &mut rng).await
+                };
                 let kind = kind_of(&f);
                 let nth = sent_of_kind[usize::from(kind & 15)];
                 sent_of_kind[usize::from(kind & 15)] += 1;
-                let fate = loss(i, kind, nth, &f);
+                let fate = if collided {
+                    Fate::Lost
+                } else {
+                    loss(i, kind, nth, &f)
+                };
                 log.lock().unwrap().push(OnAir {
                     from: i,
                     kind,
                     dropped: fate == Fate::Lost,
+                    collided,
                     behind,
                     air_ms,
                 });
@@ -670,4 +792,121 @@ async fn a_lost_piece_is_sent_again_alone() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_last_piece_is_sent_again_alone() {
     one_lost_piece_is_sent_again_alone(4).await;
+}
+
+/// Issue 78: a 1 kB message (several pieces) gets through when one frame in ten is
+/// lost, idents, hellos, pieces and acks alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_1kb_message_survives_ten_percent_frame_loss() {
+    let (ns, log) = nodes(2, random_loss(10)).await;
+    until("contact", 60, || (open_contacts(&ns[0]) == 1).then_some(())).await;
+    ns[0]
+        .submit(&Principal::user("alice"), chat(&ns[1], 1000), None)
+        .unwrap();
+    until("delivery", 150, || received(&ns[1], 1000).then_some(())).await;
+    let log = log.lock().unwrap();
+    let lost = log.iter().filter(|f| f.dropped).count();
+    assert!(
+        lost > 0,
+        "the loss model lost nothing in {} frames",
+        log.len()
+    );
+    drop(log);
+    for n in &ns {
+        n.shutdown();
+    }
+}
+
+/// Issue 78: three stations sending at once on a channel whose carrier sense is late
+/// (two that start within 60 ms of each other collide) all get their messages through.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_get_through_on_a_channel_with_collisions() {
+    let medium = Medium {
+        bps: BPS,
+        sense_ms: 60,
+    };
+    let (ns, log) = nodes_on(3, lossless(), "", medium).await;
+    until("contacts", 90, || {
+        ns.iter().all(|n| open_contacts(n) == 2).then_some(())
+    })
+    .await;
+    for i in 0..3 {
+        ns[i]
+            .submit(
+                &Principal::user("alice"),
+                chat(&ns[(i + 1) % 3], 300 + i),
+                None,
+            )
+            .unwrap();
+    }
+    for i in 0..3 {
+        until("delivery", 180, || {
+            received(&ns[(i + 1) % 3], 300 + i).then_some(())
+        })
+        .await;
+    }
+    let log = log.lock().unwrap();
+    eprintln!(
+        "{} frames, {} collided",
+        log.len(),
+        log.iter().filter(|f| f.collided).count()
+    );
+    drop(log);
+    for n in &ns {
+        n.shutdown();
+    }
+}
+
+/// Issue 72 against the channel: the airtime a node reports for its link is the
+/// airtime it took on the channel, within the difference in framing estimates.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_link_statistics_match_the_channel() {
+    let (ns, log) = nodes(2, lossless()).await;
+    until("contact", 60, || (open_contacts(&ns[0]) == 1).then_some(())).await;
+    ns[0]
+        .submit(&Principal::user("alice"), chat(&ns[1], 1000), None)
+        .unwrap();
+    until("delivery", 90, || received(&ns[1], 1000).then_some(())).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let reported = ns[0].forwarder_status()["links"][0]["stats"]["air_sent_ms"]["total"]
+        .as_u64()
+        .unwrap();
+    let on_air: u64 = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| f.from == 0)
+        .map(|f| f.air_ms)
+        .sum();
+    let diff = reported.abs_diff(on_air);
+    assert!(
+        diff * 5 <= on_air,
+        "reported {reported} ms, channel {on_air} ms"
+    );
+    for n in &ns {
+        n.shutdown();
+    }
+}
+
+/// Issue 78: at 9600 bit/s five idle stations leave the channel nearly free.
+#[tokio::test(flavor = "multi_thread")]
+async fn five_idle_nodes_at_9600_bit_s_use_little_of_the_channel() {
+    let medium = Medium {
+        bps: 9600,
+        sense_ms: 0,
+    };
+    let (ns, log) = nodes_on(5, lossless(), "", medium).await;
+    until("contacts", 60, || {
+        ns.iter().all(|n| open_contacts(n) == 4).then_some(())
+    })
+    .await;
+    let t0 = Instant::now();
+    let before: u64 = log.lock().unwrap().iter().map(|f| f.air_ms).sum();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let used: u64 = log.lock().unwrap().iter().map(|f| f.air_ms).sum::<u64>() - before;
+    let share = used as f64 / t0.elapsed().as_millis() as f64;
+    assert!(share < 0.15, "idle channel {:.0} % busy", share * 100.0);
+    for n in &ns {
+        n.shutdown();
+    }
 }
