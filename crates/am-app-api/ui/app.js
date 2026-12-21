@@ -168,6 +168,11 @@ function orgColour(org) {
 }
 // What a click on the gateway map shows: the cells at that point, each with buttons to
 // copy its id or address a message to it, and the gateway's details if one was clicked.
+// Message classes as the composer offers them. The node refuses the ones in
+// NEEDS_CREDENTIAL from anyone without a responder credential (am-host MessageClass).
+const CLASSES = [["chat", "Chat"], ["reunification", "Reunification (safe / looking for)"], ["status", "Status"], ["sos", "SOS (distress)"],
+  ["triage", "Triage"], ["bulletin", "Bulletin"], ["responder-ops", "Responder operations"], ["sos-ack", "SOS acknowledgement"], ["experiment", "Experiment (test traffic)"]];
+const NEEDS_CREDENTIAL = new Set(["sos-ack", "responder-ops", "bulletin"]);
 let composeTo = null; // { kind, to } for the Messages page to start with
 function composeMessage(kind, to) { composeTo = { kind, to }; show("messages"); }
 function cellRow(label, c, what) {
@@ -339,7 +344,7 @@ async function api(method, path, body, raw) {
   // 401 means the node no longer knows this session (it expired, or the node restarted):
   // back to sign-in rather than an error over pages that still show the old data. Only for
   // the token sent, so a late answer to a request from before a fresh sign-in is ignored.
-  if (r.status === 401 && sent) { if (sent === token) signedOut(); throw new Error("signed out"); }
+  if (r.status === 401 && sent) { if (sent === token) signedOut(true); throw new Error("signed out"); }
   if (!r.ok) {
     const m = (data && data.error) || r.statusText;
     if (data && data.needs_card) showErr(CARD_NEEDED); else showErr(m);
@@ -358,10 +363,11 @@ async function downloadAdif() {
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 
-// Forget the session and everything shown under it, and show the sign-in form.
+// Forget the session and everything shown under it, and show the sign-in form. `expired`:
+// the node ended the session (say so), rather than the person signing out.
 let eventsAbort = null;
-function signedOut() {
-  token = ""; me = null; current = null;
+function signedOut(expired) {
+  token = ""; me = null; current = null; showSeq++;
   sessionStorage.removeItem("am-token");
   clearInterval(refreshTimer); refreshTimer = null;
   if (eventsAbort) { eventsAbort.abort(); eventsAbort = null; }
@@ -369,13 +375,23 @@ function signedOut() {
   for (const v of document.querySelectorAll(".view")) { v.classList.add("hidden"); if (v.id !== "v-events") v.replaceChildren(); }
   $("#log").textContent = "";
   $("#tabs").replaceChildren();
+  $("#subtabs").replaceChildren(); $("#subtabs").classList.add("hidden");
   $("#who").textContent = "";
-  $("#unsaved").classList.add("hidden");
+  for (const x of ["#unsaved", "#sign-out", "#emergency-toggle", "#conn"]) $(x).classList.add("hidden");
+  $("#alerts").replaceChildren();
+  setEmergency(false);
+  history.replaceState(null, "", location.pathname);
   $("#toast").style.display = "none";
-  $("#login-note").classList.remove("hidden");
+  $("#login-note").classList.toggle("hidden", !expired);
   $("#login").classList.remove("hidden");
   $("#p-name").focus();
 }
+async function signOut() {
+  if (isDirty() && !confirm("This page has changes that are not applied. Sign out and discard them?")) return;
+  try { await api("POST", "/persons/sign-out"); } catch { /* the session is gone either way */ }
+  if (token) signedOut(false);
+}
+$("#sign-out").addEventListener("click", signOut);
 
 // ---- pending changes ---------------------------------------------------------------
 // A page with settings stages edits and registers how to apply them; nothing changes on the
@@ -409,13 +425,13 @@ $("#discard").addEventListener("click", () => show(current, true));
 $("#save-now").addEventListener("click", () => saveFile().catch(() => {}));
 $("#emergency-toggle").addEventListener("click", () => {
   const on = !emergency;
+  if (isDirty() && !confirm("This page has changes that are not applied. Leave and discard them?")) return;
   if (!on && emergencyByNode && !confirm("This node is in emergency mode. Show the full screen anyway?")) return;
   if (on) localStorage.setItem("am-emergency", "1");
   else if (emergencyByNode) localStorage.setItem("am-emergency", "0");
   else localStorage.removeItem("am-emergency");
   setEmergency(on);
-  drawTabs();
-  show(on ? "messages" : me.person ? "me" : "status");
+  show(defaultPage(), true);
 });
 window.addEventListener("beforeunload", (e) => { if (isDirty()) { e.preventDefault(); e.returnValue = ""; } });
 
@@ -632,7 +648,9 @@ function addPersonForm(after) {
     let r;
     try { r = await api("POST", "/persons", { full_name: full.value, name: handle.value, password: pw.value, list_in_directory: list.checked, card_factor: card.checked, keep: keep.checked }); }
     catch { return; } finally { go.disabled = false; go.textContent = "Create person"; }
-    pw.value = pw2.value = ""; full.value = handle.value = ""; edited = false; list.checked = true; card.checked = false; keep.checked = true;
+    pw.value = pw2.value = ""; full.value = handle.value = ""; edited = false; list.checked = true; card.checked = false;
+    const kept = keep.checked;
+    keep.checked = true;
     const save = () => download(r.file_name, r.archive);
     save();
     out.replaceChildren(el("fieldset", {}, el("legend", {}, "Created: hand this to the person"),
@@ -640,7 +658,7 @@ function addPersonForm(after) {
       table(["", ""], [["Fingerprint", r.fingerprint], ["Listed in the directory", r.listed ? "yes" : "no"],
         ["Archive file", el("span", {}, r.file_name + " (downloaded) ", el("button", { class: "act", on: { click: save } }, "Download again"))]]),
       el("p", {}, el("strong", {}, "Recovery code: "), el("code", {}, r.recovery_code)),
-      el("p", { class: "warn" }, "The recovery code alone recovers this identity" + (r.card_factor ? ", and the archive cannot be opened without it" : "") + ". Have the person write it down and keep it apart from the archive. It is shown only now, and this node does not keep it or the password." + (keep.checked || r.kept ? " This node keeps the locked archive, so they can sign in here with their name and password." : "")),
+      el("p", { class: "warn" }, "The recovery code alone recovers this identity" + (r.card_factor ? ", and the archive cannot be opened without it" : "") + ". Have the person write it down and keep it apart from the archive. It is shown only now, and this node does not keep it or the password." + (kept ?" This node keeps the locked archive, so they can sign in here with their name and password." : "")),
       el("button", { class: "act", on: { click: () => out.replaceChildren() } }, "Done")));
     after();
   } } }, "Create person");
@@ -771,7 +789,8 @@ async function peopleTable(box) {
     return [addressLine(e.address), name, lb, adm, e.kept ? "yes" : "", where, e.seen_min ? new Date(e.seen_min * 60000).toLocaleDateString() : "",
       e.node_admin ? "" : el("button", { class: "act", on: { click: async () => {
         if (!confirm("Forget " + e.address + " at this node? Their directory entry, kept archive and admin rights here go, and they are signed out. They can sign in again with their archive file.")) return;
-        await api("DELETE", "/people/" + e.identity_id); peopleTable(box);
+        try { await api("DELETE", "/people/" + e.identity_id); } catch { return; }
+        showOk("Forgot " + e.address); peopleTable(box);
       } } }, "Forget")];
   });
   box.replaceChildren(el("h3", {}, "People"),
@@ -819,19 +838,28 @@ const views = {
     const [s, r] = await Promise.all([api("GET", "/status"), api("GET", "/router").catch(() => null)]);
     learnNames(r); showNodeName(s.name);
     v.replaceChildren(table(["", ""], [
-      ["Node", nodeName(s)], ["Node id", s.node_id], ["Version", s.version], ["Up", s.uptime_s + " s"],
-      ["Profile", s.profile + " / " + s.mesh_mode], ["Links up", s.links],
+      ["Node", nodeName(s)], ["Node id", el("code", {}, s.node_id)], ["Version", s.version], ["Up", dur(s.uptime_s)],
+      ["Profile", [s.profile + " / " + s.mesh_mode, " ", pageLink("mode", "change")]],
+      ["Links up", [String(s.links), " ", pageLink("links", "details")]],
       ["Policy", s.components.policy], ["Forwarder", s.components.forwarder], ["Store", s.components.store],
       ["Amateur mode", s.amateur_mode ? "on, " + s.callsign + " (declared " + new Date(s.licence_declared_ms).toLocaleString() + ")" : "off"],
       ["Operator", s.attended ? "attended" : "unattended"],
-    ].concat(r && r.gateways ? [["Internet gateways", gatewaySummary(r)]] : [])));
+    ].concat(r && r.gateways ? [["Internet gateways", [gatewaySummary(r), " ", pageLink("gateways", "details and map")]]] : [])));
     if (r) v.append(el("h3", {}, "Nodes in contact"), neighbours(r));
-    if (r && r.backbone && r.backbone.map) v.append(el("h3", {}, "Gateway map"), gatewayMap(r.backbone.map));
-    if (r && r.backbone && r.backbone.driver) v.append(thisGateway(s, r));
-    else if (s.gateway) v.append(el("p", { class: "muted" }, "Designated a gateway, but no backbone driver is running: add one on the Drivers page to connect to other gateways. Node key ", el("code", {}, s.node_key), "."));
+  },
+  // Internet gateways: the ones heard nearby, the gateway map, and (on a gateway) what
+  // another gateway needs to connect to this one.
+  async gateways(v) {
+    const [s, r] = await Promise.all([api("GET", "/status"), api("GET", "/router").catch(() => null)]);
+    learnNames(r);
+    if (!r) { v.replaceChildren(el("p", {}, "The active forwarder has no status to show. Choose the 'dtn' forwarder on the ", pageLink("mode", "Mode page"), ".")); return; }
+    v.replaceChildren(el("h3", {}, "Gateways heard nearby"), gatewayTable(r));
+    if (r.backbone && r.backbone.map) v.append(el("h3", {}, "Gateway map"), gatewayMap(r.backbone.map));
+    if (r.backbone && r.backbone.driver) v.append(thisGateway(s, r));
+    else if (s.gateway) v.append(el("p", { class: "muted" }, "Designated a gateway, but no backbone driver is running: add one on the ", pageLink("drivers", "Drivers page"), " to connect to other gateways. Node key ", el("code", {}, s.node_key), "."));
   },
   async links(v) {
-    const [ls, r] = await Promise.all([api("GET", "/links"), api("GET", "/router")]);
+    const [ls, r] = await Promise.all([api("GET", "/links"), api("GET", "/router").catch(() => null)]);
     learnNames(r);
     // Peers heard comes from the forwarder; a forwarder with no status leaves the column out.
     const heard = r ? new Map(r.links.map((l) => [l.id, l.peers])) : null;
@@ -841,9 +869,9 @@ const views = {
         el("span", { class: l.envelope.may_transmit ? "ok" : "bad" }, l.envelope.may_transmit ? "yes" : "no"),
         l.envelope.allows_encrypted ? "yes" : "no", l.envelope.reasons.join("; ")].concat(heard ? [peers(l.id)] : []))));
     if (me.admin) v.append(el("p", { class: "muted" }, "A node across a router or a VPN tunnel is not discovered. Add it by address on the ",
-      el("a", { href: "#", on: { click: (e) => { e.preventDefault(); show("drivers"); } } }, "Drivers page"), ", under Peers by address."));
+      pageLink("drivers", "Drivers page"), ", under Peers by address."));
   },
-  async drivers(v) {
+  async drivers(v, ctx) {
     const [d] = await Promise.all([api("GET", "/drivers"), loadNames()]);
     const blank = JSON.stringify({ name: "sim1", kind: "sim", enabled: true, config: { medium: "lab" } }, null, 2);
     const body = (i) => ({ name: i.name, kind: i.kind, enabled: i.enabled, config: i.config });
@@ -881,7 +909,8 @@ const views = {
       return tr;
     });
     const peers = peerSection(d);
-    setPending({
+    if (ctx.stale()) return;
+    if (me.admin) setPending({
       dirty: () => toggled.size > 0 || removed.size > 0 || ta.value !== loaded || peers.dirty(),
       apply: async () => {
         let edited = null;
@@ -922,30 +951,38 @@ const views = {
       el("h3", {}, "Driver kinds in this build"),
       table(["Kind", "Interface", ""], d.kinds.map((k) => [k.kind, k.interface, k.summary])));
     if (me.admin) v.append(...hostHardware(await api("GET", "/interfaces"), d.instances, open));
-    if (me.admin && current === "drivers") refreshTimer = setInterval(() => {
-      if (current === "drivers" && !document.hidden) api("GET", "/drivers").then((x) => {
-        for (const i of x.instances) statusCells.get(i.name)?.(i.status);
-        peers.refresh(x.instances);
-      }).catch(() => {});
-    }, 3000);
+    if (me.admin) every(ctx, 3000, () => api("GET", "/drivers").then((x) => {
+      for (const i of x.instances) statusCells.get(i.name)?.(i.status);
+      peers.refresh(x.instances);
+    }));
   },
-  async mode(v) {
-    const p = await api("GET", "/profiles");
-    const c = await api("GET", "/components");
-    const s = await api("GET", "/status");
-    const sel = el("select", {}, p.profiles.map((x) => { const o = el("option", { value: x.id }, x.title + " (" + x.id + ")"); if (x.id === p.active) o.selected = true; return o; }));
-    const am = await api("GET", "/amateur");
-    const call = el("input", { value: am.callsign || "", placeholder: "callsign", size: 10 });
+  async mode(v, ctx) {
+    const [p, c, s, am] = await Promise.all([api("GET", "/profiles"), api("GET", "/components"), api("GET", "/status"), api("GET", "/amateur")]);
+    if (ctx.stale()) return;
+    // Everyone sees the settings; only an admin can change them.
+    const ro = !me.admin;
+    const sel = el("select", { "aria-label": "Mode profile" }, p.profiles.map((x) => { const o = el("option", { value: x.id }, x.title + " (" + x.id + ")"); if (x.id === p.active) o.selected = true; return o; }));
+    const call = el("input", { value: am.callsign || "", placeholder: "callsign", size: 10, "aria-label": "Callsign", autocomplete: "off" });
     const decl = el("input", { type: "checkbox" });
     const att = el("input", { type: "checkbox" }); att.checked = s.attended;
+    // Amateur mode applies at once, so it would drop staged edits: ask first.
+    const amateurAct = async (method, body) => {
+      if (isDirty() && !confirm("The other changes on this page are not applied yet and will be lost. Go on?")) return;
+      try { await api(method, "/amateur", body); } catch { return; }
+      show("mode", true); refreshSaved();
+    };
     const amateur = am.enabled
       ? el("fieldset", {}, el("legend", {}, "Amateur mode"),
           el("p", {}, "On for " + am.callsign + ", declared " + new Date(am.declared_ms).toLocaleString() + "."),
-          el("button", { class: "act", on: { click: async () => { await api("DELETE", "/amateur"); show("mode", true); refreshSaved(); } } }, "Turn amateur mode off"))
+          ro ? "" : el("button", { class: "act", on: { click: () => amateurAct("DELETE") } }, "Turn amateur mode off"))
       : el("fieldset", {}, el("legend", {}, "Amateur mode"),
-          el("p", { class: "muted" }, "Amateur radios can transmit only in amateur mode. Traffic on amateur links is never encrypted and carries your callsign."),
-          call, el("p", {}, el("label", {}, decl, " " + am.declaration)),
-          el("button", { class: "act", on: { click: async () => { await api("PUT", "/amateur", { callsign: call.value, declaration: decl.checked }); show("mode", true); refreshSaved(); } } }, "Turn amateur mode on"));
+          el("p", { class: "muted" }, "Off. Amateur radios can transmit only in amateur mode. Traffic on amateur links is never encrypted and carries the operator's callsign."),
+          ...(ro ? [] : [call, el("p", {}, el("label", {}, decl, " " + am.declaration)),
+            el("button", { class: "act", on: { click: () => {
+              if (!call.value.trim()) { showErr("Enter the operator's callsign."); call.focus(); return; }
+              if (!decl.checked) { showErr("Tick the declaration to turn amateur mode on."); return; }
+              amateurAct("PUT", { callsign: call.value.trim(), declaration: true });
+            } } }, "Turn amateur mode on")]));
     // Declaring an emergency keeps amateur mode: the node moves to the emergency
     // counterpart of its profile (licensed -> licensed-emergency).
     const inEmergency = s.mesh_mode === "emergency";
@@ -953,8 +990,9 @@ const views = {
       el("p", { class: "muted" }, inEmergency
         ? "This node is in emergency mode (profile " + p.active + "). SOS and Responder traffic go first."
         : "Declaring an emergency puts SOS and Responder traffic first. Amateur links stay on if amateur mode is on."),
-      el("button", { class: "act", on: { click: async () => {
+      ro ? "" : el("button", { class: "act", on: { click: async () => {
         if (!inEmergency && !confirm("Declare an emergency on this node?")) return;
+        if (isDirty() && !confirm("The other changes on this page are not applied yet and will be lost. Go on?")) return;
         await api("PUT", "/mesh-mode", { mode: inEmergency ? "normal" : "emergency" });
         show("mode", true); refreshSaved();
       } } }, inEmergency ? "End emergency" : "Declare emergency"));
@@ -962,6 +1000,7 @@ const views = {
     // buttons because turning it on needs the declaration.
     const pick = (which) => el("select", { "aria-label": which }, c.available[which].map((k) => { const o = el("option", { value: k }, k); if (k === c.active[which].kind) o.selected = true; return o; }));
     const pol = pick("policy"), fwd = pick("forwarder");
+    for (const x of [sel, att, pol, fwd]) x.disabled = ro;
     const was = { profile: sel.value, attended: att.checked, policy: pol.value, forwarder: fwd.value };
     const now = () => ({ profile: sel.value, attended: att.checked, policy: pol.value, forwarder: fwd.value });
     const mark = () => {
@@ -982,22 +1021,33 @@ const views = {
       },
     });
     v.replaceChildren(
+      ro ? el("p", { class: "muted" }, "Only an administrator of this node can change these settings.") : "",
       el("fieldset", {}, el("legend", {}, "Mode profile"), sel,
         table(["Id", "Description", "Mesh mode", "Licence"], p.profiles.map((x) => [x.id, x.description, x.mesh_mode, x.requires_licence ? "required" : "none"]))),
       meshMode,
       amateur,
       el("fieldset", {}, el("legend", {}, "Operator"), el("label", {}, att, " an operator is present (attended operation)")),
-      el("fieldset", {}, el("legend", {}, "Components"), el("div", {}, "policy ", pol), el("div", {}, "forwarder ", fwd)));
+      el("fieldset", {}, el("legend", {}, "Components"), el("div", {}, el("label", {}, "Policy ", pol)), el("div", {}, el("label", {}, "Forwarder ", fwd))));
   },
-  async messages(v) {
-    const [inbox] = await Promise.all([api("GET", "/messages?view=inbox&limit=100"), loadNames()]);
-    const sent = await api("GET", "/messages?view=sent&limit=100");
+  async messages(v, ctx) {
     if (!formDefs) formDefs = await api("GET", "/forms").catch(() => []);
-    const cls = el("select", {}, ["chat", "reunification", "status", "experiment", "sos", "triage", "bulletin", "responder-ops", "sos-ack"].map((x) => el("option", {}, x)));
-    const kind = el("select", {}, ["node", "channel", "area", "role", "neighbourhood"].map((x) => el("option", {}, x)));
-    const to = el("input", { placeholder: "node id / channel / H3 cell / role / hops", size: 36 });
-    const body = el("textarea", { placeholder: "Message" });
+    if (ctx.stale()) return;
+    // The node refuses classes that need a responder credential from anyone without one,
+    // so they are offered only to responders.
+    const cls = el("select", { "aria-label": "Message class" }, CLASSES.map(([k, t]) => {
+      const o = el("option", { value: k }, t + (NEEDS_CREDENTIAL.has(k) ? " (responders)" : ""));
+      o.disabled = NEEDS_CREDENTIAL.has(k) && !me.responder;
+      return o;
+    }));
+    const KINDS = { node: ["a node", "node id (32 hex digits)"], channel: ["a channel", "channel name"], area: ["an area", "H3 cell, from the gateway map"],
+      role: ["a role", "role name"], neighbourhood: ["nearby nodes", "hops (1 to 255, default 1)"] };
+    const kind = el("select", { "aria-label": "Send to" }, Object.entries(KINDS).map(([k, [t]]) => el("option", { value: k }, t)));
+    const to = el("input", { size: 36, "aria-label": "Address", autocomplete: "off" });
+    const hint = () => { to.placeholder = KINDS[kind.value][1]; };
+    kind.addEventListener("change", hint);
+    const body = el("textarea", { placeholder: "Message", "aria-label": "Message text" });
     if (composeTo) { kind.value = composeTo.kind; to.value = composeTo.to; composeTo = null; }
+    hint();
     const destination = () => {
       const k = kind.value, t = to.value.trim();
       return k === "node" ? { kind: k, id: t } : k === "channel" ? { kind: k, name: t } : k === "area" ? { kind: k, cell: t }
@@ -1014,20 +1064,33 @@ const views = {
       return null;
     };
     const checkAddress = () => { const p = addressProblem(); if (p) { showErr(p); to.focus(); } return !p; };
-    const send = async () => {
+    // After a send the page keeps the address, so a reply or a second message goes to the
+    // same place; only the lists are redrawn.
+    const busy = async (btn, f) => { btn.disabled = true; try { await f(); } catch { /* shown by api() */ } finally { btn.disabled = false; } };
+    const sendBtn = el("button", { class: "act" }, "Send");
+    sendBtn.addEventListener("click", () => busy(sendBtn, async () => {
       if (!checkAddress()) return;
+      if (!body.value.trim()) { showErr("Type a message."); body.focus(); return; }
       await api("POST", "/messages", { class: cls.value, destination: destination(), body: body.value });
-      body.value = ""; show("messages");
-    };
+      body.value = ""; showOk("Sent"); drawLists().catch(() => {});
+    }));
     // Typed forms (ICS-213, resource request, welfare): fields from the node's public tables.
-    const pickForm = el("select", {}, formDefs.map((f) => el("option", { value: f.kind }, f.title)));
+    // Each form has its own class; one that needs a responder credential is offered only to responders.
+    const usable = (f) => me.responder || !NEEDS_CREDENTIAL.has(f.class);
+    const pickForm = el("select", { "aria-label": "Form" }, formDefs.map((f) => {
+      const o = el("option", { value: f.kind }, f.title + (NEEDS_CREDENTIAL.has(f.class) ? " (responders)" : ""));
+      o.disabled = !usable(f);
+      return o;
+    }));
+    const firstUsable = formDefs.find(usable);
+    if (firstUsable) pickForm.value = firstUsable.kind;
     const grid = el("div", { class: "formgrid" });
     let inputs = {};
     const localNow = () => { const d = new Date(); d.setSeconds(0, 0); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
+    const formDef = () => formDefs.find((x) => x.kind === pickForm.value);
     const drawForm = () => {
-      const f = formDefs.find((x) => x.kind === pickForm.value);
+      const f = formDef();
       if (!f) { grid.replaceChildren(); return; }
-      cls.value = f.class;
       inputs = {};
       grid.replaceChildren(...f.fields.flatMap((d) => {
         const id = "form-" + d.name;
@@ -1043,43 +1106,62 @@ const views = {
     };
     pickForm.addEventListener("change", drawForm);
     drawForm();
-    const sendForm = async () => {
-      if (!checkAddress()) return;
+    const formBtn = el("button", { class: "act" }, "Send form");
+    formBtn.addEventListener("click", () => busy(formBtn, async () => {
+      const f = formDef();
+      if (!f || !checkAddress()) return;
       const fields = {};
       for (const [name, [d, input]] of Object.entries(inputs)) {
         const x = input.value.trim();
-        if (!x) continue;
+        if (!x) { if (d.required) { showErr(d.label + " is required."); input.focus(); return; } continue; }
         fields[name] = d.type === "time" ? Math.floor(new Date(x).getTime() / 1000) : d.type === "count" ? Number(x) : x;
       }
-      await api("POST", "/messages", { class: cls.value, destination: destination(), body: "", form: { kind: pickForm.value, fields } });
-      showOk("Form sent"); show("messages");
-    };
+      await api("POST", "/messages", { class: f.class, destination: destination(), body: "", form: { kind: f.kind, fields } });
+      showOk("Form sent"); drawForm(); drawLists().catch(() => {});
+    }));
     const text = (b) => el("div", { class: "pre" }, b);
-    const fmt = (m) => [new Date(m.created_ms).toLocaleString(), m.message.class, nodeRef(m.source_node), m.state.state, text(m.message.body)];
+    const when = (m) => new Date(m.created_ms).toLocaleString();
     const dest = (d) => d.kind === "node" ? nodeRef(d.id, "node ") : d.kind === "channel" ? "#" + d.name : d.kind === "role" ? "role " + d.role
-      : d.kind === "area" ? "area " + d.cell : "neighbourhood (" + d.hops + " hops)";
+      : d.kind === "area" ? "area " + d.cell : "nearby (" + d.hops + " hop" + (d.hops === 1 ? "" : "s") + ")";
+    const from = (m) => m.sender_name ? [m.sender_name, " ", el("span", { class: "muted" }, nodeRef(m.source_node, "at "))] : nodeRef(m.source_node);
     const pending = (m) => m.state.state === "queued" || m.state.state === "forwarded";
     const state = (m) => m.state.state + (m.state.state === "forwarded" ? " (" + m.state.links + ")" : m.state.reason ? ": " + m.state.reason : "");
     const cancel = (m) => pending(m) && m.message.class !== "sos"
       ? el("button", { class: "act", on: { click: async () => {
           if (!confirm("Withdraw this message? Copies already delivered stay delivered.")) return;
-          await api("POST", "/messages/" + m.id + "/cancel"); showOk("Cancelled; the cancel is spreading"); show("messages", true);
+          try { await api("POST", "/messages/" + m.id + "/cancel"); } catch { return; }
+          showOk("Cancelled; the cancel is spreading"); drawLists().catch(() => {});
         } } }, "Cancel") : "";
-    const where = el("p", {}, "To ", kind, " ", to, " as ", cls);
-    const formBox = el("fieldset", {}, el("legend", {}, "Send a form"), pickForm, grid, el("button", { class: "act", on: { click: sendForm } }, "Send form"));
-    const textBox = el("fieldset", {}, el("legend", {}, "Send text"), body, el("button", { class: "act", on: { click: send } }, "Send"));
+    const lists = el("div");
+    const drawLists = async () => {
+      const [inbox, sent] = await Promise.all([api("GET", "/messages?view=inbox&limit=100"), api("GET", "/messages?view=sent&limit=100"), loadNames()]);
+      if (ctx.stale()) return;
+      lists.replaceChildren(
+        el("h3", {}, "Inbox"),
+        inbox.length ? table(["When", "Class", "From", "To", "State", "Message"], inbox.reverse().map((m) => [when(m), m.message.class, from(m), dest(m.message.destination), m.state.state, text(m.message.body)]))
+          : el("p", { class: "muted" }, "No messages yet. New ones appear here as they arrive."),
+        el("h3", {}, "Sent"),
+        sent.length ? table(["When", "Class", "To", "State", "Message", ""], sent.reverse().map((m) => [when(m), m.message.class, dest(m.message.destination), state(m), text(m.message.body), cancel(m)]))
+          : el("p", { class: "muted" }, "Nothing sent from this sign-in yet."));
+    };
+    await drawLists();
+    if (ctx.stale()) return;
+    // New and changed messages arrive as node events; redraw the lists, not the composer.
+    ctx.onMessage = () => drawLists().catch(() => {});
+    const where = el("p", {}, "To ", kind, " ", to);
+    const formBox = el("fieldset", {}, el("legend", {}, "Send a form"), pickForm, grid, formBtn);
+    const textBox = el("fieldset", {}, el("legend", {}, "Send text"), el("p", {}, el("label", {}, "Class ", cls)), body, sendBtn);
     v.replaceChildren(
       where,
       ...(emergency ? [formBox, el("details", {}, el("summary", {}, "Free text"), textBox)] : [textBox, el("details", {}, el("summary", {}, "Forms (ICS-213, resource request, welfare)"), formBox)]),
-      el("h3", {}, "Inbox"), table(["When", "Class", "From", "State", "Body"], inbox.reverse().map(fmt)),
-      el("h3", {}, "Sent"), table(["When", "Class", "To", "State", "Body", ""],
-        sent.reverse().map((m) => [new Date(m.created_ms).toLocaleString(), m.message.class, dest(m.message.destination), state(m), text(m.message.body), cancel(m)])));
+      lists);
   },
-  async router(v) {
+  async router(v, ctx) {
     const draw = async () => {
       const r = await api("GET", "/router");
       learnNames(r);
-      if (!r) { v.replaceChildren(el("p", {}, "The active forwarder has no status to show. Choose the 'dtn' forwarder on the Mode page.")); return; }
+      if (ctx.stale()) return;
+      if (!r) { v.replaceChildren(el("p", {}, "The active forwarder has no status to show. Choose the 'dtn' forwarder on the ", pageLink("mode", "Mode page"), ".")); return; }
       const c = r.counters;
       const tiers = Object.entries(r.store.by_tier).map(([k, n]) => k + " " + n).join(", ");
       const kv = (pairs) => table(["", ""], pairs);
@@ -1091,8 +1173,7 @@ const views = {
             el("span", { class: x.state === "open" ? "ok" : "warn" }, x.state + (x.peer_is_leaf ? " (leaf)" : "")),
             dur(x.since_s), dur(x.last_heard_s) + " ago", x.bundles_sent, x.bundles_received, x.in_flight || "", x.retries]))
           : el("p", { class: "muted" }, "No contacts. Peers appear here when a link reaches another node."),
-        el("h3", {}, "Internet gateways"),
-        gatewayTable(r),
+        el("p", {}, "Internet gateways: " + gatewaySummary(r) + ". ", pageLink("gateways", "Gateways page")),
         el("h3", {}, "Held messages (" + r.store.held + " of " + r.store.limit + "; " + tiers + ")"),
         r.store.bundles.length ? table(["Id", "Origin", "Class", "To", "Tier", "Copies", "Hops", "Age", "Expires in"],
           r.store.bundles.map((b) => [b.id, b.own ? "this node" : "carried", b.class, b.to, b.tier, b.copies,
@@ -1108,7 +1189,7 @@ const views = {
           ["Bad signatures (bundles / cancels)", c.invalid + " / " + c.bad_cancel_signatures], ["Expired and dropped", c.expired_dropped],
           ["Cancels sent", c.cancels_sent], ["Refused by the link policy", c.refused_by_host],
           ["Frames in / out", c.frames_in + " / " + c.frames_out], ["Bytes in / out", c.bytes_in + " / " + c.bytes_out]]),
-        el("h3", {}, "Settings"),
+        el("h3", {}, "Router settings"),
         kv([["Channels received", r.channels.map((x) => x.name).join(", ")], ["Fan-out copy budget", r.fanout_copies],
           ["Hello refresh", r.hello_refresh_s + " s"], ["Next sequence number", r.next_seq], ["Kept on disk", r.persist ? "yes" : "no"],
           ["Policing", "demoted " + (r.policing.demoted_unsigned + r.policing.demoted_uncredentialed + r.policing.demoted_rate) + ", quota evictions " + r.policing.quota_evictions]]),
@@ -1116,11 +1197,11 @@ const views = {
           table(["Class", "Unicast", "Fan-out"], r.lifetimes.map((x) => [x.class, dur(x.unicast_s), dur(x.fanout_s)]))));
     };
     await draw();
-    refreshTimer = setInterval(() => { if (current === "router" && !document.hidden) draw().catch(() => {}); }, 2000);
+    every(ctx, 2000, draw);
   },
   // The radio log: stations worked on licence-free and amateur links (like a QSO log)
   // and a timeline of every frame sent or heard there.
-  async radio(v) {
+  async radio(v, ctx) {
     let only = null;
     const status = { heard: ["heard", "warn", "Its frames reached this node; nothing shows it heard this node."],
       called: ["called", "muted", "This node sent to it; nothing of it reached this node."],
@@ -1133,7 +1214,8 @@ const views = {
       : [Number(last).toFixed(1) + unit, avg != null ? el("span", { class: "muted" }, " (avg " + Number(avg).toFixed(1) + ")") : ""]);
     const draw = async () => {
       const r = await api("GET", "/radio-log?limit=500");
-      if (!r) { v.replaceChildren(el("p", {}, "The active forwarder keeps no radio log. Choose the 'dtn' forwarder on the Mode page.")); return; }
+      if (ctx.stale()) return;
+      if (!r) { v.replaceChildren(el("p", {}, "The active forwarder keeps no radio log. Choose the 'dtn' forwarder on the ", pageLink("mode", "Mode page"), ".")); return; }
       for (const x of r.stations) if (x.name) nodeNames[x.peer] = x.name;
       const tl = only ? r.timeline.filter((e) => e.peer === only) : r.timeline;
       const st = (x) => { const [t, c, why] = status[x.status] || [x.status, "", ""]; return el("span", { class: c, title: why }, t); };
@@ -1144,7 +1226,7 @@ const views = {
             (l.size_cap_bytes != null ? ", messages up to " + l.size_cap_bytes + " bytes" : "") + ")").join(", ") : "none up now") +
           ". Only mesh nodes appear, by the id their frames carry; no message content is logged."),
         el("h3", {}, "Stations (" + r.stations.length + ")"),
-        el("p", {}, el("button", { on: { click: downloadAdif } }, "Download ADIF"),
+        el("p", {}, el("button", { class: "act", on: { click: downloadAdif } }, "Download ADIF"),
           el("span", { class: "muted" }, " Amateur contacts worked both ways, with a callsign and a known frequency, for your logging program.")),
         r.stations.length ? table(["Station", "Callsign", "Status", "Carriers", "Last link", "First heard", "Last heard", "Last sent", "SNR", "RSSI", "Frames in / out", "Overheard", "Messages in / out", "Confirmed / lost"],
           r.stations.map((x) => [pick(x.peer), x.callsign || "", st(x), x.carriers.join(", "), x.last_link, when(x.first_ms), ago(x.last_heard_s), ago(x.last_sent_s),
@@ -1162,7 +1244,7 @@ const views = {
         el("p", { class: "muted" }, "Newest first; " + r.timeline_kept + " of at most " + r.timeline_limit + " entries kept. Repeats of the same frame between the same stations fold into one line."));
     };
     await draw();
-    refreshTimer = setInterval(() => { if (current === "radio" && !document.hidden) draw().catch(() => {}); }, 5000);
+    every(ctx, 5000, draw);
   },
   async users(v) {
     const people = el("div");
@@ -1193,9 +1275,7 @@ const views = {
         ? el("details", {}, el("summary", {}, "Replace the copy of my archive kept here"),
           archiveForm("Replace my archive", "For example after your phone changed your archive. It must be yours; its password becomes the one to sign in here with.", "/persons/me/archive", "Replace", () => show("me")))
         : archiveForm("Keep my archive on this node", "This node does not keep your archive yet. Give it your .aegis file and its password, and you can sign in here with your name and password next time. The copy stays locked by your password.", "/persons/me/archive", "Keep it here", () => show("me")),
-      el("button", { class: "act", on: { click: async () => {
-        await api("POST", "/persons/sign-out"); sessionStorage.removeItem("am-token"); location.reload();
-      } } }, "Sign out"));
+      el("button", { class: "act", on: { click: signOut } }, "Sign out"));
   },
   async directory(v) {
     const q = el("input", { placeholder: "name, e.g. Smith, jane.smith or Jane Smith", size: 32, "aria-label": "Name to look up" });
@@ -1220,35 +1300,129 @@ const views = {
   async events() {},
 };
 
+// ---- menu and navigation -----------------------------------------------------------
+// Two levels: a few sections, each with its pages. The page is in the address (#/router),
+// so reloading keeps it and Back goes to the previous page.
+const MENU = [
+  { id: "me", label: "My identity", pages: [["me", "My identity"]], when: () => !!me.person },
+  { id: "messages", label: "Messages", pages: [["messages", "Inbox and send"], ["directory", "Find people"]] },
+  { id: "network", label: "Network", pages: [["status", "Overview"], ["gateways", "Gateways"], ["router", "Router"], ["radio", "Radio log", () => hasRadio], ["links", "Links"]] },
+  { id: "setup", label: "Node setup", pages: [["drivers", "Drivers"], ["mode", "Mode and licence"], ["users", "People", () => me.admin], ["events", "Event log", () => me.admin]],
+    // In emergency mode the screen is kept to what most people need.
+    when: () => !emergency || me.admin },
+];
+// The sections and pages this person sees now, in order: messages first in an emergency.
+function menu() {
+  const order = emergency ? ["messages", "me", "network", "setup"] : ["me", "messages", "network", "setup"];
+  return order.map((id) => MENU.find((g) => g.id === id))
+    .filter((g) => !g.when || g.when())
+    .map((g) => ({ ...g, pages: g.pages.filter(([, , ok]) => !ok || ok()) }))
+    .filter((g) => g.pages.length);
+}
+const pageAllowed = (name) => menu().some((g) => g.pages.some(([p]) => p === name));
+function defaultPage() { return emergency ? "messages" : me.person ? "me" : "status"; }
+const lastInSection = {};
+function drawTabs() {
+  const groups = menu();
+  const g = groups.find((x) => x.pages.some(([p]) => p === current));
+  $("#tabs").replaceChildren(...groups.map((x) => {
+    const b = el("button", { type: "button", on: { click: () => show(lastInSection[x.id] && x.pages.some(([p]) => p === lastInSection[x.id]) ? lastInSection[x.id] : x.pages[0][0]) } }, x.label);
+    if (x === g) { b.classList.add("on"); b.setAttribute("aria-current", "true"); }
+    return b;
+  }));
+  const sub = $("#subtabs");
+  sub.classList.toggle("hidden", !g || g.pages.length < 2);
+  sub.replaceChildren(...(g ? g.pages : []).map(([p, label]) => {
+    const b = el("button", { type: "button", on: { click: () => show(p) } }, label);
+    if (p === current) { b.classList.add("on"); b.setAttribute("aria-current", "page"); }
+    return b;
+  }));
+  if (g) lastInSection[g.id] = current;
+}
+// A link to another page of the UI.
+function pageLink(page, text) { return el("a", { href: "#/" + page }, text); }
+window.addEventListener("hashchange", () => {
+  if (!me) return;
+  const p = location.hash.replace(/^#\/?/, "");
+  if (p === current) return;
+  if (!pageAllowed(p) || !show(p)) history.replaceState(null, "", "#/" + current);
+});
+
+// Each show() gets a context; a page that is still loading when another is shown finds
+// itself stale and draws nothing more, sets no pending changes and starts no timer.
+let showSeq = 0;
+let pageCtx = null;
+function every(ctx, ms, f) {
+  if (ctx.stale()) return;
+  clearInterval(refreshTimer);
+  refreshTimer = setInterval(() => { if (!ctx.stale() && !document.hidden) f().catch(() => {}); }, ms);
+}
 function show(name, force) {
-  if (!force && isDirty() && !confirm("This page has changes that are not applied. Leave and discard them?")) return;
+  if (!pageAllowed(name)) name = defaultPage();
+  if (!force && isDirty() && !confirm("This page has changes that are not applied. Leave and discard them?")) return false;
   setPending(null);
   clearInterval(refreshTimer); refreshTimer = null;
   current = name;
-  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.v === name);
+  const seq = ++showSeq;
+  const ctx = pageCtx = { stale: () => seq !== showSeq, onMessage: null };
+  if (location.hash !== "#/" + name) history.pushState(null, "", "#/" + name);
+  drawTabs();
   for (const s of document.querySelectorAll(".view")) s.classList.add("hidden");
   const v = $("#v-" + name); v.classList.remove("hidden");
-  views[name](v).catch(() => {});
+  views[name](v, ctx).catch((e) => {
+    // The error was shown as a toast by api(); say so in the page too, with a way back.
+    if (ctx.stale() || !e || e.message === "signed out") return;
+    v.replaceChildren(el("div", { class: "loaderr" }, el("p", {}, "Could not load this page: " + e.message),
+      el("button", { class: "act", on: { click: () => show(name, true) } }, "Try again")));
+  });
+  return true;
 }
 
-let savedTimer;
+// Node events (Server-Sent Events): alerts, config changes for the "not saved" banner,
+// message changes for the Messages page, and the Event log. The stream is opened again
+// after it drops (a node restart, a network blip), so alerts keep coming.
+let savedTimer, msgTimer;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function onEvent(data) {
+  let ev = null;
+  try { ev = JSON.parse(data); } catch { /* shown raw in the log */ }
+  const kind = ev && ev.event;
+  if (kind === "alert") onAlert(ev);
+  if (kind === "config" || kind === "driver") { clearTimeout(savedTimer); savedTimer = setTimeout(refreshSaved, 300); }
+  if (kind === "driver" || kind === "link" || kind === "link-down") checkRadio();
+  if ((kind === "message" || kind === "message-state") && pageCtx && pageCtx.onMessage) {
+    const f = pageCtx.onMessage; clearTimeout(msgTimer); msgTimer = setTimeout(f, 300);
+  }
+  const log = $("#log"); log.textContent = new Date().toLocaleTimeString() + " " + data + "\n" + log.textContent.slice(0, 20000);
+}
 async function events() {
   // EventSource cannot send an Authorization header, so read the SSE stream with fetch.
   const sent = token;
-  eventsAbort = new AbortController();
-  const r = await fetch("/api/v1/events", { headers: { Authorization: "Bearer " + sent }, signal: eventsAbort.signal });
-  if (r.status === 401) { if (sent === token) signedOut(); return; }
-  const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
-  for (;;) {
-    const { value, done } = await rd.read(); if (done) break;
-    buf += dec.decode(value, { stream: true });
-    let i; while ((i = buf.indexOf("\n\n")) >= 0) {
-      const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
-      const data = chunk.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).join("\n");
-      if (data && data.includes('"event":"alert"')) { try { onAlert(JSON.parse(data)); } catch {} }
-      if (data && /"event":"(config|driver)"/.test(data)) { clearTimeout(savedTimer); savedTimer = setTimeout(refreshSaved, 300); }
-      if (data) { const log = $("#log"); log.textContent = new Date().toLocaleTimeString() + " " + data + "\n" + log.textContent.slice(0, 20000); }
+  for (let delay = 2000; sent === token;) {
+    eventsAbort = new AbortController();
+    try {
+      const r = await fetch("/api/v1/events", { headers: { Authorization: "Bearer " + sent }, signal: eventsAbort.signal });
+      if (r.status === 401) { if (sent === token) signedOut(true); return; }
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      $("#conn").classList.add("hidden");
+      delay = 2000;
+      const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
+      for (;;) {
+        const { value, done } = await rd.read(); if (done) break;
+        buf += dec.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
+        let i; while ((i = buf.indexOf("\n\n")) >= 0) {
+          const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+          const data = chunk.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).join("\n");
+          if (data) onEvent(data);
+        }
+      }
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
     }
+    if (sent !== token) return;
+    $("#conn").classList.remove("hidden");
+    await sleep(delay);
+    delay = Math.min(delay * 2, 30000);
   }
 }
 
@@ -1300,13 +1474,13 @@ function setEmergency(on) {
   b.textContent = on ? "Emergency mode on" : "Emergency mode";
 }
 
-let radioTab = [];
-function drawTabs() {
-  const tabs = emergency
-    ? ["messages", "directory"].concat(me.person ? ["me"] : [], ["status", "router"], radioTab, ["links"], me.admin ? ["drivers", "mode", "users", "events"] : [])
-    : (me.person ? ["me"] : []).concat(["status", "router"], radioTab, ["links", "drivers", "mode", "messages", "directory"], me.admin ? ["users", "events"] : []);
-  const label = { users: "People", radio: "Radio log" };
-  $("#tabs").replaceChildren(...tabs.map((t) => el("button", { "data-v": t, on: { click: () => show(t) } }, label[t] || t[0].toUpperCase() + t.slice(1))));
+// The Radio log page is for nodes with a radio link, or a log from one.
+let hasRadio = false;
+async function checkRadio() {
+  const rl = await api("GET", "/radio-log?limit=0").catch(() => null);
+  const was = hasRadio;
+  hasRadio = !!(rl && (rl.radio_links.length || rl.stations.length));
+  if (me && was !== hasRadio) drawTabs();
 }
 
 async function start() {
@@ -1314,19 +1488,20 @@ async function start() {
   sessionStorage.setItem("am-token", token);
   $("#login").classList.add("hidden");
   $("#login-note").classList.add("hidden");
-  $("#who").textContent = (me.person ? me.person.address : me.name) + (me.admin ? " (admin)" : "");
-  // The radio log tab is for nodes with a radio link, or a log from one.
-  const rl = await api("GET", "/radio-log?limit=0").catch(() => null);
-  radioTab = rl && (rl.radio_links.length || rl.stations.length) ? ["radio"] : [];
-  const st = await api("GET", "/status").catch(() => ({}));
+  const who = $("#who");
+  who.textContent = (me.person ? me.person.address : me.name) + (me.admin ? " (admin)" : "");
+  who.title = who.textContent;
+  if (me.person) who.href = "#/me"; else who.removeAttribute("href");
+  const [st] = await Promise.all([api("GET", "/status").catch(() => ({})), checkRadio()]);
   emergencyByNode = st.mesh_mode === "emergency";
   let pref = localStorage.getItem("am-emergency");
   // "Off" only overrides the emergency it was chosen in.
   if (pref === "0" && !emergencyByNode) { localStorage.removeItem("am-emergency"); pref = null; }
   setEmergency(pref === null ? emergencyByNode : pref === "1");
   $("#emergency-toggle").classList.remove("hidden");
-  drawTabs();
-  show(emergency ? "messages" : me.person ? "me" : "status");
+  $("#sign-out").classList.remove("hidden");
+  const asked = location.hash.replace(/^#\/?/, "");
+  show(asked && pageAllowed(asked) ? asked : defaultPage(), true);
   if (st.name) showNodeName(st.name);
   refreshSaved();
   events().catch(() => {});
