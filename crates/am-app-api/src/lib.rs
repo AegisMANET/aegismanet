@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 mod handlers;
+mod metrics;
 mod ui;
 
 use std::net::SocketAddr;
@@ -184,6 +185,18 @@ pub fn router(st: AppState) -> Router {
         .route("/radio-log/adif", get(h::radio_log_adif))
         .route("/events", get(h::events))
         .route("/links", get(h::links))
+        .route("/links/{id}/transmit", put(h::set_link_transmit))
+        .route("/links/{id}/flush", axum::routing::post(h::flush_link))
+        .route("/links/{id}/ident", axum::routing::post(h::send_ident))
+        .route(
+            "/links/{id}/calling-channel",
+            axum::routing::post(h::calling_channel),
+        )
+        .route(
+            "/radio-silence",
+            get(h::radio_controls).put(h::set_radio_silence),
+        )
+        .route("/metrics", get(h::metrics))
         .route("/interfaces", get(h::interfaces))
         .route("/profiles", get(h::profiles))
         .route("/profiles/{id}", put(h::put_profile))

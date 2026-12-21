@@ -846,6 +846,7 @@ const views = {
       ["Operator", s.attended
         ? "attended" + (s.attended_until_ms ? " until " + new Date(s.attended_until_ms).toLocaleTimeString() + " unless you act here" : "")
         : "nobody present (unattended)"],
+      ["Radio silence", s.radio_silence ? el("span", { class: "bad" }, "ordered: no radio link transmits") : "no"],
     ].concat(r && r.gateways ? [["Internet gateways", [gatewaySummary(r), " ", pageLink("gateways", "details and map")]]] : [])));
     if (r) v.append(el("h3", {}, "Nodes in contact"), neighbours(r));
   },
@@ -870,6 +871,24 @@ const views = {
       ls.map((l) => [l.id, l.caps.interface, l.caps.carrier, l.caps.direction, l.caps.mtu,
         el("span", { class: l.envelope.may_transmit ? "ok" : "bad" }, l.envelope.may_transmit ? "yes" : "no"),
         l.envelope.allows_encrypted ? "yes" : "no", l.envelope.reasons.join("; ")].concat(heard ? [peers(l.id)] : []))));
+    // Operator transmit controls (issue 72): they take effect at once and survive a restart.
+    if (me.admin) {
+      const ctl = await api("GET", "/radio-silence");
+      const slotted = new Set(r ? r.links.filter((l) => l.slot && l.slot.count).map((l) => l.id) : []);
+      const act = (label, fn) => el("button", { class: "act", on: { click: async () => { await fn(); show("links", true); } } }, label);
+      v.append(el("h3", {}, "Transmit controls"),
+        el("p", {}, act(ctl.silence ? "Lift radio silence" : "Radio silence: stop all radio transmission",
+          () => api("PUT", "/radio-silence", { on: !ctl.silence }))),
+        el("p", { class: "muted" }, "Radio silence stops every radio link (licence-free, amateur, Bluetooth) and drops what waits in their queues; receiving goes on. A link set to receive only does the same for that link alone. Both stay in force after a restart."),
+        table(["Link", "Queue", "", "", "", ""], ls.map((l) => {
+          const held = ctl.receive_only.includes(l.id);
+          return [l.id, l.queue.units + " units" + (l.queue.oldest_ms ? ", oldest " + dur(Math.round((Date.now() - l.queue.oldest_ms) / 1000)) : ""),
+            act(held ? "Transmit again" : "Receive only", () => api("PUT", "/links/" + encodeURIComponent(l.id) + "/transmit", { enabled: held })),
+            act("Flush queue", () => api("POST", "/links/" + encodeURIComponent(l.id) + "/flush")),
+            act("Ident now", () => api("POST", "/links/" + encodeURIComponent(l.id) + "/ident")),
+            slotted.has(l.id) ? act("Calling channel", () => api("POST", "/links/" + encodeURIComponent(l.id) + "/calling-channel")) : ""];
+        })));
+    }
     if (me.admin) v.append(el("p", { class: "muted" }, "A node across a router or a VPN tunnel is not discovered. Add it by address on the ",
       pageLink("drivers", "Drivers page"), ", under Peers by address."));
   },
@@ -1178,6 +1197,8 @@ const views = {
             el("span", { class: x.state === "open" ? "ok" : "warn" }, x.state + (x.peer_is_leaf ? " (leaf)" : "")),
             dur(x.since_s), dur(x.last_heard_s) + " ago", x.bundles_sent, x.bundles_received, x.in_flight || "", x.retries]))
           : el("p", { class: "muted" }, "No contacts. Peers appear here when a link reaches another node."),
+        el("h3", {}, "Links"),
+        linkStatsTable(r.links),
         el("p", {}, "Internet gateways: " + gatewaySummary(r) + ". ", pageLink("gateways", "Gateways page")),
         el("h3", {}, "Held messages (" + r.store.held + " of " + r.store.limit + "; " + tiers + ")"),
         r.store.bundles.length ? table(["Id", "Origin", "Class", "To", "Tier", "Copies", "Hops", "Age", "Expires in"],
@@ -1394,6 +1415,7 @@ function onEvent(data) {
   const kind = ev && ev.event;
   if (kind === "alert") onAlert(ev);
   if (kind === "attendance-lapsing" && me.admin) onLapsing(ev);
+  if (kind === "notice") onNotice(ev);
   if (kind === "config" || kind === "driver") { clearTimeout(savedTimer); savedTimer = setTimeout(refreshSaved, 300); }
   if (kind === "driver" || kind === "link" || kind === "link-down") checkRadio();
   if ((kind === "message" || kind === "message-state") && pageCtx && pageCtx.onMessage) {
@@ -1430,6 +1452,42 @@ async function events() {
     await sleep(delay);
     delay = Math.min(delay * 2, 30000);
   }
+}
+
+// What each link carried (issue 72): airtime, queue, frames by kind, losses, slot.
+function linkStatsTable(links) {
+  const secs = (ms) => (ms / 1000).toFixed(1) + " s";
+  const share = (ms, per) => (100 * ms / per).toFixed(1) + " %";
+  const kinds = (m) => Object.entries(m || {}).map(([k, c]) => k + " " + c.frames).join(", ");
+  return table(["Link", "Transmit", "Queue", "Airtime sent (min / hour)", "Heard (min / hour)", "Frames sent by kind", "Payload / overhead", "Ack time-outs / resends / given up", "Partials lost", "Not sent", "Slot"],
+    links.map((l) => {
+      const s = l.stats || { sent: {}, air_sent_ms: { minute: 0, hour: 0 }, air_heard_ms: { minute: 0, hour: 0 }, ack_timeouts: 0, resends: 0, flights_given_up: 0, partials_expired: 0, not_sent: 0, sent_payload_bytes: 0, sent_overhead_bytes: 0 };
+      const q = l.queue;
+      return [l.id,
+        el("span", { class: l.transmit ? "ok" : "bad" }, l.transmit ? "yes" : (l.why_not_transmitting || "no")),
+        q ? q.units + " units, " + q.bytes + " B" + (q.oldest_ms ? ", oldest " + dur(Math.round((Date.now() - q.oldest_ms) / 1000)) : "") + (q.air_budget_ms ? ", budget " + secs(q.air_used_ms) + " of " + secs(q.air_budget_ms) : "") : "",
+        secs(s.air_sent_ms.minute) + " (" + share(s.air_sent_ms.minute, 60000) + ") / " + secs(s.air_sent_ms.hour) + " (" + share(s.air_sent_ms.hour, 3600000) + ")",
+        secs(s.air_heard_ms.minute) + " / " + secs(s.air_heard_ms.hour),
+        kinds(s.sent),
+        s.sent_payload_bytes + " / " + s.sent_overhead_bytes + " B",
+        s.ack_timeouts + " / " + s.resends + " / " + s.flights_given_up,
+        s.partials_expired,
+        el("span", { class: l.sending_problem ? "bad" : "" }, s.not_sent + (s.last_not_sent ? " (" + s.last_not_sent + ")" : "")),
+        l.slot ? (l.slot.here ? "slot " + l.slot.here + " with " + (l.slot.partner || "?") : "calling channel") + (l.slot.held ? ", " + l.slot.held + " held" : "") : ""];
+    }));
+}
+
+// A condition on a link (issue 72): shown until it clears.
+function onNotice(n) {
+  const box = $("#alerts");
+  const key = (n.link || "") + "/" + n.condition;
+  for (const row of box.querySelectorAll(".notice")) if (row.dataset.key === key) row.remove();
+  if (n.cleared) return;
+  const row = el("div", { class: "alert notice" },
+    el("div", {}, el("b", {}, (n.link ? n.link + ": " : "") + n.condition.replace(/-/g, " ")), el("span", {}, n.detail)),
+    el("button", { class: "act", on: { click: () => row.remove() } }, "Dismiss"));
+  row.dataset.key = key;
+  box.prepend(row);
 }
 
 // Attendance is about to lapse (issue 73): offer to confirm that someone is still here.

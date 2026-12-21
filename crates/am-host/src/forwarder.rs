@@ -96,6 +96,13 @@ pub enum ForwarderInput<'a> {
         /// Why it could not move; `None`: it did.
         error: Option<&'a str>,
     },
+    /// The operator asked for something on a link (issue 72).
+    Operator {
+        /// Link.
+        link: &'a LinkId,
+        /// What.
+        command: OperatorCommand,
+    },
     /// A keyed [`Action::Transmit`] was handed to a driver that dropped it (a frame of
     /// it) instead of sending it: the rig was off frequency, there was no callsign, or
     /// the frame was too large.
@@ -155,6 +162,31 @@ pub enum Action {
         /// New state.
         state: Lifecycle,
     },
+    /// Tell the operator about a condition (issue 72).
+    Notify(Notice),
+}
+
+/// What an operator can ask a forwarder to do on a link (issue 72).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OperatorCommand {
+    /// Identify the station on the link now.
+    SendIdent,
+    /// Leave any working slot and go back to the calling channel.
+    CallingChannel,
+}
+
+/// A condition the operator should know about, raised by a forwarder (issue 72).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Notice {
+    /// The link concerned, if one is.
+    pub link: Option<LinkId>,
+    /// A short fixed name for the condition, such as `no-acks` or `stuck-bundle`.
+    pub condition: &'static str,
+    /// For the operator.
+    pub detail: String,
+    /// The condition has ended (raised earlier with the same link and name).
+    pub cleared: bool,
 }
 
 /// A pluggable forwarding strategy.

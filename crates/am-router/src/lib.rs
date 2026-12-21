@@ -18,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod linkstats;
 mod payload;
 pub mod radiolog;
 pub mod router;
