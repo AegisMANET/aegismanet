@@ -56,6 +56,10 @@ fn fake_rigctld(dial: Arc<AtomicU64>) -> u16 {
 }
 
 async fn node(tnc_port: u16, rig_port: u16) -> Node {
+    node_with(tnc_port, rig_port, SLOTS).await
+}
+
+async fn node_with(tnc_port: u16, rig_port: u16, slots: [u64; 2]) -> Node {
     let mut cfg = NodeConfig::default();
     cfg.node.state_dir = std::env::temp_dir().join(format!(
         "am-slots-{}",
@@ -74,7 +78,7 @@ async fn node(tnc_port: u16, rig_port: u16) -> Node {
          link = {{ type = 'tcp', address = '127.0.0.1:{tnc_port}' }}\n\
          [rig]\nkind = 'rigctld'\naddress = '127.0.0.1:{rig_port}'\nsettle_ms = 0\nrecheck_s = 0\n\
          tune = true\nslots_hz = [{}, {}]\n",
-        SLOTS[0], SLOTS[1]
+        slots[0], slots[1]
     ))
     .unwrap();
     cfg.drivers.push(DriverConfig {
@@ -174,7 +178,12 @@ async fn a_bundle_moves_to_a_working_slot_and_arrives() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(got, "not delivered; a: {}", a.forwarder_status());
+    assert!(
+        got,
+        "not delivered; a: {}\nb: {}",
+        a.forwarder_status()["counters"],
+        b.forwarder_status()["counters"]
+    );
     // The bundle went out on a working slot, not the calling channel.
     let on_slot = log
         .lock()
@@ -214,6 +223,76 @@ async fn a_bundle_moves_to_a_working_slot_and_arrives() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(back, "still on a slot: {dial_a:?} {dial_b:?}");
+    a.shutdown();
+    b.shutdown();
+}
+
+/// Issue 70: stations whose slot numbers name other frequencies never move together;
+/// the bundle goes on the calling channel and the operator sees why.
+#[tokio::test(flavor = "multi_thread")]
+async fn stations_with_different_slot_tables_stay_on_the_calling_channel() {
+    let (dial_a, dial_b) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (rig_a, rig_b) = (fake_rigctld(dial_a.clone()), fake_rigctld(dial_b.clone()));
+    let (la, lb) = (
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    );
+    let a = node(la.local_addr().unwrap().port(), rig_a).await;
+    // Same slots, other order: slot 1 at b is slot 2 at a.
+    let b = node_with(lb.local_addr().unwrap().port(), rig_b, [SLOTS[1], SLOTS[0]]).await;
+    let ((sa, _), (sb, _)) = (la.accept().await.unwrap(), lb.accept().await.unwrap());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    air(sa, sb, dial_a.clone(), dial_b.clone(), log.clone());
+    let mut found = false;
+    for _ in 0..200 {
+        if a.forwarder_status()["contacts"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|c| c["state"] == "open"))
+        {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(found, "no contact: {}", a.forwarder_status());
+    let sub: Submission = serde_json::from_str(&format!(
+        r#"{{"class":"chat","destination":{{"kind":"node","id":"{}"}},"body":"stay here"}}"#,
+        b.node_id()
+    ))
+    .unwrap();
+    a.submit(&Principal::user("u"), sub, None).unwrap();
+    let mut got = false;
+    for _ in 0..200 {
+        if b.messages(&Query {
+            flow: Some(Flow::Inbound),
+            ..Query::default()
+        })
+        .iter()
+        .any(|m| m.message.body == "stay here")
+        {
+            got = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        got,
+        "not delivered; a: {}\nb: {}",
+        a.forwarder_status()["counters"],
+        b.forwarder_status()["counters"]
+    );
+    // Nobody left the calling channel.
+    assert!(
+        log.lock().unwrap().iter().all(|(d, _)| *d == CALLING),
+        "something went out on a slot"
+    );
+    assert_eq!(b.forwarder_status()["counters"]["slot_table_mismatches"], 1);
+    let links = b.radio_log(0)["radio_links"].clone();
+    assert_eq!(
+        links[0]["slot_table_mismatch"][0].as_str(),
+        Some(a.node_id()),
+        "{links}"
+    );
     a.shutdown();
     b.shutdown();
 }

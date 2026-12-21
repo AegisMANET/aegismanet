@@ -16,7 +16,7 @@
 //! | `Name` | public key (32), name length (1), name (UTF-8), Ed25519 signature (64): the sender's display name |
 //! | `Beacon` | a gateway's signed backbone beacon (`am_catalog::beacon`), opaque |
 //! | `Gateway` | one gateway's signed catalog record (`am_catalog::Record`), opaque: for the gateway map, on local links only |
-//! | `Qsy` | slot (1), flags (1, bit 0: accepted): move to a working slot with the recipient, or (slot 0) back to the calling channel |
+//! | `Qsy` | slot (1), flags (1, bit 0: accepted, bit 1: table follows), slot table hash (4, if flagged): move to a working slot with the recipient, or (slot 0) back to the calling channel |
 //!
 //! This is the router's own framing until `am-wire` defines the mesh-wide bundle
 //! format; the version byte lets the two coexist.
@@ -220,6 +220,10 @@ pub enum Body {
         slot: u8,
         /// An acceptance rather than a proposal.
         ok: bool,
+        /// Hash of the sender's slot table (see `slot_table_hash` in the router), in
+        /// proposals and acceptances, so two stations only move when their slot
+        /// numbers name the same frequencies (issue 70). Flags bit 1, then 4 bytes.
+        table: Option<u32>,
     },
 }
 
@@ -1172,9 +1176,12 @@ impl Frame {
             }
             Body::Beacon(b) => w.extend_from_slice(&b[..b.len().min(BEACON_MAX_BYTES)]),
             Body::Gateway(b) => w.extend_from_slice(&b[..b.len().min(GATEWAY_MAX_BYTES)]),
-            Body::Qsy { slot, ok } => {
+            Body::Qsy { slot, ok, table } => {
                 w.push(*slot);
-                w.push(u8::from(*ok));
+                w.push(u8::from(*ok) | if table.is_some() { 2 } else { 0 });
+                if let Some(t) = table {
+                    w.extend_from_slice(&t.to_be_bytes());
+                }
             }
             Body::NeedKey { .. } => {}
         }
@@ -1413,9 +1420,15 @@ impl Frame {
             K_QSY => {
                 let slot = r.u8()?;
                 let flags = r.u8()?;
+                let table = if flags & 2 != 0 {
+                    Some(u32::from_be_bytes(r.take(4)?.try_into().ok()?))
+                } else {
+                    None
+                };
                 Body::Qsy {
                     slot,
                     ok: flags & 1 != 0,
+                    table,
                 }
             }
             _ => return None,
@@ -1597,9 +1610,15 @@ impl Frame {
             K_QSY => {
                 let slot = r.u8()?;
                 let flags = r.u8()?;
+                let table = if flags & 2 != 0 {
+                    Some(u32::from_be_bytes(r.take(4)?.try_into().ok()?))
+                } else {
+                    None
+                };
                 Body::Qsy {
                     slot,
                     ok: flags & 1 != 0,
+                    table,
                 }
             }
             _ => return None,
@@ -1694,9 +1713,12 @@ impl Frame {
             }
             Body::Beacon(b) => w.extend_from_slice(&b[..b.len().min(BEACON_MAX_BYTES)]),
             Body::Gateway(b) => w.extend_from_slice(&b[..b.len().min(GATEWAY_MAX_BYTES)]),
-            Body::Qsy { slot, ok } => {
+            Body::Qsy { slot, ok, table } => {
                 w.push(*slot);
-                w.push(u8::from(*ok));
+                w.push(u8::from(*ok) | if table.is_some() { 2 } else { 0 });
+                if let Some(t) = table {
+                    w.extend_from_slice(&t.to_be_bytes());
+                }
             }
             Body::NeedKey { .. } => {}
         }
@@ -2302,7 +2324,16 @@ mod tests {
                 count: 2,
                 piece: vec![1, 2, 3],
             },
-            Body::Qsy { slot: 2, ok: true },
+            Body::Qsy {
+                slot: 2,
+                ok: true,
+                table: Some(0xdead_beef),
+            },
+            Body::Qsy {
+                slot: 0,
+                ok: false,
+                table: None,
+            },
         ] {
             let f = Frame {
                 from: key.node_id(),

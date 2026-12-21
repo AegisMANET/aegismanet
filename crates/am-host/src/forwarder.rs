@@ -87,6 +87,15 @@ pub enum ForwarderInput<'a> {
         /// hand-off.
         frequency_hz: Option<u64>,
     },
+    /// A link moved to a slot after [`Action::Tune`], or could not (`error`).
+    Tuned {
+        /// Link.
+        link: &'a LinkId,
+        /// The slot asked for.
+        slot: u8,
+        /// Why it could not move; `None`: it did.
+        error: Option<&'a str>,
+    },
     /// A keyed [`Action::Transmit`] was handed to a driver that dropped it (a frame of
     /// it) instead of sending it: the rig was off frequency, there was no callsign, or
     /// the frame was too large.

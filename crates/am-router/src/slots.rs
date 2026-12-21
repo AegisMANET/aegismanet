@@ -15,8 +15,18 @@
 //! - **While on a slot:** frames for the neighbour go out there; frames for other
 //!   nodes and for everyone (idents, beacons, refresh hellos) wait until the pair
 //!   returns, since only the neighbour would hear them on the slot (issue 69).
+//! - **Listen first:** on arriving at a slot the pair sends nothing for the listen
+//!   time ([`listen_ms`]). A frame heard there from any other station means the slot
+//!   is in use: the node says so to its neighbour, marks the slot busy and returns
+//!   (issue 70). Users of the frequency that are not mesh stations are left to the
+//!   TNC's carrier sense.
+//! - **Same table:** proposals and acceptances carry a hash of the sender's slot
+//!   frequencies; the router refuses a move with a station whose table differs and
+//!   tells the operator (issue 70).
 //! - **Held frames:** at most one copy of each (by the router's queue key); a newer
 //!   copy replaces the one held (issue 69).
+//! - **Not now:** a neighbour that turns a proposal down is not asked again for
+//!   [`NOT_NOW_MS`]; the frames go on the calling channel.
 //! - **No answer:** after [`ASK_MS`] the frames go out on the calling channel after
 //!   all, and the neighbour is not asked again for [`NO_QSY_MS`] (it may run a router
 //!   that predates slots, which drops the proposal as an unknown frame kind).
@@ -52,6 +62,8 @@ pub const HOLD_MS: u64 = 60_000;
 /// [`Slots::set_hold`]). A bundle that does not finish in one stint carries on in the
 /// next with the pieces the neighbour lacks.
 pub const MAX_HOLD_MS: u64 = 2 * HOLD_MS;
+/// How long a neighbour that said "not now" is not asked again.
+pub const NOT_NOW_MS: u64 = HOLD_MS;
 /// How long an overheard proposal or acceptance marks a slot busy: the longest stint.
 pub const BUSY_MS: u64 = MAX_HOLD_MS;
 /// Most frames waiting for a slot exchange or for the return to the calling channel.
@@ -67,6 +79,18 @@ pub fn idle_ms(mtu: usize, bitrate_bps: u32) -> u64 {
         (mtu as u64 * 8 * 1000) / u64::from(bitrate_bps)
     };
     (8 * frame_ms).max(20_000)
+}
+
+/// How long a pair listens on a slot before sending there: two full frames at the
+/// link's rate, from 1 s to 5 s.
+#[must_use]
+pub fn listen_ms(mtu: usize, bitrate_bps: u32) -> u64 {
+    let frame_ms = if bitrate_bps == 0 {
+        0
+    } else {
+        (mtu as u64 * 8 * 1000) / u64::from(bitrate_bps)
+    };
+    (2 * frame_ms).clamp(1_000, 5_000)
 }
 
 /// What the router should do with a frame it wants to send.
@@ -136,6 +160,10 @@ pub struct Slots<T> {
     calling_until: u64,
     /// The current stint's hold time.
     hold_ms: u64,
+    /// How long to listen on a slot before sending there.
+    listen_ms: u64,
+    /// Listening on the slot until then.
+    listen_until: Option<u64>,
 }
 
 impl<T> Slots<T> {
@@ -157,6 +185,8 @@ impl<T> Slots<T> {
             rng: seed | 1,
             calling_until: 0,
             hold_ms: HOLD_MS,
+            listen_ms: 0,
+            listen_until: None,
         }
     }
 
@@ -197,7 +227,11 @@ impl<T> Slots<T> {
     /// their pieces) are worth moving for; others go on the calling channel.
     pub fn gate(&mut self, now: u64, to: Option<NodeId>, bulk: bool) -> Gate {
         if let Some((p, _, _)) = self.pair {
-            return if to == Some(p) { Gate::Now } else { Gate::Hold };
+            return if to == Some(p) && self.listen_until.is_none() {
+                Gate::Now
+            } else {
+                Gate::Hold
+            };
         }
         let Some(peer) = to else { return Gate::Now };
         if !bulk {
@@ -240,6 +274,37 @@ impl<T> Slots<T> {
     /// neighbour than [`HOLD_MS`] of airtime.
     pub fn set_hold(&mut self, ms: u64) {
         self.hold_ms = ms.clamp(HOLD_MS, MAX_HOLD_MS);
+    }
+
+    /// Listen this long on a slot before sending there (see [`listen_ms`]).
+    pub fn set_listen(&mut self, ms: u64) {
+        self.listen_ms = ms;
+    }
+
+    /// Still listening on the slot before sending.
+    #[must_use]
+    pub const fn listening(&self) -> bool {
+        self.listen_until.is_some()
+    }
+
+    /// Do not move with `peer` for [`NO_QSY_MS`] (its slot table differs).
+    pub fn refuse(&mut self, now: u64, peer: NodeId) {
+        self.no_qsy.insert(peer, now + NO_QSY_MS);
+        if self.asking.is_some_and(|a| a.0 == peer) {
+            self.asking = None;
+        }
+    }
+
+    /// The radio could not be moved to the slot: give the stint up and mark the slot
+    /// busy so it is not picked again soon.
+    pub fn abort(&mut self, now: u64) -> Vec<Effect> {
+        if self.pair.is_none() {
+            return Vec::new();
+        }
+        if let Some(b) = self.busy.get_mut(usize::from(self.here)) {
+            *b = now + BUSY_MS;
+        }
+        self.back(now)
     }
 
     /// The current stint's hold time.
@@ -285,6 +350,19 @@ impl<T> Slots<T> {
         if let Some((p, since, _)) = self.pair {
             if p == from {
                 self.pair = Some((p, since, now));
+            } else if self.listen_until.is_some() {
+                // Another station is on this slot: it is in use. Tell the neighbour
+                // here, keep off it for a while and go back.
+                if let Some(b) = self.busy.get_mut(usize::from(self.here)) {
+                    *b = now + BUSY_MS;
+                }
+                let mut out = vec![Effect::Say {
+                    to: p,
+                    slot: 0,
+                    ok: false,
+                }];
+                out.extend(self.back(now));
+                return out;
             }
         }
         let Some((slot, ok)) = qsy else {
@@ -304,7 +382,11 @@ impl<T> Slots<T> {
                     return self.back(now);
                 }
                 if self.asking.is_some_and(|a| a.0 == from) {
+                    // "Not now": the held frames go on the calling channel, and the
+                    // neighbour is not asked again for a while.
                     self.asking = None;
+                    let until = self.no_qsy.get(&from).copied().unwrap_or(0);
+                    self.no_qsy.insert(from, until.max(now + NOT_NOW_MS));
                     return vec![Effect::Flush];
                 }
                 Vec::new()
@@ -368,6 +450,7 @@ impl<T> Slots<T> {
     fn join(&mut self, now: u64, peer: NodeId, slot: u8) {
         self.here = slot;
         self.pair = Some((peer, now, now));
+        self.listen_until = (self.listen_ms > 0).then_some(now + self.listen_ms);
         self.sticky.insert(peer, slot);
     }
 
@@ -378,12 +461,21 @@ impl<T> Slots<T> {
         self.here = 0;
         self.pair = None;
         self.hold_ms = HOLD_MS;
+        self.listen_until = None;
         vec![Effect::Tune(0), Effect::Flush]
     }
 
     /// Time passes: unanswered proposals give up, quiet or long pairs return.
     pub fn tick(&mut self, now: u64) -> Vec<Effect> {
         let mut out = Vec::new();
+        if let (Some(t), Some((p, since, _))) = (self.listen_until, self.pair) {
+            if now >= t {
+                // The slot stayed quiet: the stint starts now.
+                self.listen_until = None;
+                self.pair = Some((p, since.max(t), now));
+                out.push(Effect::Flush);
+            }
+        }
         if let Some((p, _, at)) = self.asking {
             if now.saturating_sub(at) >= ASK_MS {
                 self.asking = None;
@@ -637,5 +729,73 @@ mod tests {
         assert_eq!(a.hold_ms(), HOLD_MS);
         a.set_hold(1);
         assert_eq!(a.hold_ms(), HOLD_MS);
+    }
+
+    #[test]
+    fn a_pair_listens_before_sending_and_leaves_a_busy_slot() {
+        let mut a = slots(A);
+        a.set_listen(2_000);
+        let Gate::Ask(s) = a.gate(0, Some(B), true) else {
+            panic!("should ask")
+        };
+        assert_eq!(
+            a.heard(100, B, true, Some((s, true))),
+            vec![Effect::Tune(s), Effect::Flush]
+        );
+        assert!(a.listening());
+        assert_eq!(
+            a.gate(500, Some(B), true),
+            Gate::Hold,
+            "quiet while listening"
+        );
+        // Quiet slot: after the listen time the held frames go.
+        assert_eq!(a.tick(2_100), vec![Effect::Flush]);
+        assert!(!a.listening());
+        assert_eq!(a.gate(2_200, Some(B), true), Gate::Now);
+        a.tick(100_000);
+
+        // Next stint: C is heard on the slot while listening.
+        let mut a = slots(A);
+        a.set_listen(2_000);
+        let Gate::Ask(s) = a.gate(0, Some(B), true) else {
+            panic!("should ask")
+        };
+        a.heard(100, B, true, Some((s, true)));
+        let e = a.heard(500, C, false, None);
+        assert_eq!(
+            e,
+            vec![
+                Effect::Say {
+                    to: B,
+                    slot: 0,
+                    ok: false
+                },
+                Effect::Tune(0),
+                Effect::Flush
+            ]
+        );
+        assert_eq!(a.here(), 0);
+        // The slot is busy now: the next proposal names another one.
+        a.calling_until = 0;
+        let Gate::Ask(s2) = a.gate(1_000, Some(B), true) else {
+            panic!("should ask")
+        };
+        assert_ne!(s2, s);
+    }
+
+    #[test]
+    fn a_failed_retune_gives_the_slot_up_and_a_refused_peer_is_not_asked() {
+        let mut a = slots(A);
+        let Gate::Ask(s) = a.gate(0, Some(B), true) else {
+            panic!("should ask")
+        };
+        a.heard(100, B, true, Some((s, true)));
+        assert_eq!(a.abort(200), vec![Effect::Tune(0), Effect::Flush]);
+        assert_eq!(a.here(), 0);
+        assert!(a.abort(300).is_empty());
+        let mut b = slots(B);
+        b.refuse(0, A);
+        assert_eq!(b.gate(1, Some(A), true), Gate::Now);
+        assert!(matches!(b.gate(NO_QSY_MS + 1, Some(A), true), Gate::Ask(_)));
     }
 }

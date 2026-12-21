@@ -108,6 +108,9 @@ const fn default_settle() -> u64 {
 /// Most working slots.
 pub const MAX_SLOTS: usize = 15;
 
+/// Extra wait before a retune where the PTT state cannot be read.
+pub const PTT_UNKNOWN_MARGIN: Duration = Duration::from_millis(1500);
+
 impl RigConfig {
     /// Check the slots: at most [`MAX_SLOTS`], none equal to the calling channel, and
     /// each inside `allowed` when that is given.
@@ -251,13 +254,20 @@ impl RigGuard {
     }
 
     /// Wait until the transmitter is unkeyed (at most 30 s), so a retune never lands
-    /// mid-transmission. A rig whose PTT cannot be read is taken as unkeyed.
+    /// mid-transmission. Where the PTT cannot be read the state is unknown, so the
+    /// guard waits [`PTT_UNKNOWN_MARGIN`] more (the caller has already waited out the
+    /// estimated airtime of what the TNC was given) instead of retuning at once
+    /// (issue 70).
     pub async fn wait_unkeyed(&self) {
         let until = Instant::now() + Duration::from_secs(30);
         while Instant::now() < until {
             match self.with_rig(|r| r.ptt().map_err(|e| e.to_string())).await {
                 Ok(true) => tokio::time::sleep(Duration::from_millis(100)).await,
-                _ => return,
+                Ok(false) => return,
+                Err(_) => {
+                    tokio::time::sleep(PTT_UNKNOWN_MARGIN).await;
+                    return;
+                }
             }
         }
     }

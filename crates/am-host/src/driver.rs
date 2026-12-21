@@ -217,6 +217,15 @@ pub enum LinkEvent {
         /// Its fate.
         outcome: TxOutcome,
     },
+    /// A link that takes [`LinkControl::Tune`] moved, or failed to move, to a slot.
+    Tuned {
+        /// Link id.
+        id: LinkId,
+        /// The slot asked for.
+        slot: u8,
+        /// Why the radio could not be moved there; `None`: it is there.
+        error: Option<String>,
+    },
     /// A driver's status changed.
     Status {
         /// Driver instance name.
@@ -333,6 +342,18 @@ impl LinkSink {
                 id: id.clone(),
                 data,
                 meta,
+            })
+            .await;
+    }
+
+    /// Report the outcome of a [`LinkControl::Tune`].
+    pub async fn tuned(&self, id: &LinkId, slot: u8, error: Option<String>) {
+        let _ = self
+            .tx
+            .send(LinkEvent::Tuned {
+                id: id.clone(),
+                slot,
+                error,
             })
             .await;
     }
