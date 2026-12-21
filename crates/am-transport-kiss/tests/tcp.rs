@@ -310,3 +310,110 @@ async fn hf_without_segments_is_refused_and_no_rig_is_flagged() {
     assert!(flagged, "{:?}", n.drivers()[0].status);
     n.shutdown();
 }
+
+/// Frames the fake TNC got within `ms`, as (AX.25 source, info).
+async fn tnc_frames(tnc: &mut tokio::net::TcpStream, ms: u64) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut dec = kiss::Decoder::new(4096);
+    let mut buf = vec![0; 8192];
+    let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+    while let Ok(Ok(n)) = tokio::time::timeout_at(until, tnc.read(&mut buf)).await {
+        if n == 0 {
+            break;
+        }
+        for (_, f) in dec.feed(&buf[..n]) {
+            if let Some((src, info)) = ax25::decode_ui(&f) {
+                out.push((src.to_string(), info.to_vec()));
+            } else if f.len() >= 16 {
+                // Not to AEGIS (an ID frame): read the source address by hand.
+                let call: String = f[7..13].iter().map(|b| char::from(b >> 1)).collect();
+                out.push((call.trim_end().to_string(), f[16..].to_vec()));
+            }
+        }
+    }
+    out
+}
+
+async fn amateur_node(port: u16, extra: &str, operator: &str) -> Node {
+    let n = node_with(
+        port,
+        "amateur-tnc",
+        None,
+        &format!("frequency_hz = 144_800_000\n{extra}"),
+    )
+    .await;
+    n.enable_amateur(operator, true, "licensed").unwrap();
+    n.set_attended(true);
+    n
+}
+
+fn chat() -> am_host::Submission {
+    serde_json::from_str(
+        r#"{"class":"chat","destination":{"kind":"channel","name":"net"},"body":"cq"}"#,
+    )
+    .unwrap()
+}
+
+/// Issue 75: the on-air callsign is the operator's, with the driver's SSID; a driver
+/// callsign that is not the operator's stops the link transmitting.
+#[tokio::test]
+async fn the_operator_callsign_goes_on_air() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let n = amateur_node(port, "ssid = 7\n", "ea4xx").await;
+    let (mut tnc, _) = l.accept().await.unwrap();
+    wait_link(&n).await;
+    assert!(
+        n.links()[0].envelope.may_transmit,
+        "{:?}",
+        n.links()[0].envelope
+    );
+    n.submit(&am_host::Principal::user("u"), chat(), None)
+        .unwrap();
+    let got = tnc_frames(&mut tnc, 1500).await;
+    assert!(!got.is_empty());
+    assert!(got.iter().all(|(src, _)| src == "EA4XX-7"), "{got:?}");
+    n.shutdown();
+
+    // A driver callsign of another station: nothing goes out, and the operator is told.
+    let n = node_with(
+        port,
+        "amateur-tnc",
+        Some("EA4YY"),
+        "frequency_hz = 144_800_000\n",
+    )
+    .await;
+    n.enable_amateur("EA4XX", true, "licensed").unwrap();
+    n.set_attended(true);
+    let (mut tnc, _) = l.accept().await.unwrap();
+    wait_link(&n).await;
+    n.submit(&am_host::Principal::user("u"), chat(), None)
+        .unwrap();
+    assert!(tnc_frames(&mut tnc, 1000).await.is_empty());
+    let d = n.drivers()[0].status.detail.clone();
+    assert!(d.contains("not the operator's"), "{d}");
+    n.shutdown();
+}
+
+/// Issue 75: a portable callsign that AX.25 cannot carry goes out in full in a
+/// plain-text identification frame before the first transmission.
+#[tokio::test]
+async fn a_portable_callsign_is_sent_in_an_id_frame() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let n = amateur_node(port, "", "EA/W1ABC").await;
+    let (mut tnc, _) = l.accept().await.unwrap();
+    wait_link(&n).await;
+    n.submit(&am_host::Principal::user("u"), chat(), None)
+        .unwrap();
+    let got = tnc_frames(&mut tnc, 2500).await;
+    assert!(got.len() >= 2, "{got:?}");
+    assert_eq!(got[0], ("W1ABC".to_string(), b"DE EA/W1ABC".to_vec()));
+    assert!(got[1..].iter().all(|(src, _)| src == "W1ABC"));
+    assert_eq!(
+        got.iter().filter(|(_, i)| i.starts_with(b"DE ")).count(),
+        1,
+        "one ID frame, not one per frame"
+    );
+    n.shutdown();
+}

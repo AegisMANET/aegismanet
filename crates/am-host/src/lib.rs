@@ -42,6 +42,7 @@ pub mod profile;
 pub mod qr;
 pub mod registry;
 pub mod sim;
+pub mod station_id;
 pub mod store;
 pub mod txq;
 pub mod util;
