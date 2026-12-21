@@ -185,6 +185,25 @@ async fn a_bundle_moves_to_a_working_slot_and_arrives() {
         .max()
         .unwrap_or(0);
     assert!(on_slot > 100, "no bundle-sized frame on a slot: {on_slot}");
+    // Issue 69: the bundle waited for the move once and went out once, and frames for
+    // everyone stayed off the slot.
+    let frames: Vec<(u64, u8, bool)> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|(d, chunk)| {
+            chunk
+                .split(|b| *b == 0xC0)
+                .filter(|f| f.len() > 4)
+                .map(|f| (*d, f[4] & 0x3f, f[4] & 0x80 != 0))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let bundles = frames.iter().filter(|(_, k, _)| *k == 3).count();
+    assert_eq!(bundles, 1, "bundle frames on air: {frames:?}");
+    let c = &a.forwarder_status()["counters"];
+    assert_eq!(c["slot_frames_dropped"], 0, "{c}");
+    assert_eq!(c["bundles_sent"], 1, "{c}");
     // Once the exchange goes quiet, both come back to the calling channel.
     let mut back = false;
     for _ in 0..300 {

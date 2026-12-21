@@ -12,14 +12,19 @@
 //! - **Picking a slot:** the slot last used with that neighbour, unless a proposal or
 //!   acceptance overheard on the calling channel says another pair holds it; then a
 //!   free slot, starting from a random one.
-//! - **While on a slot:** frames for the neighbour and frames for everyone go out
-//!   there; frames for other nodes wait until the pair returns.
+//! - **While on a slot:** frames for the neighbour go out there; frames for other
+//!   nodes and for everyone (idents, beacons, refresh hellos) wait until the pair
+//!   returns, since only the neighbour would hear them on the slot (issue 69).
+//! - **Held frames:** at most one copy of each (by the router's queue key); a newer
+//!   copy replaces the one held (issue 69).
 //! - **No answer:** after [`ASK_MS`] the frames go out on the calling channel after
 //!   all, and the neighbour is not asked again for [`NO_QSY_MS`] (it may run a router
 //!   that predates slots, which drops the proposal as an unknown frame kind).
-//! - **Back:** after [`idle_ms`] without a frame either way, or [`HOLD_MS`] on the
-//!   slot, the node says so on the slot and returns; the neighbour returns on that
-//!   word or on its own timer.
+//! - **Back:** after [`idle_ms`] without a frame either way, or the stint's hold time
+//!   on the slot, the node says so on the slot and returns; the neighbour returns on
+//!   that word or on its own timer. The hold time is [`HOLD_MS`], or longer (up to
+//!   [`MAX_HOLD_MS`]) when the router has more queued for the neighbour than fits
+//!   (issue 69).
 //! - **Calling channel first:** after a stint on a slot the node turns down
 //!   proposals for half as long as the stint lasted, so that proposals, however
 //!   many, keep it on the calling channel at least a third of the time (issue 67).
@@ -43,8 +48,12 @@ pub const NO_QSY_MS: u64 = 10 * 60_000;
 /// contact is dropped (three 30 s hello refreshes and 10 s), since other neighbours
 /// hear nothing from this node meanwhile.
 pub const HOLD_MS: u64 = 60_000;
-/// How long an overheard proposal or acceptance marks a slot busy.
-pub const BUSY_MS: u64 = HOLD_MS;
+/// Longest stint the router may ask for when much is queued for the neighbour (see
+/// [`Slots::set_hold`]). A bundle that does not finish in one stint carries on in the
+/// next with the pieces the neighbour lacks.
+pub const MAX_HOLD_MS: u64 = 2 * HOLD_MS;
+/// How long an overheard proposal or acceptance marks a slot busy: the longest stint.
+pub const BUSY_MS: u64 = MAX_HOLD_MS;
 /// Most frames waiting for a slot exchange or for the return to the calling channel.
 pub const HELD: usize = 64;
 
@@ -97,6 +106,9 @@ pub struct Held<T> {
     pub to: Option<NodeId>,
     /// The frame.
     pub frame: T,
+    /// A held frame with the same key is replaced by this one, so that only one copy
+    /// of each waits.
+    pub key: Option<u64>,
 }
 
 /// Slot state for one link.
@@ -122,6 +134,8 @@ pub struct Slots<T> {
     rng: u64,
     /// Proposals are turned down until then: a stint on a slot ended recently.
     calling_until: u64,
+    /// The current stint's hold time.
+    hold_ms: u64,
 }
 
 impl<T> Slots<T> {
@@ -142,6 +156,7 @@ impl<T> Slots<T> {
             held: VecDeque::new(),
             rng: seed | 1,
             calling_until: 0,
+            hold_ms: HOLD_MS,
         }
     }
 
@@ -182,11 +197,7 @@ impl<T> Slots<T> {
     /// their pieces) are worth moving for; others go on the calling channel.
     pub fn gate(&mut self, now: u64, to: Option<NodeId>, bulk: bool) -> Gate {
         if let Some((p, _, _)) = self.pair {
-            return if to.is_none() || to == Some(p) {
-                Gate::Now
-            } else {
-                Gate::Hold
-            };
+            return if to == Some(p) { Gate::Now } else { Gate::Hold };
         }
         let Some(peer) = to else { return Gate::Now };
         if !bulk {
@@ -205,12 +216,36 @@ impl<T> Slots<T> {
         Gate::Ask(slot)
     }
 
-    /// Keep a frame the gate held. The oldest goes if too many wait; it is returned.
+    /// Keep a frame the gate held. A held frame with the same key is replaced in its
+    /// place. The oldest goes if too many wait; it is returned (as is a replaced one).
     pub fn hold(&mut self, h: Held<T>) -> Option<Held<T>> {
+        if let Some(k) = h.key {
+            if let Some(old) = self.held.iter_mut().find(|o| o.key == Some(k)) {
+                return Some(std::mem::replace(old, h));
+            }
+        }
         self.held.push_back(h);
         (self.held.len() > HELD)
             .then(|| self.held.pop_front())
             .flatten()
+    }
+
+    /// The frames held, oldest first.
+    pub fn held(&self) -> impl Iterator<Item = &Held<T>> {
+        self.held.iter()
+    }
+
+    /// Hold the current (or next) stint on a slot for `ms`, between [`HOLD_MS`] and
+    /// [`MAX_HOLD_MS`]: the router asks for longer when it has more queued for the
+    /// neighbour than [`HOLD_MS`] of airtime.
+    pub fn set_hold(&mut self, ms: u64) {
+        self.hold_ms = ms.clamp(HOLD_MS, MAX_HOLD_MS);
+    }
+
+    /// The current stint's hold time.
+    #[must_use]
+    pub const fn hold_ms(&self) -> u64 {
+        self.hold_ms
     }
 
     /// Take the held frames, to offer them to [`Slots::gate`] again.
@@ -342,6 +377,7 @@ impl<T> Slots<T> {
         }
         self.here = 0;
         self.pair = None;
+        self.hold_ms = HOLD_MS;
         vec![Effect::Tune(0), Effect::Flush]
     }
 
@@ -356,7 +392,8 @@ impl<T> Slots<T> {
             }
         }
         if let Some((p, since, last)) = self.pair {
-            if now.saturating_sub(last) >= self.idle_ms || now.saturating_sub(since) >= HOLD_MS {
+            if now.saturating_sub(last) >= self.idle_ms || now.saturating_sub(since) >= self.hold_ms
+            {
                 out.push(Effect::Say {
                     to: p,
                     slot: 0,
@@ -394,7 +431,8 @@ mod tests {
         assert!(a
             .hold(Held {
                 to: Some(B),
-                frame: "bundle"
+                frame: "bundle",
+                key: None,
             })
             .is_none());
         // Small frames and frames for others still go on the calling channel.
@@ -424,8 +462,8 @@ mod tests {
         assert_eq!(a.gate(200, Some(B), true), Gate::Now);
         assert_eq!(
             a.gate(200, None, false),
-            Gate::Now,
-            "hellos and idents go on the slot"
+            Gate::Hold,
+            "frames for everyone wait for the calling channel"
         );
         assert_eq!(a.gate(200, Some(C), false), Gate::Hold, "others wait");
         // Quiet: A says done and returns; B returns on that word.
@@ -556,5 +594,48 @@ mod tests {
         assert_eq!(idle_ms(240, 1200), 20_000);
         assert_eq!(idle_ms(240, 300), 51_200);
         assert_eq!(idle_ms(240, 0), 20_000);
+    }
+
+    #[test]
+    fn held_frames_keep_one_copy_per_key() {
+        let mut a = slots(A);
+        let h = |frame, key| Held {
+            to: Some(B),
+            frame,
+            key,
+        };
+        assert!(a.hold(h("bundle 1", Some(7))).is_none());
+        assert!(a.hold(h("ident", Some(9))).is_none());
+        // A second copy of the bundle replaces the first in its place.
+        let old = a.hold(h("bundle 1 again", Some(7))).unwrap();
+        assert_eq!(old.frame, "bundle 1");
+        assert!(a.hold(h("ack", None)).is_none());
+        assert!(
+            a.hold(h("ack", None)).is_none(),
+            "unkeyed frames are all kept"
+        );
+        let held: Vec<_> = a.take_held().into_iter().map(|h| h.frame).collect();
+        assert_eq!(held, vec!["bundle 1 again", "ident", "ack", "ack"]);
+    }
+
+    #[test]
+    fn a_stint_holds_longer_when_asked_within_the_ceiling() {
+        let mut a = slots(A);
+        let Gate::Ask(s) = a.gate(0, Some(B), true) else {
+            panic!("should ask")
+        };
+        a.heard(100, B, true, Some((s, true)));
+        a.set_hold(10 * MAX_HOLD_MS);
+        assert_eq!(a.hold_ms(), MAX_HOLD_MS);
+        // Busy all along: the stint ends at the ceiling, not at HOLD_MS.
+        for t in (1_000..MAX_HOLD_MS).step_by(5_000) {
+            a.sent(t, Some(B));
+            assert!(a.tick(t).is_empty(), "at {t}");
+        }
+        assert!(a.tick(MAX_HOLD_MS + 100).contains(&Effect::Tune(0)));
+        // The next stint starts from the default again.
+        assert_eq!(a.hold_ms(), HOLD_MS);
+        a.set_hold(1);
+        assert_eq!(a.hold_ms(), HOLD_MS);
     }
 }

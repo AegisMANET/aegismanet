@@ -442,6 +442,10 @@ impl crate::wire::Directory for LinkDir<'_> {
     }
 }
 
+/// Bundle fields and framing beyond the payload, for estimates of a bundle's size on
+/// air (an upper figure for version 3 frames).
+const BUNDLE_OVERHEAD_BYTES: usize = 200;
+
 /// A frame kept back by the slot logic: its body and the message it carries.
 type HeldFrame = (Body, Option<MessageRecord>);
 
@@ -680,6 +684,8 @@ struct Counters {
     /// callsign, too large), with the last reason (issue 71).
     frames_not_sent: u64,
     last_not_sent: Option<String>,
+    /// Frames pushed out of a full working-slot hold queue (issue 69).
+    slot_frames_dropped: u64,
 }
 
 /// A unit queued on a radio link whose transmission the driver has not reported yet.
@@ -1577,22 +1583,25 @@ impl Router {
         let peer_to = (to != EVERYONE).then_some(NodeId(to));
         if let Some(sl) = info.slots.as_mut() {
             let bulk = matches!(body, Body::Bundle(_));
-            match sl.gate(now, peer_to, bulk) {
-                crate::slots::Gate::Now => sl.sent(now, peer_to),
-                crate::slots::Gate::Hold => {
-                    sl.hold(crate::slots::Held {
-                        to: peer_to,
-                        frame: (body, admit),
-                    });
-                    return true;
+            let gate = sl.gate(now, peer_to, bulk);
+            if gate == crate::slots::Gate::Now {
+                sl.sent(now, peer_to);
+            } else {
+                let key = tx_class_key(to, &body).1;
+                let pushed_out = sl.hold(crate::slots::Held {
+                    to: peer_to,
+                    frame: (body, admit),
+                    key,
+                });
+                // A replaced copy of the same frame is simply gone; a different frame
+                // pushed out of a full hold queue was not sent (issue 69).
+                if let Some(old) = pushed_out.filter(|o| o.key.is_none() || o.key != key) {
+                    self.slot_frame_dropped(old, now);
                 }
-                crate::slots::Gate::Ask(slot) => {
-                    sl.hold(crate::slots::Held {
-                        to: peer_to,
-                        frame: (body, admit),
-                    });
+                if let crate::slots::Gate::Ask(slot) = gate {
                     return self.send(link, to, Body::Qsy { slot, ok: false }, None, out);
                 }
+                return true;
             }
         }
         let Some(info) = self.links.get(link) else {
@@ -3033,6 +3042,71 @@ impl Router {
     // ---- periodic work -------------------------------------------------------------
 
     /// Carry out what the slot logic decided for `link`.
+    /// A frame pushed out of a full slot hold queue: count it, and if it was a bundle
+    /// in flight, take the flight back without counting a failure, so the bundle is
+    /// offered again instead of waiting for an ack that cannot come.
+    fn slot_frame_dropped(&mut self, h: crate::slots::Held<HeldFrame>, now: u64) {
+        self.stats.slot_frames_dropped += 1;
+        let (Some(peer), Body::Bundle(b)) = (h.to, &h.frame.0) else {
+            return;
+        };
+        let key = bundle_tx_key(peer.0, b);
+        let found = self.contacts.iter().find_map(|(k, c)| {
+            (k.0 == peer)
+                .then_some(())
+                .and(c.flight.as_ref())
+                .filter(|f| bundle_tx_key(peer.0, &f.wire) == key)
+                .map(|_| *k)
+        });
+        if let Some(k) = found {
+            if let Some(c) = self.contacts.get_mut(&k) {
+                c.flight = None;
+            }
+            self.engine.tx_done(k.0, k.1, false, ts(now));
+        }
+    }
+
+    /// How long a stint on a slot with `peer` should hold: long enough for what is held
+    /// for it and its bundle in flight at the link's rate, with a quarter more, plus the
+    /// idle time (issue 69). [`crate::slots::Slots::set_hold`] keeps it within bounds.
+    fn stint_ms(&self, link: &LinkId, peer: NodeId) -> u64 {
+        let Some(l) = self.links.get(link).filter(|l| l.bitrate_bps > 0) else {
+            return crate::slots::HOLD_MS;
+        };
+        let size = |b: &Body| match b {
+            // Bundle fields and framing, as for the size caps.
+            Body::Bundle(w) => w.payload.len() + BUNDLE_OVERHEAD_BYTES,
+            _ => 64,
+        };
+        let held: usize = l
+            .slots
+            .as_ref()
+            .map(|sl| {
+                sl.held()
+                    .filter(|h| h.to == Some(peer))
+                    .map(|h| size(&h.frame.0))
+                    .sum()
+            })
+            .unwrap_or(0);
+        let flying: usize = self
+            .contacts
+            .iter()
+            .filter(|((p, _), c)| *p == peer && &c.link == link)
+            .filter_map(|(_, c)| c.flight.as_ref())
+            .filter(|f| !f.sent)
+            .map(|f| f.wire.payload.len() + BUNDLE_OVERHEAD_BYTES)
+            .sum();
+        let bytes = held + flying;
+        // Each piece a full frame at most, with its key-up: an upper estimate.
+        let room = l
+            .mtu
+            .saturating_sub(crate::wire::HEADER + crate::wire::FRAG_HEADER)
+            .max(1);
+        let pieces = bytes.div_ceil(room).max(1) as u64;
+        let air = pieces * airtime_ms(l.mtu, l.bitrate_bps);
+        air * 5 / 4 + crate::slots::idle_ms(l.mtu, l.bitrate_bps)
+    }
+
     fn slot_effects(
         &mut self,
         link: &LinkId,
@@ -3045,10 +3119,27 @@ impl Router {
                 Effect::Say { to, slot, ok } => {
                     self.send(link, to.0, Body::Qsy { slot, ok }, None, out);
                 }
-                Effect::Tune(slot) => out.push(Action::Tune {
-                    link: link.clone(),
-                    slot,
-                }),
+                Effect::Tune(slot) => {
+                    if slot > 0 {
+                        let peer = self
+                            .links
+                            .get(link)
+                            .and_then(|l| l.slots.as_ref())
+                            .and_then(crate::slots::Slots::pair);
+                        if let Some(p) = peer {
+                            let ms = self.stint_ms(link, p);
+                            if let Some(sl) =
+                                self.links.get_mut(link).and_then(|l| l.slots.as_mut())
+                            {
+                                sl.set_hold(ms);
+                            }
+                        }
+                    }
+                    out.push(Action::Tune {
+                        link: link.clone(),
+                        slot,
+                    });
+                }
                 Effect::Flush => {
                     let held = self
                         .links
