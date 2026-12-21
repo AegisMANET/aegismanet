@@ -56,6 +56,10 @@ pub enum RadioProfile {
     ReferenceNode,
 }
 
+/// How far past the estimated end of its frames the transmitter may stay keyed
+/// before the watchdog counts it as stuck.
+const PTT_OVERRUN: Duration = Duration::from_secs(10);
+
 /// Default key-up allowance per frame, ms.
 pub const DEFAULT_KEYUP_MS: u64 = 500;
 
@@ -122,7 +126,7 @@ impl KissDriver {
             ));
         }
         if let (Some(r), Some(hz)) = (&cfg.rig, cfg.frequency_hz) {
-            r.check_slots(hz)
+            r.check_slots(hz, cfg.profile == RadioProfile::AmateurTnc)
                 .map_err(|e| HostError::Config(format!("rig: {e}")))?;
         }
         let callsign = match &cfg.callsign {
@@ -273,10 +277,19 @@ impl Driver for KissDriver {
                 match stream {
                     Ok(s) => {
                         backoff = Duration::from_secs(1);
+                        // Without rig control the configured frequency is only a label
+                        // (issue 76).
+                        let unverified = if self.cfg.rig.is_none()
+                            && self.cfg.profile == RadioProfile::AmateurTnc
+                        {
+                            "; frequency not verified (no rig control)"
+                        } else {
+                            ""
+                        };
                         ctx.sink
                             .status(
                                 DriverState::Running,
-                                format!("{name}, {:?}", self.cfg.profile),
+                                format!("{name}, {:?}{unverified}", self.cfg.profile),
                             )
                             .await;
                         self.run(s, &ctx, caps.clone()).await;
@@ -322,7 +335,17 @@ impl KissDriver {
             .rig
             .clone()
             .zip(self.cfg.frequency_hz)
-            .map(|(r, hz)| crate::rig::RigGuard::new(r, hz));
+            .map(|(r, hz)| {
+                crate::rig::RigGuard::new(r, hz, self.cfg.profile == RadioProfile::AmateurTnc)
+            });
+        // Transmit watchdog (issue 76): a PTT read once a second; `keyed_since` is when
+        // the transmitter was first seen keyed in the current run of reads, `stuck`
+        // stops the link transmitting once the watchdog has had to unkey it.
+        let watchdog = guard.as_ref().and_then(crate::rig::RigGuard::watchdog);
+        let mut ptt_tick = tokio::time::interval(Duration::from_secs(1));
+        ptt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut keyed_since: Option<tokio::time::Instant> = None;
+        let mut stuck = false;
         if let Some(g) = guard.as_ref().filter(|g| g.wants_tune()) {
             if let Err(e) = g.tune().await {
                 tracing::warn!(error = %e, "could not tune the rig");
@@ -382,8 +405,38 @@ impl KissDriver {
                     pending = Some((slot, after_frames));
                 }
                 () = tokio::time::sleep_until(next_at), if take && !paced => {}
+                _ = ptt_tick.tick(), if watchdog.is_some() && !stuck => {
+                    let (Some(g), Some(max)) = (guard.as_ref(), watchdog) else { continue };
+                    let now = tokio::time::Instant::now();
+                    match g.keyed().await {
+                        Ok(true) => {
+                            let since = *keyed_since.get_or_insert(now);
+                            let overrun = now > on_air_until + PTT_OVERRUN;
+                            if (overrun && now - since > PTT_OVERRUN) || now - since > max {
+                                let r = g.unkey().await;
+                                stuck = true;
+                                let msg = format!(
+                                    "transmitter stuck keyed for {} s: {}; not transmitting until the driver restarts",
+                                    (now - since).as_secs(),
+                                    match &r {
+                                        Ok(()) => "unkeyed by the watchdog".to_string(),
+                                        Err(e) => format!("could not unkey it ({e})"),
+                                    }
+                                );
+                                tracing::error!("{msg}");
+                                ctx.sink.status(DriverState::Failed, msg).await;
+                            }
+                        }
+                        Ok(false) => keyed_since = None,
+                        Err(_) => {}
+                    }
+                }
                 Some(frame) = out.recv(), if take && paced => {
                     taken += 1;
+                    if stuck {
+                        ctx.sink.tx_done(&id, TxOutcome::dropped("transmit watchdog tripped")).await;
+                        continue;
+                    }
                     if !can_tx {
                         ctx.sink.tx_done(&id, TxOutcome::dropped("receive-only link")).await;
                         continue;

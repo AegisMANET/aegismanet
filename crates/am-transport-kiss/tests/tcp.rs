@@ -198,3 +198,115 @@ async fn rig_read_back_holds_frames_while_off_frequency() {
     assert!(!frames.is_empty());
     n.shutdown();
 }
+
+/// A fake rigctld on 144.800 MHz whose PTT reads keyed until it is told `T 0`; the
+/// commands it got are logged.
+fn stuck_rigctld(log: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> u16 {
+    use std::io::{BufRead, BufReader, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let keyed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { break };
+            let (log, keyed) = (log.clone(), keyed.clone());
+            std::thread::spawn(move || {
+                let mut w = s.try_clone().unwrap();
+                for line in BufReader::new(s).lines() {
+                    let Ok(line) = line else { break };
+                    let line = line.trim().to_string();
+                    log.lock().unwrap().push(line.clone());
+                    let out = match line.as_str() {
+                        "f" => "144800000\n".to_string(),
+                        "m" => "FM\n15000\n".to_string(),
+                        "t" => format!(
+                            "{}\n",
+                            u8::from(keyed.load(std::sync::atomic::Ordering::SeqCst))
+                        ),
+                        "T 0" => {
+                            keyed.store(false, std::sync::atomic::Ordering::SeqCst);
+                            "RPRT 0\n".to_string()
+                        }
+                        _ => "RPRT 0\n".to_string(),
+                    };
+                    if w.write_all(out.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Issue 76: a transmitter that stays keyed is unkeyed by the watchdog, the link stops
+/// transmitting, and the operator sees why.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_watchdog_unkeys_a_stuck_transmitter() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rig = stuck_rigctld(log.clone());
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let n = node_with(
+        port,
+        "amateur-tnc",
+        Some("EA4XX"),
+        &format!(
+            "frequency_hz = 144_800_000\n[rig]\nkind = 'rigctld'\naddress = '127.0.0.1:{rig}'\nmax_keyed_s = 2\n"
+        ),
+    )
+    .await;
+    let (_tnc, _) = l.accept().await.unwrap();
+    wait_link(&n).await;
+    let mut tripped = false;
+    for _ in 0..100 {
+        let d = &n.drivers()[0].status;
+        if d.state == am_host::driver::DriverState::Failed && d.detail.contains("stuck keyed") {
+            tripped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(tripped, "{:?}", n.drivers()[0].status);
+    assert!(log.lock().unwrap().iter().any(|c| c == "T 0"));
+    n.shutdown();
+}
+
+/// Issue 76: an HF amateur link needs its segments; without rig control the operator
+/// is told the frequency is not verified.
+#[tokio::test]
+async fn hf_without_segments_is_refused_and_no_rig_is_flagged() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let n = node_with(
+        port,
+        "amateur-tnc",
+        Some("EA4XX"),
+        "frequency_hz = 14_105_000\n[rig]\nkind = 'rigctld'\naddress = '127.0.0.1:1'\n",
+    )
+    .await;
+    let d = &n.drivers()[0].status;
+    assert_eq!(d.state, am_host::driver::DriverState::Failed, "{d:?}");
+    assert!(d.detail.contains("HF"), "{d:?}");
+    n.shutdown();
+
+    let n = node_with(
+        port,
+        "amateur-tnc",
+        Some("EA4XX"),
+        "frequency_hz = 144_800_000\n",
+    )
+    .await;
+    let _ = l.accept().await.unwrap();
+    wait_link(&n).await;
+    let mut flagged = false;
+    for _ in 0..100 {
+        if n.drivers()[0].status.detail.contains("not verified") {
+            flagged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(flagged, "{:?}", n.drivers()[0].status);
+    n.shutdown();
+}
