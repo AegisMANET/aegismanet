@@ -946,6 +946,18 @@ const views = {
           el("p", { class: "muted" }, "Amateur radios can transmit only in amateur mode. Traffic on amateur links is never encrypted and carries your callsign."),
           call, el("p", {}, el("label", {}, decl, " " + am.declaration)),
           el("button", { class: "act", on: { click: async () => { await api("PUT", "/amateur", { callsign: call.value, declaration: decl.checked }); show("mode", true); refreshSaved(); } } }, "Turn amateur mode on"));
+    // Declaring an emergency keeps amateur mode: the node moves to the emergency
+    // counterpart of its profile (licensed -> licensed-emergency).
+    const inEmergency = s.mesh_mode === "emergency";
+    const meshMode = el("fieldset", {}, el("legend", {}, "Emergency"),
+      el("p", { class: "muted" }, inEmergency
+        ? "This node is in emergency mode (profile " + p.active + "). SOS and Responder traffic go first."
+        : "Declaring an emergency puts SOS and Responder traffic first. Amateur links stay on if amateur mode is on."),
+      el("button", { class: "act", on: { click: async () => {
+        if (!inEmergency && !confirm("Declare an emergency on this node?")) return;
+        await api("PUT", "/mesh-mode", { mode: inEmergency ? "normal" : "emergency" });
+        show("mode", true); refreshSaved();
+      } } }, inEmergency ? "End emergency" : "Declare emergency"));
     // Staged settings: profile, attended, policy, forwarder. Amateur mode has its own
     // buttons because turning it on needs the declaration.
     const pick = (which) => el("select", { "aria-label": which }, c.available[which].map((k) => { const o = el("option", { value: k }, k); if (k === c.active[which].kind) o.selected = true; return o; }));
@@ -972,6 +984,7 @@ const views = {
     v.replaceChildren(
       el("fieldset", {}, el("legend", {}, "Mode profile"), sel,
         table(["Id", "Description", "Mesh mode", "Licence"], p.profiles.map((x) => [x.id, x.description, x.mesh_mode, x.requires_licence ? "required" : "none"]))),
+      meshMode,
       amateur,
       el("fieldset", {}, el("legend", {}, "Operator"), el("label", {}, att, " an operator is present (attended operation)")),
       el("fieldset", {}, el("legend", {}, "Components"), el("div", {}, "policy ", pol), el("div", {}, "forwarder ", fwd)));

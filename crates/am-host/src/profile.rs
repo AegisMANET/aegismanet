@@ -78,6 +78,10 @@ pub struct ModeProfile {
     /// Activation needs amateur mode: a callsign and a licence self-declaration.
     #[serde(default)]
     pub requires_licence: bool,
+    /// The profile with the same licence state in the other mesh mode, which declaring
+    /// or ending an emergency switches to (see [`ProfileSet::for_mode`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterpart: Option<String>,
     /// Legal rules keyed by carrier class (`internet`, `amateur`, ...).
     #[serde(default)]
     pub legal: BTreeMap<String, LegalRule>,
@@ -94,6 +98,16 @@ impl ModeProfile {
             .get(carrier.key())
             .copied()
             .unwrap_or(LegalRule::DENY)
+    }
+
+    /// Carrier classes this profile permits for transmission that `other` does not.
+    #[must_use]
+    pub fn lost_in(&self, other: &Self) -> Vec<CarrierClass> {
+        CarrierClass::ALL
+            .iter()
+            .copied()
+            .filter(|&c| self.legal_rule(c).permitted && !other.legal_rule(c).permitted)
+            .collect()
     }
 
     /// Parse a profile from TOML.
@@ -114,11 +128,24 @@ impl ModeProfile {
     }
 }
 
-const BUILTIN: [&str; 3] = [
+const BUILTIN: [&str; 4] = [
     include_str!("../profiles/unlicensed.toml"),
     include_str!("../profiles/licensed.toml"),
     include_str!("../profiles/emergency.toml"),
+    include_str!("../profiles/licensed-emergency.toml"),
 ];
+
+/// The built-in profile for a mesh mode and licence state, used when a profile names no
+/// usable counterpart.
+#[must_use]
+pub const fn builtin_id(mode: MeshMode, licensed: bool) -> &'static str {
+    match (mode, licensed) {
+        (MeshMode::Normal, false) => "unlicensed",
+        (MeshMode::Normal, true) => "licensed",
+        (MeshMode::Emergency, false) => "emergency",
+        (MeshMode::Emergency, true) => "licensed-emergency",
+    }
+}
 
 /// The profiles available to a node.
 #[derive(Debug, Clone, Default)]
@@ -170,6 +197,28 @@ impl ProfileSet {
         self.profiles.get(id)
     }
 
+    /// The profile to run in `mode` when `from` is active, keeping its licence state:
+    /// `from` itself if it is already in that mode, else its `counterpart` if that is in
+    /// `mode` with the same licence requirement, else the built-in for the pair. Declaring
+    /// an emergency from `licensed` gives `licensed-emergency`, from `unlicensed` gives
+    /// `emergency`, so a licensed operator keeps amateur links.
+    #[must_use]
+    pub fn for_mode(&self, from: &ModeProfile, mode: MeshMode) -> Option<&ModeProfile> {
+        if from.mesh_mode == mode {
+            return self.get(&from.id);
+        }
+        let fits =
+            |p: &&ModeProfile| p.mesh_mode == mode && p.requires_licence == from.requires_licence;
+        from.counterpart
+            .as_deref()
+            .and_then(|id| self.get(id))
+            .filter(fits)
+            .or_else(|| {
+                self.get(builtin_id(mode, from.requires_licence))
+                    .filter(fits)
+            })
+    }
+
     /// All profiles, by id.
     pub fn iter(&self) -> impl Iterator<Item = &ModeProfile> {
         self.profiles.values()
@@ -190,6 +239,71 @@ mod tests {
         assert!(ham.requires_licence);
         assert!(!ham.legal_rule(CarrierClass::Amateur).allows_encrypted);
         assert_eq!(set.get("emergency").unwrap().mesh_mode, MeshMode::Emergency);
+    }
+
+    #[test]
+    fn licensed_emergency_keeps_amateur_links() {
+        let set = ProfileSet::builtin();
+        let p = set.get("licensed-emergency").unwrap();
+        assert_eq!(p.mesh_mode, MeshMode::Emergency);
+        assert!(p.requires_licence);
+        let ham = p.legal_rule(CarrierClass::Amateur);
+        assert!(ham.permitted && ham.requires_licence);
+        assert!(!ham.allows_encrypted && ham.allows_public_broadcast);
+    }
+
+    #[test]
+    fn mode_toggle_keeps_licence_state() {
+        let set = ProfileSet::builtin();
+        let pick = |from: &str, mode| {
+            set.for_mode(set.get(from).unwrap(), mode)
+                .unwrap()
+                .id
+                .as_str()
+        };
+        assert_eq!(pick("unlicensed", MeshMode::Emergency), "emergency");
+        assert_eq!(pick("licensed", MeshMode::Emergency), "licensed-emergency");
+        assert_eq!(pick("emergency", MeshMode::Normal), "unlicensed");
+        assert_eq!(pick("licensed-emergency", MeshMode::Normal), "licensed");
+        assert_eq!(pick("licensed", MeshMode::Normal), "licensed");
+    }
+
+    #[test]
+    fn emergency_never_reduces_transmitting_links() {
+        let set = ProfileSet::builtin();
+        for p in set.iter().filter(|p| p.mesh_mode == MeshMode::Normal) {
+            let e = set.for_mode(p, MeshMode::Emergency).unwrap();
+            assert!(
+                p.lost_in(e).is_empty(),
+                "{} -> {}: {:?}",
+                p.id,
+                e.id,
+                p.lost_in(e)
+            );
+            for c in CarrierClass::ALL {
+                let (n, m) = (p.legal_rule(c), e.legal_rule(c));
+                assert!(
+                    !n.allows_public_broadcast || m.allows_public_broadcast,
+                    "{c:?}"
+                );
+                assert!(
+                    m.duty_cycle_cap_permille >= n.duty_cycle_cap_permille,
+                    "{c:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bad_counterpart_falls_back_to_builtin() {
+        let mut set = ProfileSet::builtin();
+        // A licensed profile pointing at a licence-free emergency profile would drop
+        // amateur links; the counterpart is ignored for the built-in pair.
+        let t = "id='club'\ntitle='x'\nrequires_licence=true\ncounterpart='emergency'\n";
+        set.insert(ModeProfile::from_toml(t).unwrap());
+        let club = set.get("club").unwrap();
+        let e = set.for_mode(club, MeshMode::Emergency).unwrap();
+        assert_eq!(e.id, "licensed-emergency");
     }
 
     #[test]

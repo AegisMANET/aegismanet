@@ -478,6 +478,23 @@ pub async fn set_profile(State(st): State<AppState>, h: HeaderMap, Json(b): Json
 }
 
 #[derive(Deserialize)]
+pub struct MeshModeBody {
+    mode: am_host::profile::MeshMode,
+}
+
+/// Declare or end an emergency (admin). The licence state is kept, so a node in amateur
+/// mode moves between `licensed` and `licensed-emergency` and keeps its amateur links.
+pub async fn set_mesh_mode(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<MeshModeBody>,
+) -> R {
+    admin(&st, &h)?;
+    let profile = st.node.set_mesh_mode(b.mode)?;
+    Ok(Json(json!({ "profile": profile })))
+}
+
+#[derive(Deserialize)]
 pub struct NameBody {
     name: String,
 }

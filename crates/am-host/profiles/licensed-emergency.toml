@@ -1,0 +1,44 @@
+# Declared emergency, for an operator with an amateur licence. The licence-free carriers
+# are as in `emergency`; amateur links stay on, readable and identified (US 47 CFR
+# 97.113(a)(4) and CEPT equivalents), and carry one-way public broadcasts, which
+# amateur rules allow in emergencies (97.113(b), 97.403). Encryption stays off: no
+# emergency provision allows it on amateur bands. Activation needs amateur mode.
+id = "licensed-emergency"
+title = "Emergency (amateur licensed)"
+description = "Mesh emergency mode with amateur links: SOS and Responder traffic first, public broadcasts allowed."
+mesh_mode = "emergency"
+requires_licence = true
+counterpart = "licensed"
+
+[legal.internet]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.telephony]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.licence-free]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.wired]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.proximity]
+permitted = true
+allows_encrypted = true
+allows_public_broadcast = true
+
+[legal.amateur]
+permitted = true
+requires_licence = true
+allows_encrypted = false
+allows_public_broadcast = true
+
+[routing]
