@@ -163,6 +163,24 @@ struct LinkEntry {
     tunable: bool,
     /// Stops the link's feeder when the link goes down.
     stop: CancellationToken,
+    /// Units handed to a confirming driver whose frames' fates are not all known yet
+    /// (issue 71). `None` for drivers that do not confirm.
+    unconfirmed: Option<Arc<Mutex<std::collections::VecDeque<Unconfirmed>>>>,
+}
+
+/// A unit handed to a confirming driver, frame by frame.
+#[derive(Debug, Default)]
+struct Unconfirmed {
+    key: Option<u64>,
+    /// Frames handed so far.
+    frames: usize,
+    /// The last frame has not been handed yet.
+    open: bool,
+    /// Frames the driver reported on.
+    done: usize,
+    /// Why a frame was dropped, if one was.
+    dropped: Option<String>,
+    frequency_hz: Option<u64>,
 }
 
 impl LinkEntry {
@@ -1628,6 +1646,54 @@ impl Node {
         self.run_forwarder(ForwarderInput::ProfileChanged);
     }
 
+    /// A confirming driver reported the fate of its oldest unreported frame. Once every
+    /// frame of a keyed unit is reported, the forwarder learns that the unit went on air,
+    /// or that the driver dropped it (issue 71).
+    fn on_tx_done(&self, id: &LinkId, outcome: crate::driver::TxOutcome) {
+        let finished = {
+            let links = self.inner.links.read().expect("lock");
+            let Some(u) = links.get(id).and_then(|l| l.unconfirmed.clone()) else {
+                return;
+            };
+            let mut u = u.lock().expect("lock");
+            let Some(front) = u.front_mut() else {
+                tracing::debug!(link = %id, "transmit report with nothing outstanding");
+                return;
+            };
+            front.done += 1;
+            if outcome.on_air {
+                front.frequency_hz = outcome.frequency_hz.or(front.frequency_hz);
+            } else if front.dropped.is_none() {
+                front.dropped = Some(outcome.reason.unwrap_or_else(|| "dropped".into()));
+            }
+            if front.open || front.done < front.frames {
+                return;
+            }
+            u.pop_front()
+        };
+        let Some(done) = finished else {
+            return;
+        };
+        if let Some(reason) = &done.dropped {
+            tracing::debug!(link = %id, reason, "driver dropped a frame");
+        }
+        let Some(key) = done.key else {
+            return;
+        };
+        match done.dropped {
+            Some(reason) => self.run_forwarder(ForwarderInput::NotSent {
+                link: id,
+                key,
+                reason: &reason,
+            }),
+            None => self.run_forwarder(ForwarderInput::Sent {
+                link: id,
+                key,
+                frequency_hz: done.frequency_hz,
+            }),
+        }
+    }
+
     fn on_link_event(&self, ev: LinkEvent) {
         match ev {
             LinkEvent::Up {
@@ -1635,6 +1701,7 @@ impl Node {
                 caps,
                 tx,
                 control,
+                confirms,
             } => {
                 let envelope = self.envelope_for(&caps);
                 if !envelope.reasons.is_empty() {
@@ -1656,6 +1723,7 @@ impl Node {
                 let wake = Arc::new(tokio::sync::Notify::new());
                 let stop = self.inner.cancel.child_token();
                 let tunable = control.is_some();
+                let unconfirmed = confirms.then(Arc::default);
                 tokio::spawn(feed(
                     id.clone(),
                     queue.clone(),
@@ -1664,6 +1732,7 @@ impl Node {
                     control,
                     self.inner.link_tx.clone(),
                     stop.clone(),
+                    unconfirmed.clone(),
                 ));
                 let old = self.inner.links.write().expect("lock").insert(
                     id.clone(),
@@ -1673,6 +1742,7 @@ impl Node {
                         wake,
                         tunable,
                         stop,
+                        unconfirmed,
                     },
                 );
                 if let Some(old) = old {
@@ -1715,9 +1785,14 @@ impl Node {
             }
             LinkEvent::Sent { id, key } => {
                 if self.inner.links.read().expect("lock").contains_key(&id) {
-                    self.run_forwarder(ForwarderInput::Sent { link: &id, key });
+                    self.run_forwarder(ForwarderInput::Sent {
+                        link: &id,
+                        key,
+                        frequency_hz: None,
+                    });
                 }
             }
+            LinkEvent::TxDone { id, outcome } => self.on_tx_done(&id, outcome),
             LinkEvent::Status { instance, status } => {
                 if let Some(d) = self.inner.drivers.lock().expect("lock").get_mut(&instance) {
                     d.status = status.clone();
@@ -2560,6 +2635,7 @@ impl Node {
 
 /// Hands a link's queued units to its driver, most urgent first, as fast as the driver
 /// takes them, and retunes between them where asked (issue 63).
+#[allow(clippy::too_many_arguments)]
 async fn feed(
     id: LinkId,
     queue: Arc<Mutex<crate::txq::TxQueue>>,
@@ -2568,6 +2644,7 @@ async fn feed(
     control: Option<crate::driver::ControlSender>,
     events: mpsc::Sender<LinkEvent>,
     stop: CancellationToken,
+    unconfirmed: Option<Arc<Mutex<std::collections::VecDeque<Unconfirmed>>>>,
 ) {
     use crate::txq::TxNext;
     // Frames handed to the driver, for the retune's place in its stream.
@@ -2604,9 +2681,28 @@ async fn feed(
             Some(TxNext::Frame {
                 frame, last, key, ..
             }) => {
+                // A confirming driver reports the frame's fate later; note it before
+                // the driver can have it (issue 71).
+                if let Some(u) = &unconfirmed {
+                    let mut u = u.lock().expect("lock");
+                    match u.back_mut().filter(|b| b.open) {
+                        Some(b) => b.frames += 1,
+                        None => u.push_back(Unconfirmed {
+                            key,
+                            frames: 1,
+                            open: true,
+                            ..Unconfirmed::default()
+                        }),
+                    }
+                    if last {
+                        if let Some(b) = u.back_mut() {
+                            b.open = false;
+                        }
+                    }
+                }
                 permit.send(frame);
                 handed += 1;
-                if let (true, Some(key)) = (last, key) {
+                if let (true, Some(key), None) = (last, key, &unconfirmed) {
                     let _ = events
                         .send(LinkEvent::Sent {
                             id: id.clone(),

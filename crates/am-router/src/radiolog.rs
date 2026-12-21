@@ -23,6 +23,12 @@
 //! signal bearings or positions, and nothing about transmitters that are not part of
 //! the mesh. Both lists are bounded ([`STATIONS`], [`TIMELINE`]) and kept in the
 //! router's state folder, so the log survives restarts.
+//!
+//! Frames count as sent once the driver reports them on air (drivers that confirm,
+//! such as `kiss`; others at hand-off), with the frequency they went out on, so a
+//! frame the driver dropped (rig off frequency, no callsign) is not logged. Every such
+//! transmission also goes, unmerged, into the append-only transmit log
+//! (`tx-log.jsonl`, see [`TxLog`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -45,6 +51,96 @@ const SAVE_MS: u64 = 60_000;
 #[must_use]
 pub const fn is_radio(c: CarrierClass) -> bool {
     matches!(c, CarrierClass::LicenceFree | CarrierClass::Amateur)
+}
+
+/// The transmit log is rotated past this size: `tx-log.jsonl` becomes
+/// `tx-log.1.jsonl`, replacing the one before.
+pub const TX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// One transmission, as the driver reported it on air.
+#[derive(Debug, Serialize)]
+pub struct TxRecord<'a> {
+    /// When, ms since the Unix epoch.
+    pub at_ms: u64,
+    /// Link.
+    pub link: &'a str,
+    /// Carrier class.
+    #[serde(serialize_with = "ser_carrier")]
+    pub carrier: CarrierClass,
+    /// Frequency, where known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frequency_hz: Option<u64>,
+    /// The station it was addressed to; `None` for everyone.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "ser_peer")]
+    pub peer: Option<NodeId>,
+    /// Frame kind.
+    pub kind: &'static str,
+    /// Frames (pieces) in the unit.
+    pub frames: usize,
+    /// Bytes on air, link framing excluded.
+    pub bytes: usize,
+    /// Estimated airtime, ms (0 where the bit rate is unknown).
+    pub air_ms: u64,
+}
+
+fn ser_carrier<S: serde::Serializer>(c: &CarrierClass, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(carrier_name(*c))
+}
+
+#[allow(clippy::ref_option)]
+fn ser_peer<S: serde::Serializer>(p: &Option<NodeId>, s: S) -> Result<S::Ok, S::Error> {
+    match p {
+        Some(p) => s.serialize_str(&hex(*p)),
+        None => s.serialize_none(),
+    }
+}
+
+/// An append-only log of every transmission on a radio link, one JSON object per line
+/// (`tx-log.jsonl` in the router's state folder), unbounded by the timeline's merging,
+/// for operators who must keep a station log of automatic operation (issue 71).
+#[derive(Debug, Default)]
+pub struct TxLog {
+    path: Option<PathBuf>,
+    failed: bool,
+}
+
+impl TxLog {
+    /// A log in `dir`, or none.
+    #[must_use]
+    pub fn new(dir: Option<&Path>) -> Self {
+        Self {
+            path: dir.map(|d| d.join("tx-log.jsonl")),
+            failed: false,
+        }
+    }
+
+    /// Append a record, rotating the file past [`TX_LOG_BYTES`].
+    pub fn append(&mut self, r: &TxRecord<'_>) {
+        use std::io::Write as _;
+        let Some(path) = &self.path else {
+            return;
+        };
+        let res = (|| -> std::io::Result<()> {
+            if std::fs::metadata(path).is_ok_and(|m| m.len() >= TX_LOG_BYTES) {
+                std::fs::rename(path, path.with_file_name("tx-log.1.jsonl"))?;
+            }
+            let mut line = serde_json::to_vec(r).map_err(std::io::Error::other)?;
+            line.push(b'\n');
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?
+                .write_all(&line)
+        })();
+        match res {
+            Ok(()) => self.failed = false,
+            Err(e) if !self.failed => {
+                self.failed = true;
+                tracing::warn!(error = %e, "could not write the transmit log");
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// Which way a frame went.
@@ -103,6 +199,9 @@ struct Station {
     avg_rssi_dbm: Option<f32>,
     #[serde(default)]
     callsign: Option<String>,
+    /// Frequency of the last frame sent to it, where known (issue 71).
+    #[serde(default)]
+    last_tx_hz: Option<u64>,
 }
 
 /// A callsign as the link layer gave it, with an AX.25 SSID (`-0` to `-15`) kept;
@@ -162,6 +261,9 @@ struct Entry {
     snr_db: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rssi_dbm: Option<i16>,
+    /// Frequency the frames went out on, for frames this node sent, where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frequency_hz: Option<u64>,
 }
 
 /// The log.
@@ -217,7 +319,9 @@ impl RadioLog {
         log
     }
 
-    /// Note a frame this node sent on a radio link; `peer` is `None` for broadcasts.
+    /// Note a frame this node sent on a radio link, once the driver reports it on air,
+    /// with the frequency it went out on where known; `peer` is `None` for broadcasts.
+    #[allow(clippy::too_many_arguments)]
     pub fn sent(
         &mut self,
         now: u64,
@@ -226,16 +330,30 @@ impl RadioLog {
         peer: Option<NodeId>,
         kind: &'static str,
         bytes: usize,
+        frequency_hz: Option<u64>,
     ) {
         if let Some(p) = peer {
             let s = self.station(p, now, link, carrier);
             s.last_tx_ms = Some(now);
             s.frames_tx += 1;
+            if frequency_hz.is_some() {
+                s.last_tx_hz = frequency_hz;
+            }
             if kind == "bundle" {
                 s.bundles_tx += 1;
             }
         }
-        self.entry(now, link, carrier, Dir::Sent, peer, kind, bytes, None);
+        self.entry(
+            now,
+            link,
+            carrier,
+            Dir::Sent,
+            peer,
+            kind,
+            bytes,
+            None,
+            frequency_hz,
+        );
     }
 
     /// Note a frame heard from `peer` on a radio link. `to_us` is whether it was
@@ -278,7 +396,17 @@ impl RadioLog {
             s.bundles_rx += 1;
         }
         let q = (meta.snr_db.filter(|x| x.is_finite()), meta.rssi_dbm);
-        self.entry(now, link, carrier, dir, Some(peer), kind, bytes, Some(q));
+        self.entry(
+            now,
+            link,
+            carrier,
+            dir,
+            Some(peer),
+            kind,
+            bytes,
+            Some(q),
+            None,
+        );
     }
 
     /// A message sent to `peer` was never acknowledged.
@@ -334,6 +462,7 @@ impl RadioLog {
         kind: &'static str,
         bytes: usize,
         quality: Option<(Option<f32>, Option<i16>)>,
+        frequency_hz: Option<u64>,
     ) {
         self.dirty = true;
         let peer = peer.map(hex);
@@ -343,6 +472,7 @@ impl RadioLog {
                 && last.kind == kind
                 && last.link == link
                 && last.peer == peer
+                && last.frequency_hz == frequency_hz
                 && now.saturating_sub(last.last_ms) <= MERGE_MS
             {
                 last.last_ms = now;
@@ -369,6 +499,7 @@ impl RadioLog {
             count: 1,
             snr_db,
             rssi_dbm,
+            frequency_hz,
         });
         while self.timeline.len() > TIMELINE {
             self.timeline.pop_front();
@@ -445,6 +576,7 @@ impl RadioLog {
                     "rssi_dbm": s.last_rssi_dbm,
                     "avg_rssi_dbm": s.avg_rssi_dbm,
                     "callsign": s.callsign,
+                    "frequency_hz": s.last_tx_hz,
                 })
             })
             .collect();
@@ -472,6 +604,7 @@ impl RadioLog {
                     "count": e.count,
                     "snr_db": e.snr_db,
                     "rssi_dbm": e.rssi_dbm,
+                    "frequency_hz": e.frequency_hz,
                 })
             })
             .collect();
@@ -518,7 +651,7 @@ mod tests {
             &NONE,
         );
         assert_eq!(status(&log, A), "heard");
-        log.sent(2_000, "kiss0", R, Some(B), "hello", 60);
+        log.sent(2_000, "kiss0", R, Some(B), "hello", 60, None);
         assert_eq!(status(&log, B), "called");
         log.heard(
             3_000,
@@ -532,7 +665,7 @@ mod tests {
             &NONE,
         );
         assert_eq!(status(&log, A), "two-way");
-        log.sent(4_000, "kiss0", R, Some(A), "bundle", 300);
+        log.sent(4_000, "kiss0", R, Some(A), "bundle", 300, None);
         log.confirmed(5_000, A);
         assert_eq!(status(&log, A), "confirmed");
         let s = &log.stations[&A];
@@ -589,7 +722,7 @@ mod tests {
         assert_eq!(callsign("ea4abc-3").as_deref(), Some("EA4ABC-3"));
         assert_eq!(callsign("EA4ABC-0").as_deref(), Some("EA4ABC"));
         assert_eq!(callsign("EA4ABC-16"), None);
-        log.sent(4_000, "kiss0", R, Some(A), "bundle", 300);
+        log.sent(4_000, "kiss0", R, Some(A), "bundle", 300, None);
         log.confirmed(5_000, A);
         log.lost(A);
         let v = log.view(6_000, 10, |_| None);
@@ -620,13 +753,13 @@ mod tests {
     fn repeats_fold_and_the_timeline_is_bounded() {
         let mut log = RadioLog::new(None);
         for i in 0..5 {
-            log.sent(i * 1_000, "kiss0", R, None, "ident", 80);
+            log.sent(i * 1_000, "kiss0", R, None, "ident", 80, None);
         }
         assert_eq!(log.timeline.len(), 1);
         assert_eq!(log.timeline[0].count, 5);
         assert_eq!(log.timeline[0].bytes, 400);
         // A gap longer than the merge window starts a new entry.
-        log.sent(4_000 + MERGE_MS + 1, "kiss0", R, None, "ident", 80);
+        log.sent(4_000 + MERGE_MS + 1, "kiss0", R, None, "ident", 80, None);
         assert_eq!(log.timeline.len(), 2);
         for i in 0..(TIMELINE as u64 + 10) {
             let p = NodeId([(i % 2) as u8 + 3; 16]);

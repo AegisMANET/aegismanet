@@ -676,7 +676,32 @@ struct Counters {
     ident_session_mismatches: u64,
     bytes_in: u64,
     bytes_out: u64,
+    /// Frames a radio driver dropped instead of sending (rig off frequency, no
+    /// callsign, too large), with the last reason (issue 71).
+    frames_not_sent: u64,
+    last_not_sent: Option<String>,
 }
+
+/// A unit queued on a radio link whose transmission the driver has not reported yet.
+/// Counters and the radio log take it only once it is sent (issue 71).
+#[derive(Debug)]
+struct PendingTx {
+    link: LinkId,
+    carrier: CarrierClass,
+    peer: Option<NodeId>,
+    kind: &'static str,
+    frames: usize,
+    bytes: usize,
+    air_ms: u64,
+    queued_ms: u64,
+}
+
+/// How long a radio unit may wait for its transmission report before it is forgotten
+/// (refused by the host, dropped from a full queue).
+const PENDING_TX_MS: u64 = 3_600_000;
+/// Keys for radio units that have no key of their own, so their transmission is
+/// reported: the top bit set, then a counter.
+const OWN_KEY_BIT: u64 = 1 << 63;
 
 /// The live router.
 pub struct Router {
@@ -759,6 +784,12 @@ pub struct Router {
     pair_keys: HashMap<NodeId, [u8; 32]>,
     /// Each station's session and seal counters as last authenticated.
     peer_seals: HashMap<NodeId, PeerSeal>,
+    /// Radio units queued and not yet reported sent, by key (issue 71).
+    pending_tx: HashMap<u64, PendingTx>,
+    /// Counter for [`OWN_KEY_BIT`] keys.
+    own_keys: u64,
+    /// Append-only transmit log on disk.
+    tx_log: crate::radiolog::TxLog,
 }
 
 /// What a station's sealed frames have shown so far: its session, and which counters
@@ -1100,9 +1131,13 @@ impl Router {
             seal_counter: 0,
             pair_keys: HashMap::new(),
             peer_seals: HashMap::new(),
+            pending_tx: HashMap::new(),
+            own_keys: 0,
+            tx_log: crate::radiolog::TxLog::new(None),
         };
         r.load(now)?;
         r.radio = crate::radiolog::RadioLog::new(r.dir.as_deref());
+        r.tx_log = crate::radiolog::TxLog::new(r.dir.as_deref());
         Ok(r)
     }
 
@@ -1653,14 +1688,31 @@ impl Router {
         } else {
             self.last_air_ms = 0;
         }
+        let mut key = key;
         if crate::radiolog::is_radio(carrier) {
-            let bytes = pieces.iter().map(Vec::len).sum();
-            let peer = (to != EVERYONE).then_some(NodeId(to));
-            self.radio
-                .sent(self.now_ms, link, carrier, peer, kind, bytes);
+            // Logged and counted once the driver reports it sent (issue 71); every radio
+            // unit gets a key so that it is reported.
+            let k = *key.get_or_insert_with(|| {
+                self.own_keys += 1;
+                OWN_KEY_BIT | self.own_keys
+            });
+            self.pending_tx.insert(
+                k,
+                PendingTx {
+                    link: link.clone(),
+                    carrier,
+                    peer: (to != EVERYONE).then_some(NodeId(to)),
+                    kind,
+                    frames: pieces.len(),
+                    bytes: pieces.iter().map(Vec::len).sum(),
+                    air_ms: self.last_air_ms,
+                    queued_ms: self.now_ms,
+                },
+            );
+        } else {
+            self.stats.frames_out += pieces.len() as u64;
+            self.stats.bytes_out += pieces.iter().map(|p| p.len() as u64).sum::<u64>();
         }
-        self.stats.frames_out += pieces.len() as u64;
-        self.stats.bytes_out += pieces.iter().map(|p| p.len() as u64).sum::<u64>();
         // The pieces go out as one unit, so a frame is never half sent (issue 63).
         out.push(Action::Transmit {
             link: link.clone(),
@@ -3015,6 +3067,8 @@ impl Router {
 
     fn tick(&mut self, now: u64, out: &mut Vec<Action>) {
         self.radio.save(now, false);
+        self.pending_tx
+            .retain(|_, p| now.saturating_sub(p.queued_ms) < PENDING_TX_MS);
         let slotted: Vec<LinkId> = self
             .links
             .iter()
@@ -3826,6 +3880,56 @@ impl Router {
         }
     }
 
+    /// A radio unit went on air: count it and log it, with the frequency it went out on
+    /// (the link's, unless the driver said otherwise).
+    fn on_air(&mut self, key: u64, frequency_hz: Option<u64>, now: u64) {
+        let Some(p) = self.pending_tx.remove(&key) else {
+            return;
+        };
+        self.stats.frames_out += p.frames as u64;
+        self.stats.bytes_out += p.bytes as u64;
+        let hz = frequency_hz.or_else(|| self.links.get(&p.link).and_then(|l| l.frequency_hz));
+        self.radio
+            .sent(now, &p.link, p.carrier, p.peer, p.kind, p.bytes, hz);
+        self.tx_log.append(&crate::radiolog::TxRecord {
+            at_ms: now,
+            link: &p.link,
+            carrier: p.carrier,
+            frequency_hz: hz,
+            peer: p.peer,
+            kind: p.kind,
+            frames: p.frames,
+            bytes: p.bytes,
+            air_ms: p.air_ms,
+        });
+    }
+
+    /// The driver dropped a unit it was handed: nothing went on air. Flights on the
+    /// link pause as after a host refusal, so a link that cannot transmit (rig off
+    /// frequency) is not hammered with resends.
+    fn not_sent(&mut self, link: &LinkId, key: u64, reason: &str, now: u64) {
+        let frames = self.pending_tx.remove(&key).map_or(1, |p| p.frames);
+        self.stats.frames_not_sent += frames as u64;
+        if self.stats.last_not_sent.as_deref() != Some(reason) {
+            tracing::info!(%link, reason, "radio driver did not send");
+            self.stats.last_not_sent = Some(reason.to_string());
+        }
+        let flight = self.contacts.iter().find_map(|((p, carrier), c)| {
+            (&c.link == link)
+                .then_some(())
+                .and(c.flight.as_ref())
+                .filter(|f| bundle_tx_key(p.0, &f.wire) == key)
+                .map(|_| (*p, *carrier))
+        });
+        if let Some(k) = flight {
+            if let Some(c) = self.contacts.get_mut(&k) {
+                c.flight = None;
+                c.paused_until = now + 10 * PAUSE_MS;
+            }
+            self.engine.tx_done(k.0, k.1, false, ts(now));
+        }
+    }
+
     fn refused(&mut self, link: &LinkId, now: u64) {
         self.stats.refused_by_host += 1;
         let keys: Vec<_> = self
@@ -3870,10 +3974,25 @@ impl Forwarder for Router {
             ForwarderInput::LinkDown(link) => self.link_down(link, now, &mut out),
             ForwarderInput::Tick => self.tick(now, &mut out),
             ForwarderInput::Refused { link, .. } => self.refused(link, now),
-            ForwarderInput::Sent { link, key } => self.on_sent(link, key, now),
+            ForwarderInput::Sent {
+                link,
+                key,
+                frequency_hz,
+            } => {
+                self.on_air(key, frequency_hz, now);
+                self.on_sent(link, key, now);
+            }
+            ForwarderInput::NotSent { link, key, reason } => {
+                self.not_sent(link, key, reason, now);
+            }
             ForwarderInput::ProfileChanged => {}
         }
         self.pump(now, &mut out);
+        for a in &out {
+            if let Action::Withdraw { key, .. } = a {
+                self.pending_tx.remove(key);
+            }
+        }
         out
     }
 
