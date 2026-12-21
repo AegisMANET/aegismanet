@@ -7,21 +7,34 @@
 <style>
   :root { color-scheme: light dark; --b: #8884; --accent: #2563eb; }
   body { font: 15px/1.45 system-ui, sans-serif; margin: 0; }
-  header { display: flex; gap: 1rem; align-items: center; padding: .6rem 1rem; border-bottom: 1px solid var(--b); }
-  header h1 { font-size: 1.05rem; margin: 0; }
-  nav button { background: none; border: 0; padding: .4rem .6rem; cursor: pointer; font: inherit; color: inherit; border-radius: 6px; }
-  nav button.on { background: var(--b); }
+  header { border-bottom: 1px solid var(--b); }
+  header .bar { display: flex; flex-wrap: wrap; gap: .4rem 1rem; align-items: center; padding: .5rem 1rem; }
+  header h1 { font-size: 1.05rem; margin: 0; white-space: nowrap; }
+  header .spacer { flex: 1; }
+  header .right { display: flex; gap: .6rem; align-items: center; min-width: 0; }
+  #who { color: inherit; text-decoration: none; max-width: 22rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #who[href]:hover { text-decoration: underline; }
+  nav { display: flex; flex-wrap: wrap; gap: .2rem; }
+  nav button { background: none; border: 0; padding: .4rem .7rem; cursor: pointer; font: inherit; color: inherit; border-radius: 6px; }
+  nav button:hover { background: #8882; }
+  nav button.on { background: var(--b); font-weight: 600; }
+  #subtabs { padding: .2rem 1rem .4rem; font-size: .92rem; }
+  #subtabs button.on { background: none; box-shadow: inset 0 -2px 0 var(--accent); border-radius: 0; }
+  #subtabs.hidden { display: none; }
+  main h2:first-child, main h3:first-child { margin-top: 0; }
+  .loaderr { border: 1px solid #dc2626; border-radius: 8px; padding: .6rem .8rem; }
   main { padding: 1rem; max-width: 1100px; }
+  .view { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; margin: .5rem 0 1rem; }
   th, td { text-align: left; padding: .3rem .5rem; border-bottom: 1px solid var(--b); vertical-align: top; }
   th { font-weight: 600; font-size: .85rem; }
   .muted { opacity: .7; font-size: .85rem; }
   .ok { color: #16a34a; } .bad { color: #dc2626; } .warn { color: #d97706; }
   input, select, textarea { font: inherit; padding: .25rem .4rem; }
-  textarea { width: 100%; min-height: 7rem; font-family: ui-monospace, monospace; font-size: .85rem; }
+  textarea { width: 100%; box-sizing: border-box; min-height: 7rem; font-family: ui-monospace, monospace; font-size: .85rem; }
   button.act { padding: .3rem .7rem; cursor: pointer; }
   fieldset { border: 1px solid var(--b); border-radius: 8px; margin: 0 0 1rem; }
-  #log { font-family: ui-monospace, monospace; font-size: .8rem; white-space: pre-wrap; max-height: 16rem; overflow: auto; }
+  #log { font-family: ui-monospace, monospace; font-size: .8rem; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 70vh; overflow: auto; }
   #toast { position: fixed; bottom: 1rem; right: 1rem; color: #fff; padding: .5rem .8rem; border-radius: 6px; display: none; }
   #toast.error { background: #dc2626; } #toast.success { background: #16a34a; }
   .hidden { display: none; }
@@ -44,10 +57,18 @@
 </head>
 <body>
 <header>
-  <h1>AegisMANET node <span id="node-name"></span></h1>
-  <span id="who" class="muted"></span>
-  <button class="act hidden" id="emergency-toggle" type="button" aria-pressed="false" title="Forms first and a simpler screen. On by itself while the node is in emergency mode.">Emergency mode</button>
-  <nav id="tabs"></nav>
+  <div class="bar">
+    <h1>AegisMANET <span id="node-name"></span></h1>
+    <nav id="tabs" aria-label="Sections"></nav>
+    <span class="spacer"></span>
+    <div class="right">
+      <span id="conn" class="warn hidden" role="status">Lost the connection to the node: retrying</span>
+      <a id="who" class="muted" href="#/me"></a>
+      <button class="act hidden" id="emergency-toggle" type="button" aria-pressed="false" title="Forms first and a simpler screen. On by itself while the node is in emergency mode.">Emergency mode</button>
+      <button class="act hidden" id="sign-out" type="button">Sign out</button>
+    </div>
+  </div>
+  <nav id="subtabs" class="hidden" aria-label="Pages in this section"></nav>
 </header>
 <div id="unsaved" class="hidden" role="status">
   <span>Applied changes are not saved: the node will start without them next time.</span>
@@ -96,6 +117,7 @@
   <section id="v-me" class="view hidden"></section>
   <section id="v-directory" class="view hidden"></section>
   <section id="v-status" class="view hidden"></section>
+  <section id="v-gateways" class="view hidden"></section>
   <section id="v-router" class="view hidden"></section>
   <section id="v-radio" class="view hidden"></section>
   <section id="v-links" class="view hidden"></section>
@@ -103,7 +125,7 @@
   <section id="v-mode" class="view hidden"></section>
   <section id="v-messages" class="view hidden"></section>
   <section id="v-users" class="view hidden"></section>
-  <section id="v-events" class="view hidden"><div id="log"></div></section>
+  <section id="v-events" class="view hidden"><p class="muted">Node events since you signed in, newest first: messages, links, drivers and configuration changes.</p><div id="log"></div></section>
 </main>
 <div id="applybar" class="hidden">
   <span>Unapplied changes on this page</span>
