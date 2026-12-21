@@ -26,7 +26,7 @@ imap_listen = "127.0.0.1:1143"
 domain = "aegis.mesh"
 
 [mode]
-profile = "unlicensed"      # built in: unlicensed, licensed, emergency
+profile = "unlicensed"      # built in: unlicensed, licensed, emergency, licensed-emergency
 # profiles_dir = "profiles" # extra or overriding *.toml profiles
 
 [components]

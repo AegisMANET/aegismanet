@@ -20,7 +20,7 @@ use crate::forwarder::{Action, Forwarder, ForwarderCtx, ForwarderInput, LinkView
 use crate::message::{Flow, Lifecycle, MessageId, MessageRecord, Submission};
 use crate::persons::{PersonAuth, PersonSessions, SignIn, SignedIn};
 use crate::policy::{PolicyContext, PolicyProvider};
-use crate::profile::{ModeProfile, ProfileSet};
+use crate::profile::{MeshMode, ModeProfile, ProfileSet};
 use crate::registry::{ComponentCtx, Registry};
 use crate::store::{MessageStore, Query};
 use crate::util;
@@ -1986,6 +1986,40 @@ impl Node {
         Ok(())
     }
 
+    /// Declare or end an emergency. The licence state is kept: from `licensed` an
+    /// emergency selects `licensed-emergency`, from `unlicensed` it selects `emergency`
+    /// (each profile's `counterpart`, see [`ProfileSet::for_mode`]). Returns the id of
+    /// the profile now active.
+    ///
+    /// # Errors
+    /// No profile for that mode and licence state.
+    pub fn set_mesh_mode(&self, mode: MeshMode) -> Result<String, HostError> {
+        let from = self.active_profile();
+        let to = self
+            .inner
+            .profiles
+            .read()
+            .expect("lock")
+            .for_mode(&from, mode)
+            .cloned()
+            .ok_or_else(|| {
+                HostError::NotFound(format!(
+                    "no {mode:?} profile with the licence state of '{}'",
+                    from.id
+                ))
+            })?;
+        if to.id == from.id {
+            return Ok(to.id);
+        }
+        let lost = from.lost_in(&to);
+        if mode == MeshMode::Emergency && !lost.is_empty() {
+            tracing::warn!(from = %from.id, to = %to.id, ?lost, "emergency profile permits fewer carriers");
+        }
+        tracing::warn!(?mode, profile = %to.id, "mesh mode changed");
+        self.set_profile(&to.id)?;
+        Ok(to.id)
+    }
+
     /// Add or replace a profile at run time (not persisted to the profiles directory).
     ///
     /// # Errors
@@ -2100,29 +2134,40 @@ impl Node {
                 "profile '{profile}' is not an amateur profile"
             )));
         }
+        // During an emergency, stay in it: `licensed` becomes `licensed-emergency`.
+        let mode = self.active_profile().mesh_mode;
+        let target = self
+            .inner
+            .profiles
+            .read()
+            .expect("lock")
+            .for_mode(&p, mode)
+            .map_or_else(|| p.id.clone(), |t| t.id.clone());
         {
             let mut cfg = self.inner.cfg.write().expect("lock");
             cfg.operator.callsign = Some(call.clone());
             cfg.operator.licence_declared_ms = Some(util::now_ms());
         }
         tracing::warn!(callsign = %call, "amateur mode enabled on operator self-declaration");
-        self.set_profile(profile)
+        self.set_profile(&target)
     }
 
     /// Leave amateur mode: clear the declaration (the callsign is kept for next time)
-    /// and, if a licensed profile is active, switch to `fallback` (normally `unlicensed`).
+    /// and, if a licensed profile is active, switch to `fallback` (normally `unlicensed`),
+    /// or during an emergency to the fallback's emergency counterpart (`emergency`).
     ///
     /// # Errors
     /// The fallback profile is unknown or itself needs a licence.
     pub fn disable_amateur(&self, fallback: &str) -> Result<(), HostError> {
-        let fb = self
-            .inner
-            .profiles
-            .read()
-            .expect("lock")
-            .get(fallback)
-            .cloned()
-            .ok_or_else(|| HostError::NotFound(format!("profile '{fallback}'")))?;
+        let mode = self.active_profile().mesh_mode;
+        let fb = {
+            let set = self.inner.profiles.read().expect("lock");
+            let fb = set
+                .get(fallback)
+                .ok_or_else(|| HostError::NotFound(format!("profile '{fallback}'")))?;
+            set.for_mode(fb, mode).unwrap_or(fb).clone()
+        };
+        let fallback = fb.id.as_str();
         if fb.requires_licence {
             return Err(HostError::Refused(format!(
                 "profile '{fallback}' needs a licence"

@@ -6,6 +6,7 @@ title = "Amateur (licensed)"
 description = "Licence-free carriers plus amateur links, unencrypted and identified."
 mesh_mode = "normal"
 requires_licence = true
+counterpart = "licensed-emergency"
 
 [legal.internet]
 permitted = true

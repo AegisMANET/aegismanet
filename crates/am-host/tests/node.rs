@@ -324,3 +324,50 @@ async fn received_message_matching_a_rule_raises_an_alert() {
     a.shutdown();
     b.shutdown();
 }
+
+#[tokio::test]
+async fn declaring_emergency_keeps_amateur_links() {
+    use am_host::profile::MeshMode;
+    let a = node("m-emerg").await;
+    a.replace_driver(
+        "air",
+        sim(
+            "air",
+            "m-emerg",
+            "carrier = 'amateur'\ncertification = 'amateur'\nstation_id = true",
+        ),
+    )
+    .unwrap();
+    wait_links(&a, 1).await;
+    a.set_attended(true);
+
+    // Licence-free: an emergency selects the licence-free emergency profile.
+    assert_eq!(a.set_mesh_mode(MeshMode::Emergency).unwrap(), "emergency");
+    assert!(!a.links()[0].envelope.may_transmit);
+    assert_eq!(a.set_mesh_mode(MeshMode::Normal).unwrap(), "unlicensed");
+
+    // Licensed: an emergency keeps amateur links and opens public broadcasts on them.
+    a.enable_amateur("ea4xx", true, "licensed").unwrap();
+    let before = a.links()[0].envelope.clone();
+    assert!(
+        before.may_transmit && !before.allows_public_broadcast,
+        "{before:?}"
+    );
+    assert_eq!(
+        a.set_mesh_mode(MeshMode::Emergency).unwrap(),
+        "licensed-emergency"
+    );
+    assert_eq!(a.status().mesh_mode, MeshMode::Emergency);
+    let env = a.links()[0].envelope.clone();
+    assert!(env.may_transmit && env.allows_public_broadcast, "{env:?}");
+    assert!(!env.allows_encrypted, "{env:?}");
+
+    // Leaving amateur mode during the emergency stays in the emergency.
+    a.disable_amateur("unlicensed").unwrap();
+    assert_eq!(a.active_profile().id, "emergency");
+    // Entering it again during the emergency stays in the emergency too.
+    a.enable_amateur("ea4xx", true, "licensed").unwrap();
+    assert_eq!(a.active_profile().id, "licensed-emergency");
+    assert_eq!(a.set_mesh_mode(MeshMode::Normal).unwrap(), "licensed");
+    a.shutdown();
+}

@@ -180,6 +180,7 @@ pub fn router(st: AppState) -> Router {
         .route("/profiles", get(h::profiles))
         .route("/profiles/{id}", put(h::put_profile))
         .route("/profile", put(h::set_profile))
+        .route("/mesh-mode", put(h::set_mesh_mode))
         .route("/operator", put(h::set_operator))
         .route("/node/name", put(h::set_name))
         .route(
