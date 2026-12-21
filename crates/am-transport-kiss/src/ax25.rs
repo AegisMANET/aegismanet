@@ -62,12 +62,26 @@ impl Address {
     }
 }
 
+/// Destination of plain-text station identification frames.
+pub const ID_DEST: &str = "ID";
+
 /// A UI frame from `src` to `AEGIS` carrying `info`.
 #[must_use]
 pub fn encode_ui(src: &Address, info: &[u8]) -> Vec<u8> {
+    encode_ui_to(DEST, src, info)
+}
+
+/// A plain-text identification frame (`DE <full callsign>`) from `src` to `ID`, for
+/// callsigns the AX.25 address cannot carry in full (issue 75).
+#[must_use]
+pub fn encode_id(src: &Address, full_call: &str) -> Vec<u8> {
+    encode_ui_to(ID_DEST, src, format!("DE {full_call}").as_bytes())
+}
+
+fn encode_ui_to(dest: &str, src: &Address, info: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + info.len());
     Address {
-        call: DEST.into(),
+        call: dest.into(),
         ssid: 0,
     }
     .encode(false, &mut out);

@@ -9,7 +9,7 @@
 //!
 //! | Profile | Carrier | Framing | Transmit |
 //! | --- | --- | --- | --- |
-//! | `amateur-tnc` | amateur | AX.25 UI frames from the configured callsign | only in amateur mode (callsign and licence declaration), attended, and if the policy allows |
+//! | `amateur-tnc` | amateur | AX.25 UI frames from the operator's callsign (amateur mode), with an optional SSID; a full-form ID frame where AX.25 cannot carry it | only in amateur mode (callsign and licence declaration), attended, and if the policy allows |
 //! | `reference-node` | licence-free | raw KISS data frames | yes (certified module, licence-free limits enforced on the node) |
 //!
 //! On receive the `amateur-tnc` profile keeps only AX.25 UI frames addressed to

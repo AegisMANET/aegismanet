@@ -225,6 +225,8 @@ struct Inner {
     /// Airtime meters of links that went down, kept so that a link that comes back
     /// does not start with a fresh duty-cycle budget.
     meters: Mutex<HashMap<LinkId, crate::txq::DutyMeter>>,
+    /// The operator's callsign in amateur mode, for drivers (issue 75).
+    operator_call: tokio::sync::watch::Sender<Option<String>>,
     drivers: Mutex<BTreeMap<String, DriverInstance>>,
     link_tx: mpsc::Sender<LinkEvent>,
     bus: broadcast::Sender<NodeEvent>,
@@ -418,6 +420,11 @@ impl Node {
         let (link_tx, link_rx) = mpsc::channel(1024);
         let (bus, _) = broadcast::channel(1024);
         let drivers = cfg.drivers.clone();
+        let operator_call = cfg
+            .operator
+            .licensed()
+            .then(|| cfg.operator.callsign.clone())
+            .flatten();
         let node = Self {
             inner: Arc::new(Inner {
                 gateway: crate::gateway::GatewayDirectory::default(),
@@ -443,6 +450,7 @@ impl Node {
                 joiner: Mutex::new(crate::dirmsg::Joiner::default()),
                 links: RwLock::new(BTreeMap::new()),
                 meters: Mutex::new(HashMap::new()),
+                operator_call: tokio::sync::watch::Sender::new(operator_call),
                 drivers: Mutex::new(BTreeMap::new()),
                 link_tx,
                 bus,
@@ -1613,6 +1621,19 @@ impl Node {
     }
 
     fn recompute_envelopes(&self) {
+        // Every operator change passes here: tell the drivers the callsign to send.
+        let call = {
+            let cfg = self.inner.cfg.read().expect("lock");
+            cfg.operator
+                .licensed()
+                .then(|| cfg.operator.callsign.clone())
+                .flatten()
+        };
+        self.inner.operator_call.send_if_modified(|c| {
+            let changed = *c != call;
+            *c = call;
+            changed
+        });
         let ids: Vec<_> = self
             .inner
             .links
@@ -2524,6 +2545,7 @@ impl Node {
                             .trust
                             .to_config()
                             .unwrap_or_default(),
+                        operator_callsign: self.inner.operator_call.subscribe(),
                     };
                     inst.status = match driver.start(ctx) {
                         Ok(()) => {

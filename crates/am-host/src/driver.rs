@@ -399,6 +399,10 @@ pub struct DriverContext {
     /// The configured `[trust]` roots (trust model level 2), for drivers that check
     /// credentials (the backbone driver's `gateway.operate` chains).
     pub trust: am_trust::TrustConfig,
+    /// The operator's callsign while amateur mode is on (`None` otherwise), kept current
+    /// as the operator changes it. Amateur drivers identify with it (issue 75, see
+    /// [`crate::station_id`]).
+    pub operator_callsign: tokio::sync::watch::Receiver<Option<String>>,
 }
 
 /// The node key's 32-byte Ed25519 seed. `Debug` does not show it.

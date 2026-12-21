@@ -71,11 +71,15 @@ pub struct KissConfig {
     pub link: LinkConfig,
     /// Radio profile.
     pub profile: RadioProfile,
-    /// Station callsign (`CALL` or `CALL-SSID`) for AX.25 source addresses. Without
-    /// one the link reports that it cannot identify the station, and the policy refuses
-    /// to transmit.
+    /// Station callsign (`CALL` or `CALL-SSID`) for AX.25 source addresses. Optional:
+    /// the link identifies with the operator's callsign from amateur mode (with `ssid`).
+    /// If given, its base must be the operator's home callsign, or the link does not
+    /// transmit (issue 75).
     #[serde(default)]
     pub callsign: Option<String>,
+    /// AX.25 SSID (0-15) added to the operator's callsign when `callsign` is not given.
+    #[serde(default)]
+    pub ssid: Option<u8>,
     /// KISS port number on multi-port TNCs.
     #[serde(default)]
     pub port: u8,
@@ -129,6 +133,9 @@ impl KissDriver {
             r.check_slots(hz, cfg.profile == RadioProfile::AmateurTnc)
                 .map_err(|e| HostError::Config(format!("rig: {e}")))?;
         }
+        if cfg.ssid.is_some_and(|s| s > 15) {
+            return Err(HostError::Config("ssid must be 0-15".into()));
+        }
         let callsign = match &cfg.callsign {
             Some(c) => Some(
                 Address::parse(c)
@@ -181,7 +188,9 @@ impl KissDriver {
                 mtu: self.cfg.mtu.unwrap_or(256 - 16),
                 bitrate_bps: self.cfg.bitrate_bps.or(Some(1200)),
                 certification: Certification::Amateur,
-                station_id: self.callsign.is_some(),
+                // Every frame carries a callsign in its AX.25 source address: the
+                // operator's, or the configured one when it is the operator's (issue 75).
+                station_id: true,
                 attestation: Attestation::Declared,
                 leaf: false,
                 slots: self.slot_count(),
@@ -323,7 +332,48 @@ impl Driver for KissDriver {
     }
 }
 
+/// Sleep until `t`, or forever without one (for a `select!` arm that is off).
+async fn sleep_until_opt(t: Option<tokio::time::Instant>) {
+    match t {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
 impl KissDriver {
+    /// The AX.25 source address to send with, and the full callsign when the address
+    /// cannot carry it (portable forms such as `EA/W1ABC`), from the operator's callsign
+    /// in amateur mode (issue 75).
+    ///
+    /// # Errors
+    /// Why the link may not transmit: no operator callsign, a configured callsign that
+    /// is not the operator's, or one that does not fit AX.25.
+    fn on_air_call(&self, operator: Option<&str>) -> Result<(Address, Option<String>), String> {
+        use am_host::station_id::{home_call, matches_operator};
+        let Some(op) = operator.filter(|c| !c.is_empty()) else {
+            return Err("amateur mode is off: no operator callsign".into());
+        };
+        let src = match &self.callsign {
+            Some(c) if !matches_operator(&c.call, op) => {
+                return Err(format!(
+                    "driver callsign {c} is not the operator's callsign {op}"
+                ));
+            }
+            Some(c) => c.clone(),
+            None => {
+                let home = home_call(op);
+                let with_ssid = match self.cfg.ssid.filter(|s| *s > 0) {
+                    Some(s) => format!("{home}-{s}"),
+                    None => home.to_string(),
+                };
+                Address::parse(&with_ssid)
+                    .ok_or_else(|| format!("callsign {op} does not fit an AX.25 address"))?
+            }
+        };
+        let full = (!src.call.eq_ignore_ascii_case(op)).then(|| op.to_ascii_uppercase());
+        Ok((src, full))
+    }
+
     async fn run(&self, s: Box<dyn Stream>, ctx: &DriverContext, caps: LinkCapabilities) {
         let (mut rd, mut wr) = tokio::io::split(s);
         // One frame at a time: the node keeps the rest in its priority queue (issue 63).
@@ -346,6 +396,11 @@ impl KissDriver {
         ptt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut keyed_since: Option<tokio::time::Instant> = None;
         let mut stuck = false;
+        // Station identification (issue 75): the operator's callsign, and plain-text ID
+        // frames where the AX.25 address cannot carry it in full.
+        let op_call = ctx.operator_callsign.clone();
+        let mut ids = am_host::station_id::IdTimer::new();
+        let mut call_refused: Option<String> = None;
         if let Some(g) = guard.as_ref().filter(|g| g.wants_tune()) {
             if let Err(e) = g.tune().await {
                 tracing::warn!(error = %e, "could not tune the rig");
@@ -405,6 +460,19 @@ impl KissDriver {
                     pending = Some((slot, after_frames));
                 }
                 () = tokio::time::sleep_until(next_at), if take && !paced => {}
+                () = sleep_until_opt(ids.due_at()), if ids.due_at().is_some() && !stuck => {
+                    // The exchange went quiet: identify in full once.
+                    let call = self.on_air_call(op_call.borrow().as_deref());
+                    if let Ok((src, Some(full))) = call {
+                        let bytes = kiss::encode(self.cfg.port, &ax25::encode_id(&src, &full));
+                        if wr.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                        let air = Duration::from_millis(bytes.len() as u64 * 8 * 1000 / bitrate) + keyup;
+                        on_air_until = on_air_until.max(tokio::time::Instant::now()) + air;
+                    }
+                    ids.note_id(tokio::time::Instant::now());
+                }
                 _ = ptt_tick.tick(), if watchdog.is_some() && !stuck => {
                     let (Some(g), Some(max)) = (guard.as_ref(), watchdog) else { continue };
                     let now = tokio::time::Instant::now();
@@ -464,13 +532,43 @@ impl KissDriver {
                             }
                         }
                     }
-                    let payload = match (self.cfg.profile, &self.callsign) {
-                        (RadioProfile::AmateurTnc, Some(call)) => ax25::encode_ui(call, &frame),
-                        (RadioProfile::AmateurTnc, None) => {
-                            ctx.sink.tx_done(&id, TxOutcome::dropped("no callsign")).await;
-                            continue;
+                    let payload = match self.cfg.profile {
+                        RadioProfile::AmateurTnc => {
+                            let call = self.on_air_call(op_call.borrow().as_deref());
+                            let (src, full) = match call {
+                                Ok(c) => {
+                                    if call_refused.take().is_some() {
+                                        ctx.sink.status(DriverState::Running, "callsign matches the operator's".to_string()).await;
+                                    }
+                                    c
+                                }
+                                Err(reason) => {
+                                    if call_refused.as_deref() != Some(reason.as_str()) {
+                                        tracing::warn!(%reason, "not transmitting");
+                                        ctx.sink.status(DriverState::Running, format!("not transmitting: {reason}")).await;
+                                        call_refused = Some(reason.clone());
+                                    }
+                                    ctx.sink.tx_done(&id, TxOutcome::dropped(reason)).await;
+                                    continue;
+                                }
+                            };
+                            let now = tokio::time::Instant::now();
+                            if let Some(full) = full.as_deref().filter(|_| ids.due_before_tx(now)) {
+                                let bytes = kiss::encode(self.cfg.port, &ax25::encode_id(&src, full));
+                                if wr.write_all(&bytes).await.is_err() {
+                                    ctx.sink.tx_done(&id, TxOutcome::dropped("TNC connection lost")).await;
+                                    break;
+                                }
+                                let air = Duration::from_millis(bytes.len() as u64 * 8 * 1000 / bitrate) + keyup;
+                                on_air_until = on_air_until.max(now) + air;
+                                ids.note_id(now);
+                            }
+                            if full.is_some() {
+                                ids.note_tx(now);
+                            }
+                            ax25::encode_ui(&src, &frame)
                         }
-                        (RadioProfile::ReferenceNode, _) => frame,
+                        RadioProfile::ReferenceNode => frame,
                     };
                     let bytes = kiss::encode(self.cfg.port, &payload);
                     if wr.write_all(&bytes).await.is_err() {
