@@ -371,3 +371,64 @@ async fn declaring_emergency_keeps_amateur_links() {
     assert_eq!(a.set_mesh_mode(MeshMode::Normal).unwrap(), "licensed");
     a.shutdown();
 }
+
+#[tokio::test]
+async fn attendance_lapses_and_unattended_mode_decides() {
+    use am_host::config::UnattendedMode;
+    let mut cfg = NodeConfig::default();
+    cfg.node.state_dir = temp_dir();
+    cfg.components.forwarder = ComponentRef {
+        kind: "local-only".into(),
+        config: toml::Table::new(),
+    };
+    cfg.components.store = ComponentRef {
+        kind: "memory".into(),
+        config: toml::Table::new(),
+    };
+    cfg.operator.attended_for_s = 1;
+    cfg.operator.unattended_links = [("ham".to_string(), UnattendedMode::RespondOnly)].into();
+    cfg.drivers.push(sim(
+        "air",
+        "m-attend",
+        "carrier = 'amateur'\ncertification = 'amateur'\nstation_id = true",
+    ));
+    cfg.drivers.push(sim(
+        "ham",
+        "m-attend2",
+        "carrier = 'amateur'\ncertification = 'amateur'\nstation_id = true",
+    ));
+    let a = Node::start(cfg, Registry::with_builtins(), None)
+        .await
+        .unwrap();
+    wait_links(&a, 2).await;
+    a.enable_amateur("ea4xx", true, "licensed").unwrap();
+    a.set_attended(true);
+    let env = |n: &Node, inst: &str| {
+        n.links()
+            .into_iter()
+            .find(|l| l.id.starts_with(inst))
+            .unwrap()
+            .envelope
+    };
+    assert!(a.attended_now());
+    assert!(a.status().attended_until_ms.is_some());
+    assert!(env(&a, "air/").may_transmit && !env(&a, "air/").respond_only);
+
+    // Nobody acts for the period: attendance lapses.
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    assert!(!a.attended_now());
+    assert!(!a.status().attended);
+    assert!(!env(&a, "air/").may_transmit, "{:?}", env(&a, "air/"));
+    let ham = env(&a, "ham/");
+    assert!(ham.may_transmit && ham.respond_only, "{ham:?}");
+
+    // Operator activity brings it back.
+    a.operator_activity();
+    assert!(a.attended_now());
+    assert!(env(&a, "air/").may_transmit);
+    // Without a statement of presence, activity alone does not make anyone present.
+    a.set_attended(false);
+    a.operator_activity();
+    assert!(!a.attended_now());
+    a.shutdown();
+}

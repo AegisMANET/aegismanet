@@ -369,6 +369,11 @@ struct LinkInfo {
     slot_table: Option<u32>,
     /// Neighbours whose slot table differs from ours, with when last seen (issue 70).
     slot_mismatch: BTreeMap<NodeId, u64>,
+    /// Nobody is present and the link runs respond-only (issue 73).
+    respond_only: bool,
+    /// Stations that sent this node a frame addressed to it, with when: on a
+    /// respond-only link, the only ones it may send to.
+    called_by: BTreeMap<NodeId, u64>,
     /// On shared radio channels: the interval of the refresh hello to everyone (see
     /// "Hellos on radio channels"); `None` where each contact gets its own.
     hello_every_ms: Option<u64>,
@@ -717,6 +722,9 @@ struct Counters {
     slot_table_mismatches: u64,
     /// Slots given up because the radio could not be retuned (issue 70).
     retune_failures: u64,
+    /// Frames not sent on respond-only links: to everyone, or to a station that had
+    /// not called (issue 73).
+    respond_only_withheld: u64,
 }
 
 /// A unit queued on a radio link whose transmission the driver has not reported yet.
@@ -732,6 +740,10 @@ struct PendingTx {
     air_ms: u64,
     queued_ms: u64,
 }
+
+/// On a respond-only link, how long after a station called this node it may be
+/// answered.
+const RESPOND_WINDOW_MS: u64 = 10 * 60_000;
 
 /// How long a radio unit may wait for its transmission report before it is forgotten
 /// (refused by the host, dropped from a full queue).
@@ -1551,6 +1563,8 @@ impl Router {
             duty_permille: 1000,
             slot_table: None,
             slot_mismatch: BTreeMap::new(),
+            respond_only: false,
+            called_by: BTreeMap::new(),
             hello_every_ms: None,
             next_hello_ms: 0,
             hello_bytes: HELLO_BYTES_GUESS,
@@ -1561,6 +1575,7 @@ impl Router {
         info.learn_short(self.me, 0);
         info.frequency_hz = single_frequency(&l.caps);
         info.slot_table = slot_table_hash(&l.caps);
+        info.respond_only = l.envelope.respond_only;
         let idle = crate::slots::idle_ms(l.caps.mtu, bitrate(&l.caps));
         let listen = crate::slots::listen_ms(l.caps.mtu, bitrate(&l.caps));
         if l.caps.slots == 0 || !crate::radiolog::is_radio(core_carrier(l.caps.carrier)) {
@@ -1618,6 +1633,18 @@ impl Router {
             return false;
         }
         let now = self.now_ms;
+        // Respond-only (issue 73): nothing to everyone, and frames only to stations
+        // that called this node recently.
+        if info.respond_only
+            && (to == EVERYONE
+                || !info
+                    .called_by
+                    .get(&NodeId(to))
+                    .is_some_and(|t| now.saturating_sub(*t) < RESPOND_WINDOW_MS))
+        {
+            self.stats.respond_only_withheld += 1;
+            return false;
+        }
         let peer_to = (to != EVERYONE).then_some(NodeId(to));
         // Slot moves themselves go at once, where the link is: an acceptance before
         // the retune, a "done" or "not now" on the slot even while listening there.
@@ -2251,6 +2278,11 @@ impl Router {
             leaf_link || (!overheard && opened.as_ref().is_some_and(|o| self.check_seal(&f, o)));
         if !authentic && !overheard && opened.is_none() && sealed_kind(&f.body) {
             self.stats.unsealed_dropped += 1;
+        }
+        if authentic && f.to == self.me.0 {
+            if let Some(l) = self.links.get_mut(link) {
+                l.called_by.insert(NodeId(f.from), now);
+            }
         }
         let mut qsy = match f.body {
             // An overheard proposal only marks a slot busy for a while.
@@ -3370,6 +3402,8 @@ impl Router {
                 .retain(|_, heard| now.saturating_sub(*heard) <= silent_here);
             l.slot_mismatch
                 .retain(|_, at| now.saturating_sub(*at) < 3_600_000);
+            l.called_by
+                .retain(|_, at| now.saturating_sub(*at) < RESPOND_WINDOW_MS);
             let busy = self
                 .contacts
                 .values()
@@ -4282,6 +4316,8 @@ impl Forwarder for Router {
                     "slots": l.slots.as_ref().map(crate::slots::Slots::count),
                     "slot": l.slots.as_ref().map(crate::slots::Slots::here),
                     "slot_peer": l.slots.as_ref().and_then(crate::slots::Slots::pair).map(hex),
+                    // Nobody present: answers only (issue 73).
+                    "respond_only": l.respond_only,
                     // Neighbours that use other slot frequencies: no moves with them.
                     "slot_table_mismatch": l.slot_mismatch.keys().map(|n| hex(*n)).collect::<Vec<_>>(),
                     // Largest message offered here now (SOS excepted); null: no cap.
