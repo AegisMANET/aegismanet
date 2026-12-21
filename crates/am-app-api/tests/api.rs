@@ -200,6 +200,14 @@ async fn auth_host_and_rules() {
     let (c, page) = req(p, "GET", "/", &h, None, None).await;
     assert_eq!(c, 200);
     assert!(page.contains("content-security-policy"));
+    assert!(page.contains("base-uri 'none'"));
+    // API answers (archives, recovery codes, messages) are never cached.
+    let (c, out) = req(p, "GET", "/api/v1/whoami", &h, Some(&t.user), None).await;
+    assert_eq!(c, 200);
+    assert!(
+        out.to_ascii_lowercase().contains("cache-control: no-store"),
+        "{out}"
+    );
 }
 
 #[tokio::test]
