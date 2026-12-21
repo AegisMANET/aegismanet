@@ -365,6 +365,10 @@ struct LinkInfo {
     queue: am_host::txq::QueueView,
     /// Duty-cycle limit in force, permille (1000: none).
     duty_permille: u16,
+    /// Hash of this link's working-slot frequencies, where the driver lists them.
+    slot_table: Option<u32>,
+    /// Neighbours whose slot table differs from ours, with when last seen (issue 70).
+    slot_mismatch: BTreeMap<NodeId, u64>,
     /// On shared radio channels: the interval of the refresh hello to everyone (see
     /// "Hellos on radio channels"); `None` where each contact gets its own.
     hello_every_ms: Option<u64>,
@@ -449,12 +453,35 @@ const BUNDLE_OVERHEAD_BYTES: usize = 200;
 /// A frame kept back by the slot logic: its body and the message it carries.
 type HeldFrame = (Body, Option<MessageRecord>);
 
-/// The single frequency a link is on, if its capabilities name exactly one.
+/// The single frequency a link is on, if its capabilities name exactly one, or, on a
+/// link with working slots, its calling channel (listed first).
 fn single_frequency(caps: &am_host::caps::LinkCapabilities) -> Option<u64> {
     match caps.frequencies.as_slice() {
         [f] if f.low_hz == f.high_hz && f.low_hz > 0 => Some(f.low_hz),
+        [f, ..] if caps.slots > 0 && f.low_hz == f.high_hz && f.low_hz > 0 => Some(f.low_hz),
         _ => None,
     }
+}
+
+/// A hash of a link's working-slot frequencies, in slot order, where the driver lists
+/// the calling channel and then each slot (issue 70). Two stations move together only
+/// when theirs match, so slot `n` is the same frequency at both ends.
+fn slot_table_hash(caps: &am_host::caps::LinkCapabilities) -> Option<u32> {
+    let n = usize::from(caps.slots);
+    if n == 0 || caps.frequencies.len() != n + 1 {
+        return None;
+    }
+    // FNV-1a over the slot count and each slot's frequency.
+    let mut h: u32 = 0x811c_9dc5;
+    let mut eat = |b: u8| {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    };
+    eat(caps.slots);
+    for f in &caps.frequencies[1..] {
+        f.low_hz.to_be_bytes().into_iter().for_each(&mut eat);
+    }
+    Some(h)
 }
 
 /// Whether a link carries node names: wired, internet and proximity links, and any
@@ -686,6 +713,10 @@ struct Counters {
     last_not_sent: Option<String>,
     /// Frames pushed out of a full working-slot hold queue (issue 69).
     slot_frames_dropped: u64,
+    /// Slot moves refused because the neighbour's slot table differs (issue 70).
+    slot_table_mismatches: u64,
+    /// Slots given up because the radio could not be retuned (issue 70).
+    retune_failures: u64,
 }
 
 /// A unit queued on a radio link whose transmission the driver has not reported yet.
@@ -1518,6 +1549,8 @@ impl Router {
             air_free_ms: 0,
             queue: l.queue,
             duty_permille: 1000,
+            slot_table: None,
+            slot_mismatch: BTreeMap::new(),
             hello_every_ms: None,
             next_hello_ms: 0,
             hello_bytes: HELLO_BYTES_GUESS,
@@ -1527,7 +1560,9 @@ impl Router {
         info.duty_permille = l.envelope.duty_cycle_cap_permille.clamp(1, 1000);
         info.learn_short(self.me, 0);
         info.frequency_hz = single_frequency(&l.caps);
+        info.slot_table = slot_table_hash(&l.caps);
         let idle = crate::slots::idle_ms(l.caps.mtu, bitrate(&l.caps));
+        let listen = crate::slots::listen_ms(l.caps.mtu, bitrate(&l.caps));
         if l.caps.slots == 0 || !crate::radiolog::is_radio(core_carrier(l.caps.carrier)) {
             info.slots = None;
         } else if let Some(sl) = info.slots.as_mut() {
@@ -1536,6 +1571,9 @@ impl Router {
             let seed = u64::from(self.session)
                 ^ u64::from_be_bytes(self.me.0[..8].try_into().unwrap_or_default());
             info.slots = Some(crate::slots::Slots::new(self.me, l.caps.slots, idle, seed));
+        }
+        if let Some(sl) = info.slots.as_mut() {
+            sl.set_listen(listen);
         }
         info.carrier = core_carrier(l.caps.carrier);
         info.leaf = l.caps.leaf;
@@ -1581,7 +1619,13 @@ impl Router {
         }
         let now = self.now_ms;
         let peer_to = (to != EVERYONE).then_some(NodeId(to));
-        if let Some(sl) = info.slots.as_mut() {
+        // Slot moves themselves go at once, where the link is: an acceptance before
+        // the retune, a "done" or "not now" on the slot even while listening there.
+        if let Some(sl) = info
+            .slots
+            .as_mut()
+            .filter(|_| !matches!(body, Body::Qsy { .. }))
+        {
             let bulk = matches!(body, Body::Bundle(_));
             let gate = sl.gate(now, peer_to, bulk);
             if gate == crate::slots::Gate::Now {
@@ -1599,7 +1643,18 @@ impl Router {
                     self.slot_frame_dropped(old, now);
                 }
                 if let crate::slots::Gate::Ask(slot) = gate {
-                    return self.send(link, to, Body::Qsy { slot, ok: false }, None, out);
+                    let table = self.links.get(link).and_then(|l| l.slot_table);
+                    return self.send(
+                        link,
+                        to,
+                        Body::Qsy {
+                            slot,
+                            ok: false,
+                            table,
+                        },
+                        None,
+                        out,
+                    );
                 }
                 return true;
             }
@@ -2197,11 +2252,50 @@ impl Router {
         if !authentic && !overheard && opened.is_none() && sealed_kind(&f.body) {
             self.stats.unsealed_dropped += 1;
         }
-        let qsy = match f.body {
+        let mut qsy = match f.body {
             // An overheard proposal only marks a slot busy for a while.
-            Body::Qsy { slot, ok } if authentic || overheard => Some((slot, ok)),
+            Body::Qsy { slot, ok, .. } if authentic || overheard => Some((slot, ok)),
             _ => None,
         };
+        // A move with a station whose slot numbers name other frequencies would put
+        // the two on different channels (issue 70): refuse it and tell the operator.
+        if let (Body::Qsy { slot, ok, table }, true) = (&f.body, authentic && !overheard) {
+            let ours = self.links.get(link).and_then(|l| l.slot_table);
+            if *slot > 0 && (ours.is_none() || *table != ours) {
+                let peer = NodeId(f.from);
+                self.stats.slot_table_mismatches += 1;
+                if let Some(l) = self.links.get_mut(link) {
+                    if l.slot_mismatch.insert(peer, now).is_none() {
+                        tracing::warn!(
+                            %link,
+                            peer = %hex(peer),
+                            "neighbour's working slots differ from ours: no slot moves with it"
+                        );
+                    }
+                    if let Some(sl) = l.slots.as_mut() {
+                        sl.refuse(now, peer);
+                    }
+                }
+                // A proposal gets "not now"; an acceptance is taken as "not now", so
+                // the frames we held go on the calling channel.
+                if !ok {
+                    self.send(
+                        link,
+                        f.from,
+                        Body::Qsy {
+                            slot: 0,
+                            ok: false,
+                            table: None,
+                        },
+                        None,
+                        out,
+                    );
+                    qsy = None;
+                } else {
+                    qsy = Some((0, false));
+                }
+            }
+        }
         let effects = self
             .links
             .get_mut(link)
@@ -3117,7 +3211,11 @@ impl Router {
         for e in effects {
             match e {
                 Effect::Say { to, slot, ok } => {
-                    self.send(link, to.0, Body::Qsy { slot, ok }, None, out);
+                    // Proposals and acceptances name our slot table (issue 70).
+                    let table = (slot > 0)
+                        .then(|| self.links.get(link).and_then(|l| l.slot_table))
+                        .flatten();
+                    self.send(link, to.0, Body::Qsy { slot, ok, table }, None, out);
                 }
                 Effect::Tune(slot) => {
                     if slot > 0 {
@@ -3270,6 +3368,8 @@ impl Router {
                 .map_or(silent_ms, |every| (every * 5 / 4) * 3 + 10_000);
             l.peers
                 .retain(|_, heard| now.saturating_sub(*heard) <= silent_here);
+            l.slot_mismatch
+                .retain(|_, at| now.saturating_sub(*at) < 3_600_000);
             let busy = self
                 .contacts
                 .values()
@@ -4076,6 +4176,19 @@ impl Forwarder for Router {
             ForwarderInput::NotSent { link, key, reason } => {
                 self.not_sent(link, key, reason, now);
             }
+            ForwarderInput::Tuned { link, slot, error } => {
+                if let (Some(_), true) = (error, slot > 0) {
+                    // The radio stayed where it was: give the slot up (issue 70).
+                    self.stats.retune_failures += 1;
+                    let e = self
+                        .links
+                        .get_mut(link)
+                        .and_then(|l| l.slots.as_mut())
+                        .map(|sl| sl.abort(now))
+                        .unwrap_or_default();
+                    self.slot_effects(link, e, &mut out);
+                }
+            }
             ForwarderInput::ProfileChanged => {}
         }
         self.pump(now, &mut out);
@@ -4169,6 +4282,8 @@ impl Forwarder for Router {
                     "slots": l.slots.as_ref().map(crate::slots::Slots::count),
                     "slot": l.slots.as_ref().map(crate::slots::Slots::here),
                     "slot_peer": l.slots.as_ref().and_then(crate::slots::Slots::pair).map(hex),
+                    // Neighbours that use other slot frequencies: no moves with them.
+                    "slot_table_mismatch": l.slot_mismatch.keys().map(|n| hex(*n)).collect::<Vec<_>>(),
                     // Largest message offered here now (SOS excepted); null: no cap.
                     "size_cap_bytes": caps
                         .rule(mode, l.carrier, Priority::Civilian)

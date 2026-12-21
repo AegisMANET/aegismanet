@@ -1793,6 +1793,18 @@ impl Node {
                 }
             }
             LinkEvent::TxDone { id, outcome } => self.on_tx_done(&id, outcome),
+            LinkEvent::Tuned { id, slot, error } => {
+                if let Some(e) = &error {
+                    tracing::warn!(link = %id, slot, error = %e, "could not retune");
+                }
+                if self.inner.links.read().expect("lock").contains_key(&id) {
+                    self.run_forwarder(ForwarderInput::Tuned {
+                        link: &id,
+                        slot,
+                        error: error.as_deref(),
+                    });
+                }
+            }
             LinkEvent::Status { instance, status } => {
                 if let Some(d) = self.inner.drivers.lock().expect("lock").get_mut(&instance) {
                     d.status = status.clone();

@@ -146,15 +146,23 @@ impl KissDriver {
     /// The capabilities this configuration reports.
     #[must_use]
     pub fn caps(&self) -> LinkCapabilities {
+        // The calling channel first, then each working slot in order, so that the router
+        // can tell whether a neighbour's slot numbers name the same frequencies (issue
+        // 70).
+        let point = |f: u64| am_host::caps::FrequencyRange {
+            low_hz: f,
+            high_hz: f,
+        };
         let freqs = self
             .cfg
             .frequency_hz
-            .map(|f| am_host::caps::FrequencyRange {
-                low_hz: f,
-                high_hz: f,
+            .map(|f| {
+                std::iter::once(f)
+                    .chain(self.cfg.rig.iter().flat_map(|r| r.slots_hz.iter().copied()))
+                    .map(point)
+                    .collect()
             })
-            .into_iter()
-            .collect();
+            .unwrap_or_default();
         match self.cfg.profile {
             RadioProfile::AmateurTnc => LinkCapabilities {
                 interface: InterfaceKind::AttachedRadio,
@@ -350,8 +358,13 @@ impl KissDriver {
                             Ok(()) => {
                                 tracing::debug!(slot, hz, "retuned");
                                 on_hz = Some(hz);
+                                ctx.sink.tuned(&id, slot, None).await;
                             }
-                            Err(e) => tracing::warn!(slot, hz, error = %e, "could not retune"),
+                            Err(e) => {
+                                // The router gives the slot up (issue 70).
+                                tracing::warn!(slot, hz, error = %e, "could not retune");
+                                ctx.sink.tuned(&id, slot, Some(e)).await;
+                            }
                         }
                         tokio::time::sleep(g.settle()).await;
                     }
