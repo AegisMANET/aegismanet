@@ -342,7 +342,11 @@ pub fn adif_contacts(log: &Value, station_call: &str) -> Vec<am_rig::adif::Conta
             if link["carrier"] != "amateur" {
                 return None;
             }
-            let freq_hz = link["frequency_hz"].as_u64()?;
+            // Where the contact was made: the frequency of the last frame sent to the
+            // station (a working slot, say), else the link's.
+            let freq_hz = s["frequency_hz"]
+                .as_u64()
+                .or_else(|| link["frequency_hz"].as_u64())?;
             let start = s["first_ms"].as_u64()? / 1000;
             let end = s["last_heard_ms"].as_u64().map(|ms| ms / 1000);
             Some(am_rig::adif::Contact {

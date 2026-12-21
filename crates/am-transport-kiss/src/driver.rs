@@ -5,7 +5,9 @@ use std::time::Duration;
 use am_host::caps::{
     Attestation, CarrierClass, Certification, Direction, InterfaceKind, LinkCapabilities, Tuning,
 };
-use am_host::driver::{parse_config, Driver, DriverContext, DriverState, FrameMeta, LinkControl};
+use am_host::driver::{
+    parse_config, Driver, DriverContext, DriverState, FrameMeta, LinkControl, TxOutcome,
+};
 use am_host::HostError;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -323,7 +325,11 @@ impl KissDriver {
         let control = (caps.slots > 0 && guard.is_some()).then_some(ctl_tx);
         let bitrate = caps.bitrate_bps.unwrap_or(1200).max(1);
         let keyup = Duration::from_millis(self.cfg.keyup_ms.unwrap_or(DEFAULT_KEYUP_MS));
-        let id = ctx.sink.up_with_control("radio", caps, tx, control).await;
+        // Every frame taken is reported as sent or dropped, so the router's counters and
+        // the radio log show what went on air (issue 71).
+        let id = ctx.sink.up_confirming("radio", caps, tx, control).await;
+        // Where the radio is: the calling channel, or the slot it was retuned to.
+        let mut on_hz = self.cfg.frequency_hz;
         let mut dec = kiss::Decoder::new(mtu + 32);
         let mut buf = vec![0u8; 4096];
         // Frames taken from the runtime, a retune waiting for its turn, and when the
@@ -341,7 +347,10 @@ impl KissDriver {
                         tokio::time::sleep_until(on_air_until).await;
                         g.wait_unkeyed().await;
                         match g.retune(hz).await {
-                            Ok(()) => tracing::debug!(slot, hz, "retuned"),
+                            Ok(()) => {
+                                tracing::debug!(slot, hz, "retuned");
+                                on_hz = Some(hz);
+                            }
                             Err(e) => tracing::warn!(slot, hz, error = %e, "could not retune"),
                         }
                         tokio::time::sleep(g.settle()).await;
@@ -362,7 +371,12 @@ impl KissDriver {
                 () = tokio::time::sleep_until(next_at), if take && !paced => {}
                 Some(frame) = out.recv(), if take && paced => {
                     taken += 1;
-                    if !can_tx || frame.len() > mtu {
+                    if !can_tx {
+                        ctx.sink.tx_done(&id, TxOutcome::dropped("receive-only link")).await;
+                        continue;
+                    }
+                    if frame.len() > mtu {
+                        ctx.sink.tx_done(&id, TxOutcome::dropped("larger than the MTU")).await;
                         continue;
                     }
                     if let Some(g) = guard.as_mut() {
@@ -379,19 +393,25 @@ impl KissDriver {
                                     ctx.sink.status(DriverState::Running, format!("not transmitting: {e}")).await;
                                 }
                                 refused = true;
+                                ctx.sink.tx_done(&id, TxOutcome::dropped(format!("rig check: {e}"))).await;
                                 continue;
                             }
                         }
                     }
                     let payload = match (self.cfg.profile, &self.callsign) {
                         (RadioProfile::AmateurTnc, Some(call)) => ax25::encode_ui(call, &frame),
-                        (RadioProfile::AmateurTnc, None) => continue,
+                        (RadioProfile::AmateurTnc, None) => {
+                            ctx.sink.tx_done(&id, TxOutcome::dropped("no callsign")).await;
+                            continue;
+                        }
                         (RadioProfile::ReferenceNode, _) => frame,
                     };
                     let bytes = kiss::encode(self.cfg.port, &payload);
                     if wr.write_all(&bytes).await.is_err() {
+                        ctx.sink.tx_done(&id, TxOutcome::dropped("TNC connection lost")).await;
                         break;
                     }
+                    ctx.sink.tx_done(&id, TxOutcome::sent(on_hz)).await;
                     // Airtime of this frame plus its key-up.
                     let air = Duration::from_millis(bytes.len() as u64 * 8 * 1000 / bitrate) + keyup;
                     on_air_until = on_air_until.max(tokio::time::Instant::now()) + air;

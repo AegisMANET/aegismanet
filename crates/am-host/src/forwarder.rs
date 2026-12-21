@@ -82,6 +82,21 @@ pub enum ForwarderInput<'a> {
         link: &'a LinkId,
         /// The unit's key.
         key: u64,
+        /// The frequency it went out on, where the driver reported one. From drivers
+        /// that confirm transmission this input comes once the unit is on air, not at
+        /// hand-off.
+        frequency_hz: Option<u64>,
+    },
+    /// A keyed [`Action::Transmit`] was handed to a driver that dropped it (a frame of
+    /// it) instead of sending it: the rig was off frequency, there was no callsign, or
+    /// the frame was too large.
+    NotSent {
+        /// Link.
+        link: &'a LinkId,
+        /// The unit's key.
+        key: u64,
+        /// Why.
+        reason: &'a str,
     },
 }
 

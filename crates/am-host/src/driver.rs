@@ -135,6 +135,39 @@ pub struct FrameMeta {
     pub callsign: Option<String>,
 }
 
+/// What became of one frame a confirming driver took.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TxOutcome {
+    /// It went on air (was handed to the modem); `false`: the driver dropped it.
+    pub on_air: bool,
+    /// The frequency it went out on, where the driver knows it (rig dial or slot).
+    pub frequency_hz: Option<u64>,
+    /// Why it was dropped.
+    pub reason: Option<String>,
+}
+
+impl TxOutcome {
+    /// Sent on `frequency_hz`.
+    #[must_use]
+    pub const fn sent(frequency_hz: Option<u64>) -> Self {
+        Self {
+            on_air: true,
+            frequency_hz,
+            reason: None,
+        }
+    }
+
+    /// Dropped for `reason`.
+    #[must_use]
+    pub fn dropped(reason: impl Into<String>) -> Self {
+        Self {
+            on_air: false,
+            frequency_hz: None,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
 /// Events from drivers to the runtime.
 #[derive(Debug)]
 pub enum LinkEvent {
@@ -149,6 +182,9 @@ pub enum LinkEvent {
         /// Where to send link commands, for links that take any (a radio with working
         /// slots).
         control: Option<ControlSender>,
+        /// The driver reports each frame's fate with [`LinkEvent::TxDone`], so that
+        /// logs and counters show what went on air, not what was handed over.
+        confirms: bool,
     },
     /// A link went away.
     Down {
@@ -171,6 +207,15 @@ pub enum LinkEvent {
         id: LinkId,
         /// The unit's key.
         key: u64,
+    },
+    /// What became of the oldest frame taken from the link's [`FrameSender`] and not yet
+    /// reported, from drivers that confirm (see [`LinkSink::up_confirming`]). Frames are
+    /// reported in the order they were taken.
+    TxDone {
+        /// Link id.
+        id: LinkId,
+        /// Its fate.
+        outcome: TxOutcome,
     },
     /// A driver's status changed.
     Status {
@@ -221,6 +266,29 @@ impl LinkSink {
         tx: FrameSender,
         control: Option<ControlSender>,
     ) -> LinkId {
+        self.up_full(local, caps, tx, control, false).await
+    }
+
+    /// Report a link up whose driver reports every frame's fate with
+    /// [`LinkSink::tx_done`], in order; returns its id.
+    pub async fn up_confirming(
+        &self,
+        local: &str,
+        caps: LinkCapabilities,
+        tx: FrameSender,
+        control: Option<ControlSender>,
+    ) -> LinkId {
+        self.up_full(local, caps, tx, control, true).await
+    }
+
+    async fn up_full(
+        &self,
+        local: &str,
+        caps: LinkCapabilities,
+        tx: FrameSender,
+        control: Option<ControlSender>,
+        confirms: bool,
+    ) -> LinkId {
         let id = self.link_id(local);
         let _ = self
             .tx
@@ -229,9 +297,21 @@ impl LinkSink {
                 caps,
                 tx,
                 control,
+                confirms,
             })
             .await;
         id
+    }
+
+    /// Report the fate of the oldest unreported frame taken from a confirming link.
+    pub async fn tx_done(&self, id: &LinkId, outcome: TxOutcome) {
+        let _ = self
+            .tx
+            .send(LinkEvent::TxDone {
+                id: id.clone(),
+                outcome,
+            })
+            .await;
     }
 
     /// Report a link down.
