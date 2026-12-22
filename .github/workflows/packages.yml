@@ -159,8 +159,9 @@ jobs:
             target/packages/*.msix
             target/packages/*.cer
 
-  # The container image, built and tested on a machine of each architecture. GitHub's
-  # arm64 runners are Azure Cobalt 100 machines (Arm Neoverse N2).
+  # The container image, built and tested on a machine of each architecture. The arm64
+  # image uses only the baseline Armv8-A instructions, whatever the runner's processor
+  # is, so it runs on any 64-bit Arm server.
   image:
     strategy:
       fail-fast: false
