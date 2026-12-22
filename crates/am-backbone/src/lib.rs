@@ -543,6 +543,22 @@ impl Backbone {
     }
 }
 
+/// The TXT records at `name`, each with its strings joined, from the system's DNS
+/// resolvers.
+///
+/// # Errors
+/// What the lookup gave instead, as text.
+pub async fn lookup_txt(name: &str, timeout: Duration) -> Result<Vec<Vec<u8>>, String> {
+    let resolver = iroh::dns::DnsResolver::new();
+    let records = resolver
+        .lookup_txt(name, timeout)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(records
+        .map(|r| r.iter().flat_map(|s| s.iter().copied()).collect())
+        .collect())
+}
+
 /// The [`Reach`] byte from a dial-back check: `candidates` that were tried, `answered`
 /// those that came back, `mapped` addresses obtained by port mapping, `relay` whether a
 /// relay connection is up.

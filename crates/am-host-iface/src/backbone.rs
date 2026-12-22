@@ -16,6 +16,10 @@
 //! ticket = "aegisgw1:..."
 //! [[drivers.config.peers]]                     # or: just its address (trust on first use)
 //! address = "203.0.113.5:7400"
+//! # Discovery beyond the peers above (see `crate::discovery`):
+//! dht = true                                   # Mainline DHT: find gateways by key
+//! dht_announce = false                         # opt-in: public DHT gateway topic
+//! seed_domains = ["_gateways.aegismanet.org"]  # signed seed lists, when alone
 //! ```
 //!
 //! **Adding a peer by hand.** Three forms, all always available: a ticket
@@ -71,6 +75,13 @@
 //! again with a backoff from 1 to 15 minutes, a few at a time, so that the two sides of
 //! a cut find each other again on their own once it heals. Seeds are pinned and never
 //! forgotten.
+//!
+//! **Discovery.** Beyond configured peers, the address book and radio beacons, the
+//! driver looks gateways up on the Mainline DHT (by key, and by an opt-in public topic)
+//! and, when no other gateway has been connected for two minutes, reads signed seed
+//! lists from DNS ([`crate::discovery`]). Whatever these find goes in the address book
+//! and is dialed. A gateway stores its ticket on the DHT whenever it has an uplink,
+//! serving or not.
 //!
 //! **Credentials.** A gateway's own `gateway.operate` chain, if the operator put one in
 //! `<state_dir>/gateway-credential` (hex, as `am-cli trust issue` writes it), goes
@@ -183,9 +194,36 @@ pub struct BackboneConfig {
     /// the catalog or address book.
     #[serde(default = "yes")]
     pub beacon_endpoints: bool,
+    /// Look gateways up on the BitTorrent Mainline DHT by key, and store this
+    /// gateway's ticket there under its own key (`crate::discovery`). Off in
+    /// `loopback_only` mode unless `dht_bootstrap` is set.
+    #[serde(default = "yes")]
+    pub dht: bool,
+    /// Also announce on the DHT's public gateway topic, so gateways that know nothing
+    /// of this one can find it. Opt-in: anyone can then list this gateway's public
+    /// IPv4 address.
+    #[serde(default)]
+    pub dht_announce: bool,
+    /// DHT nodes to start from (`host:port`). Empty: the usual public ones.
+    #[serde(default)]
+    pub dht_bootstrap: Vec<String>,
+    /// Domains whose TXT records hold signed seed lists, read when no other gateway has
+    /// been connected for two minutes. Empty: none.
+    #[serde(default = "default_seed_domains")]
+    pub seed_domains: Vec<String>,
+    /// Seed lists in text form (`aegisseeds1:...`), for lists passed on by hand.
+    #[serde(default)]
+    pub seed_lists: Vec<String>,
     /// Seed gateways.
     #[serde(default)]
     pub peers: Vec<PeerConfig>,
+}
+
+fn default_seed_domains() -> Vec<String> {
+    crate::discovery::DEFAULT_SEED_DOMAINS
+        .iter()
+        .map(|d| (*d).to_owned())
+        .collect()
 }
 
 fn parse_endpoint(e: &str, loopback: bool) -> Option<Endpoint> {
@@ -427,6 +465,16 @@ struct State {
     /// Beacons taken from the radio, and splits they showed, since start.
     beacons_heard: u64,
     splits_seen: u64,
+    /// Since when no other gateway has been connected.
+    alone_since: Option<tokio::time::Instant>,
+    /// Signed seed lists, read when alone.
+    seed_reader: crate::discovery::SeedReader,
+    /// The Mainline DHT client, if on.
+    #[cfg(feature = "dht")]
+    dht: Option<crate::discovery::Dht>,
+    /// The backbone port, which the DHT topic announces.
+    #[cfg(feature = "dht")]
+    port: u16,
 }
 
 impl State {
@@ -607,6 +655,17 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         book_saved_at: None,
         cross: CrossCheck::new(CROSS_CHECK_PEERS),
         mismatch_logged: BTreeSet::new(),
+        alone_since: None,
+        seed_reader: crate::discovery::SeedReader::new(
+            cfg.seed_domains.clone(),
+            cfg.seed_lists.clone(),
+            ctx.trust.clone(),
+            cfg.loopback_only,
+        ),
+        #[cfg(feature = "dht")]
+        dht: start_dht(&cfg),
+        #[cfg(feature = "dht")]
+        port: cfg.port,
     };
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     loop {
@@ -964,11 +1023,90 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
     make_ticket(st, ctx, now);
     check_reach(st);
     let serving = publish(st, ctx, now);
+    discover(st, now);
     make_beacon(st, ctx, serving.is_ok(), now);
     take_beacons(st, ctx, now).await;
     publish_directory(st, ctx, serving.is_ok());
     share(st, ctx, now, exits, serving);
     report(st, ctx).await;
+}
+
+/// Join the Mainline DHT if configured. In `loopback_only` mode (tests) only with
+/// explicit bootstrap nodes, so tests never touch the public DHT.
+#[cfg(feature = "dht")]
+fn start_dht(cfg: &BackboneConfig) -> Option<crate::discovery::Dht> {
+    if !cfg.dht || (cfg.loopback_only && cfg.dht_bootstrap.is_empty()) {
+        return None;
+    }
+    match crate::discovery::Dht::start(&cfg.dht_bootstrap, cfg.dht_announce, cfg.loopback_only) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not join the DHT; going on without it");
+            None
+        }
+    }
+}
+
+/// Find gateways beyond the configured peers, the address book and radio beacons:
+/// the DHT, and signed seed lists when no other gateway has been connected for a
+/// while. What is found goes in the address book and is dialed.
+fn discover(st: &mut State, now: Minutes) {
+    let connected = st.links.keys().filter(|k| st.bb.connected(k)).count();
+    if connected == 0 {
+        st.alone_since.get_or_insert_with(tokio::time::Instant::now);
+    } else {
+        st.alone_since = None;
+    }
+    let isolated = st
+        .alone_since
+        .is_some_and(|t| t.elapsed() >= crate::discovery::ISOLATED_AFTER);
+    st.seed_reader.poll(isolated, now);
+    let mut found: Vec<(Key, Vec<Vec<u8>>, Vec<Key>)> = Vec::new();
+    if let Some(f) = st.seed_reader.take() {
+        tracing::info!(note = %f.note, "read seed lists");
+        found.extend(f.seeds.into_iter().map(|(k, e)| (k, e, Vec::new())));
+    }
+    #[cfg(feature = "dht")]
+    if let Some(dht) = st.dht.as_mut() {
+        // Stored whenever there is an uplink, serving or not, so that gateways that
+        // carry no radio (cloud seeds) can be found by key too.
+        let uplink = connected > 0 || st.bb.relay_connected();
+        if uplink {
+            let ticket = st.ticket_slot.lock().expect("lock").clone();
+            dht.publish(&st.secret, ticket, st.port);
+        }
+        let lost: Vec<Key> = st
+            .book
+            .iter()
+            .filter(|(k, e)| {
+                **k != st.me && !st.bb.connected(k) && (e.endpoints.is_empty() || e.fails >= 2)
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        dht.lookup(lost);
+        dht.search(connected < 2);
+        for (t, at) in dht.take() {
+            let mut eps: Vec<Vec<u8>> =
+                at.map(|a| a.to_string().into_bytes()).into_iter().collect();
+            eps.extend(t.endpoints.iter().cloned());
+            eps.dedup();
+            found.push((t.key, eps, t.peers.clone()));
+        }
+    }
+    for (key, eps, peers) in found {
+        if key == st.me {
+            continue;
+        }
+        st.book.learn(key, eps, now);
+        for p in peers {
+            if p != st.me {
+                st.book.learn(p, Vec::new(), now);
+            }
+        }
+        if !st.bb.connected(&key) {
+            start_rendezvous(st, key, true);
+        }
+    }
 }
 
 /// Compare connected gateways' catalogs with ours: forget ones that went away, clear
@@ -1719,6 +1857,22 @@ async fn report(st: &mut State, ctx: &DriverContext) {
             detail,
             "; {} radio beacon(s) heard, {} showed a gateway on another part of the backbone",
             st.beacons_heard, st.splits_seen
+        );
+    }
+    if let Some(n) = &st.seed_reader.note {
+        let _ = write!(detail, "; {n}");
+    }
+    #[cfg(feature = "dht")]
+    if let Some(d) = &st.dht {
+        let _ = write!(
+            detail,
+            "; DHT on{}, {} gateway ticket(s) found there",
+            if d.announces() {
+                ", announcing on the public gateway topic"
+            } else {
+                ""
+            },
+            d.found_count.load(std::sync::atomic::Ordering::Relaxed)
         );
     }
     if !st.mismatch_logged.is_empty() {

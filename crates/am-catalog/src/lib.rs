@@ -25,6 +25,7 @@ pub mod dir;
 pub mod diversity;
 mod endpoint;
 mod record;
+pub mod seeds;
 pub mod sync;
 pub mod ticket;
 
@@ -36,6 +37,7 @@ pub use endpoint::{endpoints, BadEndpoint, Endpoint, Reach};
 pub use record::{
     Egress, Record, RecordBody, RecordError, MAX_ENDPOINTS, MAX_ENDPOINT_LEN, MAX_REGIONS,
 };
+pub use seeds::{Seed, SeedList, SeedListBody, SeedsError};
 pub use ticket::{Ticket, TicketBody, TicketError};
 
 /// Unix minutes.

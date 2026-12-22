@@ -12,6 +12,9 @@ am-types = { workspace = true, features = ["std"] }
 dtn-core = { workspace = true, features = ["std"] }
 am-transport-udp = { workspace = true }
 am-trust = { workspace = true }
+am-catalog = { workspace = true, features = ["std"] }
+base64 = { workspace = true }
+toml = { workspace = true }
 am-geo = { workspace = true }
 ed25519-dalek = { workspace = true }
 clap = { workspace = true }
