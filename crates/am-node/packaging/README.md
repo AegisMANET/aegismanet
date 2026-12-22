@@ -35,6 +35,7 @@ leaves its package in `target/packages/`.
 | `.deb` | Debian or Ubuntu, with `cargo install cargo-deb --locked` | `crates/am-node/packaging/linux/build-deb.sh` | `/usr/bin/am-node` and the per-user unit `/usr/lib/systemd/user/am-node.service` |
 | `.dmg` | macOS with Xcode command-line tools | `crates/am-node/packaging/macos/build-dmg.sh` (`--native` for this Mac's architecture only) | A disk image with a universal binary and `install.command`, which copies it to `/usr/local/bin` and loads the launchd agent |
 | `.msix` | Windows with the Windows SDK | `crates\am-node\packaging\windows\build-msix.ps1` (`-Target aarch64-pc-windows-msvc` for Arm) | `am-node.exe` on PATH (app execution alias), a log-on startup task that is off by default, and a firewall rule for UDP 4717 on private networks |
+| Container image | Any Docker host (amd64 or arm64), from the repository root | `docker build -f crates/am-node/packaging/docker/Dockerfile -t am-node .` | `am-node` for a gateway in the cloud, running as an unprivileged user with its state in the volume `/var/lib/aegismanet`; start it with `docker/compose.yaml` |
 
 For another architecture, pass a Rust target and a linker, for example
 `build-deb.sh --target armv7-unknown-linux-gnueabihf` with
@@ -49,6 +50,12 @@ build targets ARMv7: Pi 2 and later and the Zero 2 W, not the Pi 1 or the origin
 It installs each `.deb` and the x64 `.msix` on the runner and runs them (the armhf
 binary under qemu). On a `v*` tag it puts every package and a `SHA256SUMS` file on a
 draft GitHub Release, which a maintainer publishes by hand.
+
+It also builds and tests the container image on amd64 and arm64 machines, and only on a
+`v*` tag pushes it to Docker Hub, as `aegismanet/am-node` unless the repository variable
+`DOCKERHUB_IMAGE` names another. That needs the variable `DOCKERHUB_USERNAME` and the
+secret `DOCKERHUB_TOKEN` (a Docker Hub access token with read and write permission).
+Unlike the draft release, a pushed image is public at once.
 
 Signing:
 

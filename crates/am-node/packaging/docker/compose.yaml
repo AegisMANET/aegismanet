@@ -1,0 +1,24 @@
+# One gateway. First run, once:
+#   docker compose run --rm am-node init "Gateway name"
+#   docker compose up -d
+#   docker compose exec am-node am-node token    # how the admin signs in
+services:
+  am-node:
+    image: ${AM_NODE_IMAGE:-aegismanet/am-node:latest}
+    restart: unless-stopped
+    ports:
+      # The host port must be the same: it is the one other gateways are told.
+      - "7400:7400/udp"
+      - "7401:7401/udp"
+      # Management UI, on the host only (no TLS yet). From elsewhere use an SSH tunnel:
+      #   ssh -L 8470:127.0.0.1:8470 user@host
+      - "127.0.0.1:8470:8470"
+    volumes:
+      # Holds the node key. Losing it makes this a different gateway.
+      - state:/var/lib/aegismanet
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  state:
