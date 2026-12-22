@@ -33,7 +33,7 @@ async fn node(seed: u8, port: u16, peer_seed: u8, peer_port: u16) -> Node {
     };
     let peer = am_host::util::hex(&NodeKey::from_seed(&[peer_seed; 32]).public());
     let config: toml::Table = toml::from_str(&format!(
-        "port = {port}\nport_mapping = false\nloopback_only = true\n\
+        "port = {port}\nport_mapping = false\nloopback_only = true\nticket_port = 0\n\
          [[peers]]\nkey = '{peer}'\nendpoints = ['[::1]:{peer_port}', '127.0.0.1:{peer_port}']"
     ))
     .unwrap();

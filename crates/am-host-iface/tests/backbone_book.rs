@@ -32,7 +32,7 @@ async fn node(dir: PathBuf, port: u16) -> Node {
         config: toml::Table::new(),
     };
     let config: toml::Table = toml::from_str(&format!(
-        "port = {port}\nport_mapping = false\nloopback_only = true\n"
+        "port = {port}\nport_mapping = false\nloopback_only = true\nticket_port = 0\n"
     ))
     .unwrap();
     cfg.drivers.push(DriverConfig {
