@@ -248,12 +248,15 @@ pub use dht::Dht;
 mod dht {
     use super::{Arc, Duration, Mutex, SocketAddr};
     use am_catalog::{PublicKey, Ticket};
+    use am_geo::Cell;
     use mainline::{Id, MutableItem};
     use std::collections::HashMap;
 
     /// Salt of the BEP 44 item a gateway stores its ticket under.
     pub const SALT: &[u8] = b"aegis-backbone-v1";
-    /// The BEP 5 topic gateways announce under (opt-in): SHA-1 of this text.
+    /// The BEP 5 topic gateways announce under (opt-in): SHA-1 of this text. A
+    /// gateway with a home region also announces under its region's topic: SHA-1 of
+    /// this text followed by the region's H3 index (8 bytes, big-endian).
     pub const TOPIC: &[u8] = b"aegismanet backbone gateways v1";
     /// How often a serving gateway stores its ticket and, if it announces, announces.
     pub const PUBLISH_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -271,8 +274,16 @@ mod dht {
     /// A ticket found on the DHT, with the address a topic search found it at.
     type Found = (Ticket, Option<SocketAddr>);
 
-    fn topic() -> Id {
+    pub(crate) fn topic() -> Id {
         Id::from(sha1(TOPIC))
+    }
+
+    /// The topic of one region.
+    #[must_use]
+    pub fn region_topic(region: Cell) -> Id {
+        let mut b = TOPIC.to_vec();
+        b.extend_from_slice(&region.to_bytes());
+        Id::from(sha1(&b))
     }
 
     fn sha1(b: &[u8]) -> [u8; 20] {
@@ -288,6 +299,10 @@ mod dht {
         published_at: Option<tokio::time::Instant>,
         searched_at: Option<tokio::time::Instant>,
         asked: HashMap<PublicKey, tokio::time::Instant>,
+        /// This gateway's home region, if it has a position.
+        region: Option<Cell>,
+        /// Searches made, to take the neighbouring regions in turn.
+        searches: usize,
         /// Topic addresses already asked, so each is asked once per run.
         tried: Arc<Mutex<std::collections::HashSet<SocketAddr>>>,
         /// Tickets found so far, for the status page.
@@ -319,6 +334,8 @@ mod dht {
                 published_at: None,
                 searched_at: None,
                 asked: HashMap::new(),
+                region: None,
+                searches: 0,
                 tried: Arc::default(),
                 found_count: Arc::default(),
             })
@@ -328,6 +345,33 @@ mod dht {
         #[must_use]
         pub fn announces(&self) -> bool {
             self.announce
+        }
+
+        /// Set this gateway's home region (or none): it announces and searches there
+        /// first.
+        pub fn set_region(&mut self, region: Option<Cell>) {
+            if self.region != region {
+                self.region = region;
+                // Announce under the new topic and search it soon.
+                self.published_at = None;
+                self.searched_at = None;
+            }
+        }
+
+        /// The topics to search this round: the home region, one neighbouring region
+        /// (a different one each round), then the global topic.
+        pub(crate) fn search_topics(&mut self) -> Vec<Id> {
+            let mut v = Vec::new();
+            if let Some(r) = self.region {
+                v.push(region_topic(r));
+                let ring: Vec<Cell> = r.disk(1).into_iter().filter(|c| *c != r).collect();
+                if !ring.is_empty() {
+                    v.push(region_topic(ring[self.searches % ring.len()]));
+                }
+            }
+            self.searches = self.searches.wrapping_add(1);
+            v.push(topic());
+            v
         }
 
         /// While serving: store `ticket` (encoded) under this gateway's key and, if
@@ -343,7 +387,15 @@ mod dht {
             self.published_at = Some(tokio::time::Instant::now());
             let dht = self.dht.clone();
             let sk = mainline::SigningKey::from_bytes(secret);
-            let announce = self.announce;
+            let topics: Vec<Id> = if self.announce {
+                self.region
+                    .map(region_topic)
+                    .into_iter()
+                    .chain([topic()])
+                    .collect()
+            } else {
+                Vec::new()
+            };
             tokio::spawn(async move {
                 let secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -353,8 +405,8 @@ mod dht {
                 if let Err(e) = dht.put_mutable(item, None).await {
                     tracing::debug!(error = %e, "storing ticket on the DHT failed");
                 }
-                if announce {
-                    if let Err(e) = dht.announce_peer(topic(), Some(port)).await {
+                for t in topics {
+                    if let Err(e) = dht.announce_peer(t, Some(port)).await {
                         tracing::debug!(error = %e, "announcing on the DHT failed");
                     }
                 }
@@ -397,13 +449,15 @@ mod dht {
             self.asked.retain(|_, t| t.elapsed() < LOOKUP_EVERY);
         }
 
-        /// While few gateways are connected: ask who announced under the topic, and
-        /// ask each new address for its ticket.
-        pub fn search(&mut self, few_connected: bool) {
-            if !few_connected || self.searched_at.is_some_and(|t| t.elapsed() < SEARCH_EVERY) {
+        /// When `needed` (few gateways connected, or none from the home region): ask
+        /// who announced under the home region's topic, a neighbouring region's and
+        /// the global one, in that order, and ask each new address for its ticket.
+        pub fn search(&mut self, needed: bool) {
+            if !needed || self.searched_at.is_some_and(|t| t.elapsed() < SEARCH_EVERY) {
                 return;
             }
             self.searched_at = Some(tokio::time::Instant::now());
+            let topics = self.search_topics();
             let dht = self.dht.clone();
             let found = self.found.clone();
             let tried = self.tried.clone();
@@ -411,16 +465,18 @@ mod dht {
             tokio::spawn(async move {
                 use futures_lite::StreamExt as _;
                 let mut addrs: Vec<SocketAddr> = Vec::new();
-                let mut stream = dht.get_peers(topic());
-                while let Some(batch) = stream.next().await {
-                    for a in batch {
-                        let a = SocketAddr::V4(a);
-                        if !addrs.contains(&a) && tried.lock().expect("lock").insert(a) {
-                            addrs.push(a);
+                'topics: for t in topics {
+                    let mut stream = dht.get_peers(t);
+                    while let Some(batch) = stream.next().await {
+                        for a in batch {
+                            let a = SocketAddr::V4(a);
+                            if !addrs.contains(&a) && tried.lock().expect("lock").insert(a) {
+                                addrs.push(a);
+                            }
                         }
-                    }
-                    if addrs.len() >= TOPIC_TICKETS {
-                        break;
+                        if addrs.len() >= TOPIC_TICKETS {
+                            break 'topics;
+                        }
                     }
                 }
                 for a in addrs.into_iter().take(TOPIC_TICKETS) {
@@ -524,6 +580,7 @@ mod dht_tests {
             issued: 100,
             endpoints: vec![b"192.0.2.7:7400".to_vec()],
             peers: vec![[4; 32]],
+            region: None,
         }
         .sign(|m| sk.sign(m).to_bytes())
         .unwrap();
@@ -554,6 +611,7 @@ mod dht_tests {
             issued: 100,
             endpoints: vec![b"192.0.2.8:7400".to_vec()],
             peers: Vec::new(),
+            region: None,
         }
         .sign(|m| sk.sign(m).to_bytes())
         .unwrap();
@@ -579,5 +637,25 @@ mod dht_tests {
         let (t, at) = &got[0];
         assert_eq!(*t, ticket);
         assert_eq!(*at, Some(SocketAddr::from(([127, 0, 0, 1], port))));
+    }
+
+    #[test]
+    fn searches_start_at_home_and_take_neighbours_in_turn() {
+        let madrid = am_geo::Cell::from_lat_lng(40.4, -3.7, am_geo::Cell::REGION_RES).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _g = rt.enter();
+        let net = mainline::Testnet::builder(3).build().unwrap();
+        let mut d = Dht::start(&net.bootstrap, false, true).unwrap();
+        assert_eq!(d.search_topics(), vec![dht::topic()]);
+        d.set_region(Some(madrid));
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..6 {
+            let t = d.search_topics();
+            assert_eq!(t.len(), 3);
+            assert_eq!(t[0], dht::region_topic(madrid));
+            assert_eq!(t[2], dht::topic());
+            seen.insert(t[1]);
+        }
+        assert_eq!(seen.len(), 6, "all six neighbours in six rounds");
     }
 }

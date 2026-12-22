@@ -83,6 +83,16 @@
 //! and is dialed. A gateway stores its ticket on the DHT whenever it has an uplink,
 //! serving or not.
 //!
+//! **Regional peers.** The catalog answers how to get between radio and the backbone;
+//! discovery answers which gateways nearby get a bundle closer to a radio gateway.
+//! Relays without a radio exit publish no record, so they are found this way only. A
+//! gateway with a position puts its home region (H3 resolution 3) in its signed
+//! ticket. Connected gateways exchange tickets every 10 minutes (their own and up to
+//! 15 others, nearest the receiver's region first), and each keeps the two gateways
+//! nearest its region connected. On the DHT it also announces (if announcing) under its
+//! region's topic, and searches its own region and its neighbours first. Any gateway
+//! that connects is noted in the address book and its bundles are taken.
+//!
 //! **Credentials.** A gateway's own `gateway.operate` chain, if the operator put one in
 //! `<state_dir>/gateway-credential` (hex, as `am-cli trust issue` writes it), goes
 //! into its record. Records are checked against the node's `[trust]` roots. With
@@ -96,6 +106,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use am_backbone::{reach, Backbone, Config, Frame, Key, RendezvousRequest};
+use am_catalog::book::RETAIN_DAYS;
 use am_catalog::diversity::{Candidate, CrossCheck, Summary};
 use am_catalog::sync::Message;
 use am_catalog::{
@@ -363,6 +374,18 @@ const DIR_RECORD: u8 = 4;
 /// A catalog summary ([`am_catalog::diversity::Summary`]) sent after each sync round,
 /// for the cross-check.
 const SYNC_SUMMARY: u8 = 5;
+/// Sync frame kind: peer exchange. The sender's own ticket, then signed tickets of
+/// other gateways it knows, nearest to the receiver's region first, each prefixed
+/// with its length (2 bytes, big-endian).
+const SYNC_TICKETS: u8 = 6;
+/// Tickets sent in one peer exchange, the sender's own included.
+const EXCHANGE_TICKETS: usize = 16;
+/// Other gateways' tickets kept for peer exchange, at most.
+const TICKETS_HELD: usize = 256;
+/// Gateways kept connected because they are in or near this gateway's region.
+const REGIONAL_PEERS: usize = 2;
+/// How often tickets are exchanged with each connected gateway.
+const EXCHANGE_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Days a published directory record lives after the person last signed in.
 const DIR_DAYS: u32 = am_host::directory::DIRECTORY_DAYS;
 
@@ -469,6 +492,12 @@ struct State {
     alone_since: Option<tokio::time::Instant>,
     /// Signed seed lists, read when alone.
     seed_reader: crate::discovery::SeedReader,
+    /// This gateway's home region, from its position, if it has one.
+    region: Option<Cell>,
+    /// The newest signed ticket of each other gateway heard of, for peer exchange.
+    tickets: HashMap<Key, am_catalog::Ticket>,
+    /// When tickets were last sent to each gateway.
+    exchanged_at: HashMap<Key, tokio::time::Instant>,
     /// The Mainline DHT client, if on.
     #[cfg(feature = "dht")]
     dht: Option<crate::discovery::Dht>,
@@ -552,8 +581,100 @@ impl State {
         w.extend(am_catalog::diversity::pick(
             &self.me, &others, SYNC_PEERS, epoch,
         ));
+        w.extend(self.regional());
         w.remove(&self.me);
         w
+    }
+
+    /// The gateways nearest this one's region (catalog or not), nearest first: kept
+    /// connected so that gateways without radio, which have no catalog record, still
+    /// form a regional mesh. Empty without a position.
+    fn regional(&self) -> Vec<Key> {
+        let Some(home) = self.region else {
+            return Vec::new();
+        };
+        self.book
+            .nearest(home, |k| *k == self.me)
+            .into_iter()
+            .take(REGIONAL_PEERS)
+            .map(|(_, k)| k)
+            .collect()
+    }
+
+    /// Take in a gateway's signed ticket (from peer exchange, the DHT or a ticket
+    /// fetch): note its endpoints, region and peers, and keep the newest for passing
+    /// on. Returns whether it was new or newer than the one held.
+    fn note_ticket(&mut self, t: am_catalog::Ticket, extra: Option<Vec<u8>>, now: Minutes) -> bool {
+        if t.key == self.me {
+            return false;
+        }
+        let keep = RETAIN_DAYS * 24 * 60;
+        if now.saturating_sub(t.issued) >= keep || t.issued > now.saturating_add(60) {
+            return false;
+        }
+        if self
+            .tickets
+            .get(&t.key)
+            .is_some_and(|h| h.issued >= t.issued)
+        {
+            return false;
+        }
+        let mut eps: Vec<Vec<u8>> = extra.into_iter().collect();
+        eps.extend(t.endpoints.iter().cloned());
+        eps.dedup();
+        self.book.learn(t.key, eps, now);
+        self.book.set_region(&t.key, t.region);
+        for p in &t.peers {
+            if *p != self.me {
+                self.book.learn(*p, Vec::new(), now);
+            }
+        }
+        self.tickets.insert(t.key, t);
+        if self.tickets.len() > TICKETS_HELD {
+            if let Some(oldest) = self
+                .tickets
+                .iter()
+                .min_by_key(|(_, t)| t.issued)
+                .map(|(k, _)| *k)
+            {
+                self.tickets.remove(&oldest);
+            }
+        }
+        true
+    }
+
+    /// The peer exchange for `to`: our own ticket, then others', those nearest `to`'s
+    /// region first (newest first if its region is unknown).
+    fn exchange_for(&self, to: &Key) -> Vec<u8> {
+        let mut out = vec![SYNC_TICKETS];
+        let mut push = |b: &[u8]| {
+            if let Ok(n) = u16::try_from(b.len()) {
+                out.extend_from_slice(&n.to_be_bytes());
+                out.extend_from_slice(b);
+            }
+        };
+        if let Some(own) = self.ticket_slot.lock().expect("lock").as_ref() {
+            push(own);
+        }
+        let there = self.book.get(to).and_then(|e| e.region);
+        let mut others: Vec<(u64, &am_catalog::Ticket)> = self
+            .tickets
+            .values()
+            .filter(|t| t.key != *to)
+            .map(|t| {
+                let rank = match (there, t.region) {
+                    (Some(a), Some(b)) => a.distance_km(b) as u64,
+                    (Some(_), None) => u64::MAX / 2 - u64::from(t.issued),
+                    (None, _) => u64::MAX - u64::from(t.issued),
+                };
+                (rank, t)
+            })
+            .collect();
+        others.sort_by_key(|(r, _)| *r);
+        for (_, t) in others.into_iter().take(EXCHANGE_TICKETS - 1) {
+            push(&t.encode());
+        }
+        out
     }
 }
 
@@ -656,6 +777,9 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         cross: CrossCheck::new(CROSS_CHECK_PEERS),
         mismatch_logged: BTreeSet::new(),
         alone_since: None,
+        region: None,
+        tickets: HashMap::new(),
+        exchanged_at: HashMap::new(),
         seed_reader: crate::discovery::SeedReader::new(
             cfg.seed_domains.clone(),
             cfg.seed_lists.clone(),
@@ -725,6 +849,14 @@ async fn link_up(st: &mut State, ctx: &DriverContext, key: Key) -> LinkId {
 }
 
 async fn inbound(st: &mut State, ctx: &DriverContext, got: am_backbone::Inbound) {
+    // Any gateway that reaches us has proved its key in the handshake: note it, so its
+    // bundles are taken and it gets a link. Its endpoints come with its ticket in the
+    // peer exchange. Whether to trust what it sends is judged by behaviour, as for any
+    // other gateway.
+    if got.from != st.me && !st.known(&got.from) {
+        st.book.learn(got.from, Vec::new(), now_min());
+        tracing::info!(peer = %short(&got.from), "a gateway not known before connected");
+    }
     match got.frame {
         Frame::Bundle(b) if st.known(&got.from) => {
             let id = link_up(st, ctx, got.from).await;
@@ -806,6 +938,23 @@ async fn sync_in(st: &mut State, ctx: &DriverContext, from: Key, b: &[u8]) {
             if let Some(theirs) = Summary::decode(body) {
                 let ours = st.summary();
                 st.cross.note(from, theirs, &ours, now_min());
+            }
+        }
+        SYNC_TICKETS => {
+            let now = now_min();
+            let mut rest = body;
+            let mut n = 0;
+            while let [a, b, tail @ ..] = rest {
+                let len = usize::from(u16::from_be_bytes([*a, *b]));
+                if tail.len() < len || n >= EXCHANGE_TICKETS {
+                    break;
+                }
+                let (one, next) = tail.split_at(len);
+                rest = next;
+                n += 1;
+                if let Ok(t) = am_catalog::Ticket::decode(one) {
+                    st.note_ticket(t, None, now);
+                }
             }
         }
         DIR_RECORD if st.known(&from) => {
@@ -930,6 +1079,15 @@ async fn sync_with(st: &mut State, ctx: &DriverContext, key: Key) {
     let mut f = vec![SYNC_SUMMARY];
     f.extend_from_slice(&st.summary().encode());
     let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
+    if st
+        .exchanged_at
+        .get(&key)
+        .is_none_or(|t| t.elapsed() > EXCHANGE_EVERY)
+    {
+        let f = st.exchange_for(&key);
+        let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
+        st.exchanged_at.insert(key, tokio::time::Instant::now());
+    }
     st.synced_at.insert(key, tokio::time::Instant::now());
 }
 
@@ -1062,10 +1220,16 @@ fn discover(st: &mut State, now: Minutes) {
         .is_some_and(|t| t.elapsed() >= crate::discovery::ISOLATED_AFTER);
     st.seed_reader.poll(isolated, now);
     let mut found: Vec<(Key, Vec<Vec<u8>>, Vec<Key>)> = Vec::new();
+    #[allow(unused_mut)]
+    let mut dialed: Vec<Key> = Vec::new();
     if let Some(f) = st.seed_reader.take() {
         tracing::info!(note = %f.note, "read seed lists");
         found.extend(f.seeds.into_iter().map(|(k, e)| (k, e, Vec::new())));
     }
+    #[cfg(feature = "dht")]
+    let none_near = st.region.is_some() && !st.regional().iter().any(|k| st.bb.connected(k));
+    #[cfg(feature = "dht")]
+    let mut taken = Vec::new();
     #[cfg(feature = "dht")]
     if let Some(dht) = st.dht.as_mut() {
         // Stored whenever there is an uplink, serving or not, so that gateways that
@@ -1084,13 +1248,19 @@ fn discover(st: &mut State, now: Minutes) {
             .map(|(k, _)| *k)
             .collect();
         dht.lookup(lost);
-        dht.search(connected < 2);
-        for (t, at) in dht.take() {
-            let mut eps: Vec<Vec<u8>> =
-                at.map(|a| a.to_string().into_bytes()).into_iter().collect();
-            eps.extend(t.endpoints.iter().cloned());
-            eps.dedup();
-            found.push((t.key, eps, t.peers.clone()));
+        // Search while few gateways are connected, or none in or near our region.
+        dht.search(connected < 2 || none_near);
+        taken = dht.take();
+    }
+    #[cfg(feature = "dht")]
+    for (t, at) in taken {
+        let key = t.key;
+        st.note_ticket(t, at.map(|a| a.to_string().into_bytes()), now);
+        dialed.push(key);
+    }
+    for key in dialed {
+        if key != st.me && !st.bb.connected(&key) {
+            start_rendezvous(st, key, true);
         }
     }
     for (key, eps, peers) in found {
@@ -1328,12 +1498,19 @@ fn make_ticket(st: &mut State, ctx: &DriverContext, now: Minutes) {
         .take(am_catalog::ticket::MAX_TICKET_PEERS)
         .copied()
         .collect();
+    let position = ctx.gateway.lock().expect("lock").position;
+    st.region = position.and_then(|[lat, lng]| Cell::from_lat_lng(lat, lng, Cell::REGION_RES).ok());
+    #[cfg(feature = "dht")]
+    if let Some(d) = st.dht.as_mut() {
+        d.set_region(st.region);
+    }
     let sk = SigningKey::from_bytes(&st.secret);
     let Ok(t) = am_catalog::TicketBody {
         key: st.me,
         issued: now,
         endpoints,
         peers,
+        region: st.region,
     }
     .sign(|m| sk.sign(m).to_bytes()) else {
         return;
@@ -1522,6 +1699,9 @@ struct SavedEntry {
     seen: Minutes,
     #[serde(default)]
     reached: Option<Minutes>,
+    /// Home region (H3 index, hex), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    region: Option<String>,
 }
 
 fn load_book(path: &std::path::Path, cap: usize) -> AddressBook {
@@ -1547,6 +1727,11 @@ fn load_book(path: &std::path::Path, cap: usize) -> AddressBook {
                 fails: 0,
                 next_try: now,
                 pinned: false,
+                region: e
+                    .region
+                    .as_deref()
+                    .and_then(|r| Cell::parse(r).ok())
+                    .and_then(|c| c.parent(Cell::REGION_RES)),
             },
         );
     }
@@ -1566,6 +1751,7 @@ fn save_book(book: &AddressBook, path: &std::path::Path) {
                 .collect(),
             seen: e.seen,
             reached: e.reached,
+            region: e.region.map(|c| c.to_string()),
         })
         .collect();
     let Ok(text) = serde_json::to_string(&saved) else {
@@ -1735,6 +1921,7 @@ pub fn ticket_text(seed: &[u8; 32], endpoints: &[String]) -> Option<String> {
         issued: now_min(),
         endpoints,
         peers: Vec::new(),
+        region: None,
     }
     .sign(|m| sk.sign(m).to_bytes())
     .ok()
@@ -1875,6 +2062,25 @@ async fn report(st: &mut State, ctx: &DriverContext) {
             d.found_count.load(std::sync::atomic::Ordering::Relaxed)
         );
     }
+    match st.region {
+        Some(r) => {
+            let near = st.regional();
+            let up = near.iter().filter(|k| st.bb.connected(k)).count();
+            let _ = write!(
+                detail,
+                "; region {r}: {up} of {} nearest gateway(s) connected; {} ticket(s) held for peer exchange",
+                near.len(),
+                st.tickets.len()
+            );
+        }
+        None => {
+            let _ = write!(
+                detail,
+                "; no position, so no region for choosing regional peers; {} ticket(s) held for peer exchange",
+                st.tickets.len()
+            );
+        }
+    }
     if !st.mismatch_logged.is_empty() {
         let _ = write!(
             detail,
@@ -1961,6 +2167,7 @@ mod tests {
             issued: 1,
             endpoints: vec![b"203.0.113.5:7400".to_vec()],
             peers: vec![[8; 32]],
+            region: None,
         }
         .sign(|m| sk.sign(m).to_bytes())
         .unwrap();
