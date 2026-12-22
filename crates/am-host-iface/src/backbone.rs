@@ -9,6 +9,7 @@
 //! port = 7400                                  # UDP, on IPv6 and IPv4
 //! relays = ["https://relay.example.org"]       # optional; none: no relays
 //! port_mapping = true                          # UPnP, NAT-PMP, PCP
+//! public_addresses = ["203.0.113.5:7400"]      # optional: see "Reachability"
 //! [[drivers.config.peers]]                     # seeds: gateways to start from
 //! key = "<64 hex digits: the peer gateway's node key>"
 //! endpoints = ["[2001:db8::7]:7400", "203.0.113.5:7400", "relay:https://relay.example.org"]
@@ -63,7 +64,9 @@
 //!
 //! **Reachability.** Once a gateway is connected, the driver asks it to dial back each
 //! of this node's addresses, and publishes only those that answered, with the
-//! resulting reach byte.
+//! resulting reach byte. A gateway in a container, or on a cloud machine whose public
+//! address is translated, sees only private addresses on its interfaces; the operator
+//! gives its public ones in `public_addresses`, and they are checked like the others.
 //!
 //! **Address book.** Every gateway seen in the catalog or configured as a seed goes
 //! into an address book (`am_catalog::book`) that outlives its record by 14 days and
@@ -163,6 +166,12 @@ pub struct BackboneConfig {
     /// Ask the router for a UDP mapping.
     #[serde(default = "yes")]
     pub port_mapping: bool,
+    /// Addresses and ports (`203.0.113.5:7400`, `[2001:db8::7]:7400`) where other
+    /// gateways reach this one, when it cannot see them on its own interfaces: in a
+    /// container, or behind a translated public address. They are offered first, and
+    /// still published only if they answer a dial-back.
+    #[serde(default)]
+    pub public_addresses: Vec<SocketAddr>,
     /// Bind to loopback only, and accept loopback endpoints (tests).
     #[serde(default)]
     pub loopback_only: bool,
@@ -261,6 +270,13 @@ impl BackboneDriver {
         for p in &cfg.peers {
             parse_peer(p, cfg.loopback_only)?;
         }
+        for a in &cfg.public_addresses {
+            if parse_endpoint(&a.to_string(), cfg.loopback_only).is_none() {
+                return Err(HostError::Config(format!(
+                    "public address '{a}' cannot be reached from another site"
+                )));
+            }
+        }
         Ok(Box::new(Self { cfg }))
     }
 }
@@ -270,6 +286,18 @@ impl Driver for BackboneDriver {
         tokio::spawn(run(self.cfg, ctx));
         Ok(())
     }
+}
+
+/// The operator's public addresses first, so that the limit on endpoints in a record or
+/// ticket never drops them, then the others.
+fn with_public(public: &[SocketAddr], found: Vec<Endpoint>) -> Vec<Endpoint> {
+    let mut v: Vec<Endpoint> = Vec::with_capacity(public.len() + found.len());
+    for e in public.iter().copied().map(Endpoint::Direct).chain(found) {
+        if !v.contains(&e) {
+            v.push(e);
+        }
+    }
+    v
 }
 
 /// How long one rendezvous runs.
@@ -384,6 +412,8 @@ struct State {
     me: Key,
     secret: [u8; 32],
     loopback: bool,
+    /// Addresses the operator says reach this gateway.
+    public: Vec<SocketAddr>,
     seeds: Vec<(Key, Vec<Endpoint>)>,
     catalog: Catalog,
     seq: u64,
@@ -452,6 +482,12 @@ impl State {
             .collect();
         v.sort_by_key(Endpoint::preference);
         v
+    }
+
+    /// Endpoints to check and publish: the operator's public addresses, then those the
+    /// transport finds.
+    fn candidates(&self) -> Vec<Endpoint> {
+        with_public(&self.public, self.bb.candidates())
     }
 
     /// Our catalog's summary.
@@ -576,6 +612,7 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         bb,
         secret: ctx.node_secret.0,
         loopback: cfg.loopback_only,
+        public: cfg.public_addresses.clone(),
         beacon_endpoints: cfg.beacon_endpoints,
         beacon_at: None,
         healing: HashMap::new(),
@@ -1174,7 +1211,7 @@ fn make_ticket(st: &mut State, ctx: &DriverContext, now: Minutes) {
     st.ticket_at = Some(tokio::time::Instant::now());
     let checked = st.checked.clone().unwrap_or_default();
     let mut endpoints: Vec<Vec<u8>> = Vec::new();
-    for e in st.bb.candidates() {
+    for e in st.candidates() {
         let keep = match &e {
             Endpoint::Direct(a) => st.checked.is_none() || checked.answered.contains(a),
             Endpoint::Relay(_) => true,
@@ -1217,8 +1254,7 @@ fn make_beacon(st: &mut State, ctx: &DriverContext, serving: bool, now: Minutes)
     st.beacon_at = Some(tokio::time::Instant::now());
     let endpoints: Vec<Vec<u8>> = if st.beacon_endpoints {
         let checked = st.checked.clone().unwrap_or_default();
-        st.bb
-            .candidates()
+        st.candidates()
             .into_iter()
             .filter(|e| match e {
                 Endpoint::Direct(a) => st.checked.is_none() || checked.answered.contains(a),
@@ -1467,15 +1503,15 @@ fn check_reach(st: &mut State) {
     st.checked_at = Some(tokio::time::Instant::now());
     let bb = st.bb.clone();
     let slot = st.check_slot.clone();
+    let cands: Vec<SocketAddr> = st
+        .candidates()
+        .into_iter()
+        .filter_map(|e| match e {
+            Endpoint::Direct(a) => Some(a),
+            Endpoint::Relay(_) => None,
+        })
+        .collect();
     st.checking = Some(tokio::spawn(async move {
-        let cands: Vec<SocketAddr> = bb
-            .candidates()
-            .into_iter()
-            .filter_map(|e| match e {
-                Endpoint::Direct(a) => Some(a),
-                Endpoint::Relay(_) => None,
-            })
-            .collect();
         if let Ok(ok) = bb.check_reach(&peer, &[], &cands).await {
             let r = reach(&cands, &ok, &[], bb.relay_connected());
             *slot.lock().expect("lock") = Some(Checked {
@@ -1518,7 +1554,7 @@ fn publish(st: &mut State, ctx: &DriverContext, now: Minutes) -> Result<(), Stri
         .ok_or_else(|| "position has no region".to_owned())?;
     let checked = st.checked.clone().unwrap_or_default();
     let mut endpoints: Vec<Vec<u8>> = Vec::new();
-    for e in st.bb.candidates() {
+    for e in st.candidates() {
         let keep = match &e {
             Endpoint::Direct(a) => st.checked.is_none() || checked.answered.contains(a),
             Endpoint::Relay(_) => true,
@@ -1619,7 +1655,8 @@ pub fn local_endpoints(cfg: &BackboneConfig) -> Vec<String> {
     }));
     v.sort_by_key(Endpoint::preference);
     v.dedup();
-    v.iter()
+    with_public(&cfg.public_addresses, v)
+        .iter()
         .map(|e| String::from_utf8_lossy(&e.to_bytes()).into_owned())
         .collect()
 }
@@ -1676,7 +1713,7 @@ fn share(
             expires_in_min: i64::from(e.record.expires) - i64::from(now),
         })
         .collect();
-    let endpoints = own_endpoints(&st.bb.candidates(), st.checked.as_ref());
+    let endpoints = own_endpoints(&st.candidates(), st.checked.as_ref());
     let mut g = ctx.gateway.lock().expect("lock");
     g.serving = serving.is_ok();
     g.endpoints = endpoints;
@@ -1887,6 +1924,28 @@ mod tests {
         );
         std::fs::write(&path, text).unwrap();
         assert_eq!(own_credential(&path), vec![cred]);
+    }
+
+    #[test]
+    fn public_addresses_come_first_and_must_be_reachable() {
+        let public: SocketAddr = "203.0.113.5:7400".parse().unwrap();
+        let found = vec![
+            Endpoint::Direct("[2001:db8::7]:7400".parse().unwrap()),
+            Endpoint::Direct(public),
+            Endpoint::Direct("172.17.0.2:7400".parse().unwrap()),
+        ];
+        let v = with_public(&[public], found.clone());
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], Endpoint::Direct(public));
+        assert_eq!(with_public(&[], found.clone()), found);
+
+        let parse = |t: &str| BackboneDriver::from_config(&toml::from_str(t).unwrap());
+        assert!(parse("public_addresses = ['203.0.113.5:7400']").is_ok());
+        assert!(parse("public_addresses = ['127.0.0.1:7400']").is_err());
+        assert!(parse("public_addresses = ['203.0.113.5']").is_err());
+        let cfg: BackboneConfig =
+            toml::from_str("public_addresses = ['203.0.113.5:7400']").unwrap();
+        assert_eq!(local_endpoints(&cfg)[0], "203.0.113.5:7400");
     }
 
     #[test]
