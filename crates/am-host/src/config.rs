@@ -645,6 +645,11 @@ mod tests {
             toml::from_str(&NodeConfig::name_template(t, "Madrid").unwrap()).unwrap();
         assert_eq!(cfg.node.name, "Madrid");
         assert!(cfg.drivers.iter().any(|d| d.kind == "backbone"));
+        // It has no radio, so it must not be designated a gateway, which claims one.
+        assert_eq!(
+            cfg.components.forwarder.config["gateway"].as_bool(),
+            Some(false)
+        );
         assert!(NodeConfig::name_template("[node]\n", "Madrid").is_err());
     }
 

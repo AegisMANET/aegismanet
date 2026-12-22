@@ -1,5 +1,5 @@
-# am-node in a container, as an internet gateway. `am-node init NAME` writes this file
-# to the state volume. All settings: crates/am-host/am-node.example.toml.
+# am-node in a container, as an internet relay without a radio. `am-node init NAME`
+# writes this file to the state volume. All settings: crates/am-host/am-node.example.toml.
 
 [node]
 # name = "Clinic north"
@@ -17,8 +17,11 @@ enabled = false             # SMTP and IMAP have no TLS yet either
 kind = "dtn"
 
 [components.forwarder.config]
-gateway = true
-# position = [40.42, -3.70] # latitude, longitude; coarse is enough
+# Leave this false unless a radio is attached: a node with `gateway = true` and a
+# position tells other gateways that it can pass their messages on by radio.
+gateway = false
+# Where the relay is (latitude, longitude), to find gateways near it. Coarse is enough.
+# position = [40.42, -3.70]
 
 [[drivers]]
 name = "backbone"
