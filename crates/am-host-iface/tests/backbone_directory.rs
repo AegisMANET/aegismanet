@@ -48,7 +48,7 @@ async fn gateway(seed: u8, position: [f64; 2], port: u16, peer_seed: u8, peer_po
         name: "air".into(),
         kind: "sim".into(),
         enabled: true,
-        config: toml::from_str(&format!("medium = '{medium}'")).unwrap(),
+        config: toml::from_str(&format!("medium = '{medium}'\ncarrier = 'licence-free'")).unwrap(),
     });
     let peer = am_host::util::hex(&NodeKey::from_seed(&[peer_seed; 32]).public());
     cfg.drivers.push(DriverConfig {

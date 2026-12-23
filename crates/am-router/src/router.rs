@@ -1472,6 +1472,22 @@ impl Router {
         }
     }
 
+    /// The radio egress this node can offer the backbone (`am_catalog::Egress` bits):
+    /// licence-free if a licence-free radio link is up, amateur if one on an amateur
+    /// band is up and the operator is licensed. None without a radio, so a node that
+    /// only relays between gateways never claims to reach radio.
+    fn radio_egress(&self, amateur: bool) -> u8 {
+        let on = |c: CarrierClass| self.links.values().any(|l| l.carrier == c && !l.leaf);
+        let mut e = 0;
+        if on(CarrierClass::LicenceFree) {
+            e |= 1;
+        }
+        if amateur && on(CarrierClass::Amateur) {
+            e |= 2;
+        }
+        e
+    }
+
     /// Tell the backbone driver what the router knows about this node's gateway role,
     /// and take what the driver knows: whether it serves, and the exits per region.
     /// True if this node started or stopped serving.
@@ -1482,8 +1498,7 @@ impl Router {
             };
             g.designated = self.cfg.gateway;
             g.position = self.cfg.position;
-            // am_catalog::Egress: licence-free always; amateur when licensed.
-            g.egress = 1 | if amateur { 2 } else { 0 };
+            g.egress = self.radio_egress(amateur);
             let serving = self.cfg.gateway && g.driver && g.serving;
             self.own_beacon = if serving {
                 g.beacon.clone()

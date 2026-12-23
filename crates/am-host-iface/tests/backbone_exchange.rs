@@ -22,6 +22,16 @@ fn key(seed: u8) -> [u8; 32] {
 }
 
 async fn node(seed: u8, port: u16, position: [f64; 2], peer: Option<(u8, u16)>) -> (Node, PathBuf) {
+    relay(seed, port, position, peer, false).await
+}
+
+async fn relay(
+    seed: u8,
+    port: u16,
+    position: [f64; 2],
+    peer: Option<(u8, u16)>,
+    gateway: bool,
+) -> (Node, PathBuf) {
     let mut cfg = NodeConfig::default();
     cfg.node.state_dir = std::env::temp_dir().join(format!(
         "am-bb-pex-{}",
@@ -37,7 +47,7 @@ async fn node(seed: u8, port: u16, position: [f64; 2], peer: Option<(u8, u16)>) 
     cfg.components.forwarder = ComponentRef {
         kind: "dtn".into(),
         config: toml::from_str(&format!(
-            "persist = false\nposition = [{lat}, {lng}]\ngateway = false"
+            "persist = false\nposition = [{lat}, {lng}]\ngateway = {gateway}"
         ))
         .unwrap(),
     };
@@ -102,4 +112,31 @@ async fn radioless_gateways_meet_through_peer_exchange() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_without_radio_claims_no_egress() {
+    // Designated a gateway, with a position and an uplink, but no radio driver: it
+    // must not publish a catalog record claiming it can reach radio.
+    let (a, _) = relay(71, 47_341, MADRID, None, true).await;
+    let (b, _) = relay(72, 47_343, MADRID, Some((71, 47_341)), true).await;
+    let t0 = tokio::time::Instant::now();
+    while b.links().is_empty() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "no link: {:?}",
+            b.drivers()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Several driver rounds (every 2 s) after the link came up.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    for n in [&a, &b] {
+        let g = n.gateway().lock().unwrap().clone();
+        assert!(g.designated);
+        assert_eq!(g.egress, 0, "egress claimed without a radio");
+        assert!(!g.serving, "serving without a radio");
+    }
+    a.shutdown();
+    b.shutdown();
 }

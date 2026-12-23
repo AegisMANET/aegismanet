@@ -59,7 +59,11 @@ async fn node(s: Spec<'_>) -> Node {
         name: "air".into(),
         kind: "sim".into(),
         enabled: true,
-        config: toml::from_str(&format!("medium = '{}'", s.medium)).unwrap(),
+        config: toml::from_str(&format!(
+            "medium = '{}'\ncarrier = 'licence-free'",
+            s.medium
+        ))
+        .unwrap(),
     });
     if let Some((port, peer_seed, peer_port)) = s.backbone {
         let peer = am_host::util::hex(&NodeKey::from_seed(&[peer_seed; 32]).public());
