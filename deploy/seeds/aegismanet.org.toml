@@ -1,0 +1,32 @@
+# Seed list for _gateways.aegismanet.org: long-lived gateways that a gateway reads
+# from DNS when it cannot find any other gateway (see `am-cli seeds --help`).
+#
+# PLACEHOLDERS ONLY. None of these gateways exists yet. Replace each `key` with the
+# real gateway's node key (`am-node peer-info` on that gateway) and each endpoint with
+# an address it is really reachable at. `am-cli seeds make` refuses to sign a list
+# that still has a placeholder key.
+#
+# Then, on the offline machine with the root shares:
+#   am-cli seeds make deploy/seeds/aegismanet.org.toml --share share-1.json --share share-2.json
+# and publish the printed TXT records at _gateways.aegismanet.org. Nodes accept the
+# list only if their [trust] roots include the signing root with `backbone.seeds`.
+#
+# A gateway on this list should be run by the project or a partner organisation that
+# agrees to have its address published, keep its node key across restarts and
+# redeployments (the list names it by key), and have its backbone UDP port (and the
+# ticket port, one above it) reachable from the internet. At most 2 endpoints each.
+
+[[gateway]]
+name = "aegismanet.org seed 1 (placeholder)"
+key = "PLACEHOLDER"
+endpoints = ["seed1.aegismanet.org:7400"]
+
+[[gateway]]
+name = "aegismanet.org seed 2 (placeholder)"
+key = "PLACEHOLDER"
+endpoints = ["seed2.aegismanet.org:7400"]
+
+[[gateway]]
+name = "aegismanet.org seed 3 (placeholder)"
+key = "PLACEHOLDER"
+endpoints = ["seed3.aegismanet.org:7400"]

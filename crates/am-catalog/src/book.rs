@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 
 use crate::record::Record;
 use crate::{Minutes, PublicKey, MAX_ENDPOINTS};
+use am_geo::Cell;
 
 /// Days an unpinned entry is kept after it was last seen.
 pub const RETAIN_DAYS: u32 = 14;
@@ -44,6 +45,8 @@ pub struct BookEntry {
     pub next_try: Minutes,
     /// Added by hand: never dropped, never evicted.
     pub pinned: bool,
+    /// Its home region ([`Cell::REGION_RES`]), from a ticket or a catalog record.
+    pub region: Option<Cell>,
 }
 
 impl BookEntry {
@@ -55,6 +58,7 @@ impl BookEntry {
             fails: 0,
             next_try: now,
             pinned,
+            region: None,
         }
     }
 }
@@ -107,6 +111,41 @@ impl AddressBook {
     /// Learn where a gateway is from its catalog record.
     pub fn learn_record(&mut self, record: &Record, now: Minutes) {
         self.learn(record.key, record.endpoints.clone(), now);
+        self.set_region(&record.key, record.home.parent(Cell::REGION_RES));
+    }
+
+    /// Note a gateway's home region (any resolution down to [`Cell::REGION_RES`]; finer
+    /// cells are taken to their region). `None` leaves what is known.
+    pub fn set_region(&mut self, key: &PublicKey, region: Option<Cell>) {
+        let Some(c) = region.and_then(|c| c.parent(Cell::REGION_RES)) else {
+            return;
+        };
+        if let Some(e) = self.entries.get_mut(key) {
+            e.region = Some(c);
+        }
+    }
+
+    /// Known gateways (not `except`) with a region, ordered by distance from `home`
+    /// in whole km between region centres, nearest first.
+    #[must_use]
+    pub fn nearest(
+        &self,
+        home: Cell,
+        except: impl Fn(&PublicKey) -> bool,
+    ) -> Vec<(u32, PublicKey)> {
+        let mut v: Vec<(u32, PublicKey)> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| !except(k))
+            .filter_map(|(k, e)| {
+                // Whole km is plenty to rank regions ~120 km across.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let km = home.distance_km(e.region?) as u32;
+                Some((km, *k))
+            })
+            .collect();
+        v.sort_unstable();
+        v
     }
 
     /// Learn where a gateway is from any source (a record, a radio hello, a seed list,
@@ -299,5 +338,39 @@ mod tests {
         let mut b = AddressBook::new(4);
         b.learn(k(1), Vec::new(), 0);
         assert!(b.due(0, 9).is_empty());
+    }
+
+    #[test]
+    fn regions_come_from_records_or_tickets_and_order_the_nearest() {
+        let mut b = AddressBook::new(8);
+        let madrid = Cell::from_lat_lng(40.4, -3.7, Cell::AREA_RES).unwrap();
+        let toledo = Cell::from_lat_lng(39.86, -4.02, Cell::REGION_RES).unwrap();
+        let oslo = Cell::from_lat_lng(59.9, 10.7, Cell::REGION_RES).unwrap();
+        for n in 1..=4 {
+            b.learn(k(n), ep("203.0.113.5:7400"), 100);
+        }
+        b.set_region(&k(1), Some(oslo));
+        b.set_region(&k(2), Some(madrid));
+        b.set_region(&k(3), Some(toledo));
+        assert_eq!(
+            b.get(&k(2)).unwrap().region.unwrap().resolution(),
+            Cell::REGION_RES
+        );
+        assert_eq!(b.get(&k(4)).unwrap().region, None);
+        b.set_region(&k(3), None);
+        assert_eq!(b.get(&k(3)).unwrap().region, Some(toledo));
+        let home = madrid.parent(Cell::REGION_RES).unwrap();
+        let near: Vec<_> = b
+            .nearest(home, |_| false)
+            .into_iter()
+            .map(|(_, k)| k)
+            .collect();
+        assert_eq!(near, vec![k(2), k(3), k(1)]);
+        let near: Vec<_> = b
+            .nearest(home, |x| *x == k(2))
+            .into_iter()
+            .map(|(_, k)| k)
+            .collect();
+        assert_eq!(near[0], k(3));
     }
 }

@@ -10,7 +10,9 @@ repository.workspace = true
 [features]
 default = []
 # The `backbone` driver (QUIC between gateways, on iroh; needs Rust 1.91).
-backbone = ["dep:am-backbone", "dep:am-catalog", "dep:am-geo", "dep:am-types", "dep:ed25519-dalek", "dep:base64"]
+backbone = ["dep:am-backbone", "dep:am-catalog", "dep:am-geo", "dep:am-types", "dep:ed25519-dalek", "dep:base64", "dep:am-trust"]
+# Gateway discovery on the BitTorrent Mainline DHT (host only).
+dht = ["backbone", "dep:mainline", "dep:sha1_smol", "dep:futures-lite"]
 
 [dependencies]
 am-host = { workspace = true }
@@ -20,6 +22,10 @@ am-geo = { workspace = true, optional = true }
 am-types = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
+mainline = { workspace = true, optional = true }
+sha1_smol = { workspace = true, optional = true }
+futures-lite = { workspace = true, optional = true }
+am-trust = { workspace = true, optional = true }
 am-leaf = { workspace = true, features = ["std"] }
 am-ble = { workspace = true }
 tokio = { workspace = true }

@@ -149,6 +149,13 @@ impl Cell {
             .collect()
     }
 
+    /// Great-circle distance between the centres of two cells, in km. Unlike
+    /// [`Cell::distance`] it works at any resolution and across the whole globe.
+    #[must_use]
+    pub fn distance_km(self, other: Self) -> f64 {
+        LatLng::from(self.0).distance_km(LatLng::from(other.0))
+    }
+
     /// The centre in degrees, `(lat, lng)`.
     #[must_use]
     pub fn center(self) -> (f64, f64) {

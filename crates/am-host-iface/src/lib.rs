@@ -22,6 +22,8 @@
 #[cfg(feature = "backbone")]
 pub mod backbone;
 pub mod ble;
+#[cfg(feature = "backbone")]
+pub mod discovery;
 pub mod election;
 #[cfg(feature = "backbone")]
 pub mod gwticket;

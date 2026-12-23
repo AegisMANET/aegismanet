@@ -324,14 +324,7 @@ fn issue(i: Issue) -> R<()> {
                 .map_err(|_| "--incident must be 16 hex digits".to_owned())
         })
         .transpose()?;
-    let signer = match (i.shares.is_empty(), &i.key) {
-        (false, None) => Signer::Root(load_shares(&i.shares)?),
-        (true, Some(k)) => {
-            let f: IssuerKey = read_json(k, ISSUER_KIND)?;
-            Signer::Key(SigningKey::from_bytes(&unhex32(&f.secret)?))
-        }
-        _ => return Err("sign with either --share files (a root) or --key (an issuer)".into()),
-    };
+    let signer = signer_from(&i.shares, i.key.as_deref())?;
     let issuer = signer.public()?;
     match (parent_top, &signer) {
         (Some(p), _) if p.subject != issuer => {
@@ -382,20 +375,35 @@ fn issue(i: Issue) -> R<()> {
     Ok(())
 }
 
-enum Signer {
+/// The signer named by `--share` files (a root) or `--key` (an issuer key file).
+///
+/// # Errors
+/// Neither or both given, or a file that does not read.
+pub(crate) fn signer_from(shares: &[PathBuf], key: Option<&Path>) -> R<Signer> {
+    match (shares.is_empty(), key) {
+        (false, None) => Ok(Signer::Root(load_shares(shares)?)),
+        (true, Some(k)) => {
+            let f: IssuerKey = read_json(k, ISSUER_KIND)?;
+            Ok(Signer::Key(SigningKey::from_bytes(&unhex32(&f.secret)?)))
+        }
+        _ => Err("sign with either --share files (a root) or --key (an issuer)".into()),
+    }
+}
+
+pub(crate) enum Signer {
     Root(Vec<Held>),
     Key(SigningKey),
 }
 
 impl Signer {
-    fn public(&self) -> R<[u8; 32]> {
+    pub(crate) fn public(&self) -> R<[u8; 32]> {
         match self {
             Self::Key(k) => Ok(k.verifying_key().to_bytes()),
             Self::Root(h) => unhex32(&h[0].file.root),
         }
     }
 
-    fn sign(&self, msg: &[u8]) -> R<[u8; 64]> {
+    pub(crate) fn sign(&self, msg: &[u8]) -> R<[u8; 64]> {
         match self {
             Self::Key(k) => Ok(k.sign(msg).to_bytes()),
             Self::Root(held) => threshold_sign(held, msg),
@@ -470,7 +478,7 @@ struct IssuerKey {
     secret: String,
 }
 
-struct Held {
+pub(crate) struct Held {
     file: ShareFile,
     package: frost::keys::KeyPackage,
 }
@@ -612,7 +620,7 @@ fn parse_cell(s: &str, default_res: u8) -> R<Cell> {
     Cell::from_u64(v).map_err(|e| format!("{e:?}"))
 }
 
-fn now_min() -> u32 {
+pub(crate) fn now_min() -> u32 {
     let s = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -620,7 +628,7 @@ fn now_min() -> u32 {
 }
 
 /// Unix minutes as a UTC date and time.
-fn minutes_text(m: u32) -> String {
+pub(crate) fn minutes_text(m: u32) -> String {
     let days = i64::from(m / 1440);
     let (hh, mm) = ((m % 1440) / 60, m % 60);
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
@@ -636,7 +644,7 @@ fn minutes_text(m: u32) -> String {
     format!("{y:04}-{mo:02}-{d:02} {hh:02}:{mm:02}Z")
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     use std::fmt::Write as _;
     b.iter()
         .fold(String::with_capacity(b.len() * 2), |mut s, x| {
@@ -656,7 +664,7 @@ fn unhex(s: &str) -> R<Vec<u8>> {
         .collect()
 }
 
-fn unhex32(s: &str) -> R<[u8; 32]> {
+pub(crate) fn unhex32(s: &str) -> R<[u8; 32]> {
     <[u8; 32]>::try_from(unhex(s)?.as_slice()).map_err(|_| format!("'{s}' is not 64 hex digits"))
 }
 
@@ -678,7 +686,7 @@ fn read_json<T: for<'a> Deserialize<'a>>(p: &Path, kind: &str) -> R<T> {
 
 /// Write a file that must not exist yet (keys and credentials are never overwritten),
 /// readable by the owner only on Unix.
-fn write_new(p: &Path, text: &str) -> R<()> {
+pub(crate) fn write_new(p: &Path, text: &str) -> R<()> {
     use std::io::Write as _;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);

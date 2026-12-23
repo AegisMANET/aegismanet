@@ -6,6 +6,12 @@
 //! reaches it also learns where to look next. The gateway signs it, so a ticket cannot
 //! be altered in transit, and it is dated, so that a stale one is recognisably stale.
 //! The endpoints are hints like any other: the handshake proves the key.
+//!
+//! A ticket may also name the gateway's home region (an H3 cell at
+//! [`am_geo::Cell::REGION_RES`]), so that other gateways can choose regional peers, also
+//! among gateways that carry no radio and so publish no catalog record. A ticket with a
+//! region is version 2; one without stays version 1, byte for byte as before. Gateways
+//! that know only version 1 refuse version 2 tickets.
 
 use alloc::vec::Vec;
 
@@ -13,14 +19,17 @@ use ed25519_dalek::{Signature as DalekSig, Verifier as _, VerifyingKey};
 
 use crate::record::{MAX_ENDPOINTS, MAX_ENDPOINT_LEN};
 use crate::{Minutes, PublicKey, Signature};
+use am_geo::Cell;
 
 /// Most other gateways a ticket names.
 pub const MAX_TICKET_PEERS: usize = 3;
 /// Longest encoded ticket (bytes).
 pub const MAX_TICKET_LEN: usize =
-    1 + 32 + 4 + 1 + MAX_ENDPOINTS * (1 + MAX_ENDPOINT_LEN) + 1 + MAX_TICKET_PEERS * 32 + 64;
+    1 + 32 + 4 + 1 + MAX_ENDPOINTS * (1 + MAX_ENDPOINT_LEN) + 1 + MAX_TICKET_PEERS * 32 + 8 + 64;
 
 const VERSION: u8 = 1;
+/// Version 1 plus the home region.
+const VERSION_REGION: u8 = 2;
 const LABEL: &[u8] = b"aegis-gateway-ticket-v1";
 
 /// Why a ticket is refused.
@@ -45,6 +54,8 @@ pub struct TicketBody {
     pub endpoints: Vec<Vec<u8>>,
     /// Other gateways it was connected to.
     pub peers: Vec<PublicKey>,
+    /// Its home region, if it has a position.
+    pub region: Option<Cell>,
 }
 
 /// A signed ticket.
@@ -68,7 +79,10 @@ impl TicketBody {
                 .endpoints
                 .iter()
                 .all(|e| !e.is_empty() && e.len() <= MAX_ENDPOINT_LEN)
-            && self.peers.len() <= MAX_TICKET_PEERS;
+            && self.peers.len() <= MAX_TICKET_PEERS
+            && self
+                .region
+                .is_none_or(|c| c.resolution() == Cell::REGION_RES);
         if ok {
             Ok(())
         } else {
@@ -77,7 +91,11 @@ impl TicketBody {
     }
 
     fn write(&self, v: &mut Vec<u8>) {
-        v.push(VERSION);
+        v.push(if self.region.is_some() {
+            VERSION_REGION
+        } else {
+            VERSION
+        });
         v.extend_from_slice(&self.key);
         v.extend_from_slice(&self.issued.to_be_bytes());
         #[allow(clippy::cast_possible_truncation)] // checked: at most MAX_ENDPOINTS
@@ -91,6 +109,9 @@ impl TicketBody {
         v.push(self.peers.len() as u8);
         for p in &self.peers {
             v.extend_from_slice(p);
+        }
+        if let Some(c) = self.region {
+            v.extend_from_slice(&c.to_bytes());
         }
     }
 
@@ -159,7 +180,8 @@ impl Ticket {
             r = rest;
             Ok(a)
         };
-        if take(1)?[0] != VERSION {
+        let version = take(1)?[0];
+        if version != VERSION && version != VERSION_REGION {
             return Err(TicketError::Version);
         }
         let mut key = [0u8; 32];
@@ -186,6 +208,13 @@ impl Ticket {
             p.copy_from_slice(take(32)?);
             peers.push(p);
         }
+        let region = if version == VERSION_REGION {
+            let mut c = [0u8; 8];
+            c.copy_from_slice(take(8)?);
+            Some(Cell::from_bytes(c).map_err(|_| TicketError::Malformed)?)
+        } else {
+            None
+        };
         let mut sig = [0u8; 64];
         sig.copy_from_slice(take(64)?);
         if !r.is_empty() {
@@ -196,6 +225,7 @@ impl Ticket {
             issued,
             endpoints,
             peers,
+            region,
         };
         body.check()?;
         let t = Self { body, sig };
@@ -220,10 +250,15 @@ mod tests {
                 b"relay:https://relay.example.org".to_vec(),
             ],
             peers: vec![[1; 32], [2; 32]],
+            region: None,
         }
         .sign(|m| sk.sign(m).to_bytes())
         .unwrap();
         (sk, t)
+    }
+
+    fn region() -> Cell {
+        Cell::from_lat_lng(40.4, -3.7, Cell::REGION_RES).unwrap()
     }
 
     #[test]
@@ -260,6 +295,7 @@ mod tests {
             issued: 0,
             endpoints: Vec::new(),
             peers: Vec::new(),
+            region: None,
         }
         .sign(|m| other.sign(m).to_bytes());
         assert_eq!(r, Err(TicketError::BadSignature));
@@ -273,10 +309,36 @@ mod tests {
             issued: 0,
             endpoints: vec![vec![b'a'; MAX_ENDPOINT_LEN]; MAX_ENDPOINTS],
             peers: vec![[1; 32]; MAX_TICKET_PEERS],
+            region: Some(region()),
         }
         .sign(|m| sk.sign(m).to_bytes())
         .unwrap();
         assert_eq!(t.encode().len(), MAX_TICKET_LEN);
         assert!(Ticket::decode(&t.encode()).is_ok());
+    }
+
+    #[test]
+    fn a_region_makes_a_version_2_ticket_and_round_trips() {
+        let (sk, v1) = ticket();
+        assert_eq!(v1.encode()[0], 1);
+        let t = TicketBody {
+            region: Some(region()),
+            ..v1.body().clone()
+        }
+        .sign(|m| sk.sign(m).to_bytes())
+        .unwrap();
+        let b = t.encode();
+        assert_eq!(b[0], 2);
+        assert_eq!(b.len(), v1.encode().len() + 8);
+        let back = Ticket::decode(&b).unwrap();
+        assert_eq!(back.region, Some(region()));
+        // A region at another resolution is refused.
+        let fine = Cell::from_lat_lng(40.4, -3.7, 5).unwrap();
+        let bad = TicketBody {
+            region: Some(fine),
+            ..v1.body().clone()
+        }
+        .sign(|m| sk.sign(m).to_bytes());
+        assert!(bad.is_err());
     }
 }

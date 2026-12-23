@@ -74,11 +74,14 @@ pub enum Role {
     /// `gateway.operate`: publish a backbone gateway record for sites in the
     /// credential's cells. Its subject is a node key.
     GatewayOperate = 9,
+    /// `backbone.seeds`: sign seed lists of long-lived gateways, which gateways read
+    /// when they cannot find the backbone any other way. Held by roots, not delegated.
+    BackboneSeeds = 10,
 }
 
 impl Role {
     /// Every role, in registry order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::ModeDeclare,
         Self::Responder,
         Self::BulletinIssue,
@@ -89,6 +92,7 @@ impl Role {
         Self::CredentialIssue,
         Self::TimeAnchor,
         Self::GatewayOperate,
+        Self::BackboneSeeds,
     ];
 
     /// The registry name, as written in the design notes.
@@ -105,6 +109,7 @@ impl Role {
             Self::CredentialIssue => "credential.issue",
             Self::TimeAnchor => "time.anchor",
             Self::GatewayOperate => "gateway.operate",
+            Self::BackboneSeeds => "backbone.seeds",
         }
     }
 
@@ -390,7 +395,7 @@ mod tests {
         assert!(!s.within(RoleSet::of(&[Role::Triage])));
         assert_eq!(s.without(Role::Responder), RoleSet::of(&[Role::Triage]));
         assert!(!s.has_unknown() && RoleSet(1 << 20).has_unknown());
-        assert_eq!(Role::ALL.len(), 10);
+        assert_eq!(Role::ALL.len(), 11);
         assert!(Role::TimeAnchor.names_node() && !Role::ReunifDesk.names_node());
     }
 

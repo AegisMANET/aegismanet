@@ -163,6 +163,7 @@ mod tests {
             issued: 1,
             endpoints: vec![b"203.0.113.5:7400".to_vec()],
             peers: Vec::new(),
+            region: None,
         }
         .sign(|m| sk.sign(m).to_bytes())
         .unwrap()

@@ -16,7 +16,7 @@ path = "src/main.rs"
 am-host = { workspace = true }
 am-app-api = { workspace = true }
 am-mail = { workspace = true }
-am-host-iface = { workspace = true, features = ["backbone"] }
+am-host-iface = { workspace = true, features = ["backbone", "dht"] }
 am-router = { workspace = true }
 am-transport-kiss = { workspace = true }
 tokio = { workspace = true }
