@@ -31,7 +31,7 @@ pub mod ticket;
 
 pub use am_trust::{Credential, PublicKey, Signature, MAX_CHAIN};
 pub use book::{AddressBook, BookEntry};
-pub use catalog::{Catalog, Entry, Policy, Refused};
+pub use catalog::{Catalog, Entry, Policy, Refused, DEFAULT_MAX_SKEW};
 pub use dir::{DirBody, DirRecord, Listing};
 pub use endpoint::{endpoints, BadEndpoint, Endpoint, Reach};
 pub use record::{

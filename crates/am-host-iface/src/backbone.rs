@@ -509,6 +509,8 @@ struct State {
     cross: CrossCheck,
     /// Mismatches already logged, so each is logged once.
     mismatch_logged: BTreeSet<Key>,
+    /// Records refused from sync, by gateway: why, logged once per gateway and reason.
+    refused: HashMap<Key, Refusal>,
     /// Put endpoints in the beacon.
     beacon_endpoints: bool,
     beacon_at: Option<tokio::time::Instant>,
@@ -813,6 +815,7 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         book_saved_at: None,
         cross: CrossCheck::new(CROSS_CHECK_PEERS),
         mismatch_logged: BTreeSet::new(),
+        refused: HashMap::new(),
         alone_since: None,
         region: None,
         tickets: HashMap::new(),
@@ -948,7 +951,15 @@ async fn sync_in(st: &mut State, ctx: &DriverContext, from: Key, b: &[u8]) {
         SYNC_RECORD => {
             if let Ok(r) = Record::decode(body) {
                 if r.key != st.me {
-                    let _ = st.insert(r, now_min());
+                    let now = now_min();
+                    let (key, issued, expires) = (r.key, r.issued, r.expires);
+                    match st.insert(r, now) {
+                        Ok(()) => {
+                            st.refused.remove(&key);
+                        }
+                        Err(am_catalog::Refused::Stale) => {}
+                        Err(why) => note_refused(st, from, key, why, issued, expires, now),
+                    }
                 }
             }
         }
@@ -1000,6 +1011,74 @@ async fn sync_in(st: &mut State, ctx: &DriverContext, from: Key, b: &[u8]) {
             }
         }
         _ => {}
+    }
+}
+
+/// Why a gateway's record was refused, for the log and the status page.
+#[derive(Debug, Clone)]
+struct Refusal {
+    why: am_catalog::Refused,
+    /// Minutes the record's clock seems to be ahead of ours (negative: behind), for
+    /// time refusals.
+    ahead: Option<i64>,
+    /// When (unix minutes).
+    at: Minutes,
+}
+
+impl Refusal {
+    fn text(&self) -> String {
+        use am_catalog::Refused;
+        match (self.why, self.ahead) {
+            (Refused::Time, Some(m)) if m > 0 => format!(
+                "issued {m} min ahead of this gateway's clock (more than the {} min allowed); check both clocks",
+                am_catalog::DEFAULT_MAX_SKEW
+            ),
+            (Refused::Time, _) => {
+                "already expired by this gateway's clock; this clock may be ahead, or the record is old".to_owned()
+            }
+            (Refused::TooLong, _) => "claims a longer lifetime than allowed".to_owned(),
+            (Refused::Regions, _) => "its regions are not valid for its home".to_owned(),
+            (Refused::Home, _) => "its home is not an area cell".to_owned(),
+            (Refused::Stale, _) => "not newer than the one held".to_owned(),
+        }
+    }
+}
+
+/// A record from sync was refused: say why, once per gateway and reason.
+fn note_refused(
+    st: &mut State,
+    from: Key,
+    key: Key,
+    why: am_catalog::Refused,
+    issued: Minutes,
+    expires: Minutes,
+    now: Minutes,
+) {
+    let ahead = (why == am_catalog::Refused::Time).then(|| {
+        if issued > now {
+            i64::from(issued) - i64::from(now)
+        } else {
+            i64::from(issued) - i64::from(now.min(expires))
+        }
+    });
+    let r = Refusal {
+        why,
+        ahead,
+        at: now,
+    };
+    if st.refused.get(&key).map(|x| x.why) != Some(why) {
+        tracing::warn!(
+            gateway = %short(&key),
+            via = %short(&from),
+            reason = %r.text(),
+            "refused a gateway record from sync"
+        );
+    }
+    // Forget refusals not repeated for a while, and keep the map small.
+    st.refused
+        .retain(|_, x| now.saturating_sub(x.at) < am_catalog::DEFAULT_TTL);
+    if st.refused.len() < 256 || st.refused.contains_key(&key) {
+        st.refused.insert(key, r);
     }
 }
 
@@ -2118,6 +2197,18 @@ async fn report(st: &mut State, ctx: &DriverContext) {
             );
         }
     }
+    let now = now_min();
+    st.refused
+        .retain(|_, x| now.saturating_sub(x.at) < am_catalog::DEFAULT_TTL);
+    if let Some((k, r)) = st.refused.iter().next() {
+        let _ = write!(
+            detail,
+            "; {} gateway record(s) refused, e.g. {}: {}",
+            st.refused.len(),
+            short(k),
+            r.text()
+        );
+    }
     if !st.mismatch_logged.is_empty() {
         let _ = write!(
             detail,
@@ -2177,6 +2268,23 @@ async fn report(st: &mut State, ctx: &DriverContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_names_the_clock_difference() {
+        let r = Refusal {
+            why: am_catalog::Refused::Time,
+            ahead: Some(12),
+            at: 0,
+        };
+        assert!(r.text().contains("12 min ahead"), "{}", r.text());
+        assert!(r.text().contains("check both clocks"));
+        let r = Refusal {
+            why: am_catalog::Refused::Time,
+            ahead: Some(-40),
+            at: 0,
+        };
+        assert!(r.text().contains("already expired"), "{}", r.text());
+    }
 
     #[test]
     fn peer_block_parses_back_as_a_peer() {
