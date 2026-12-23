@@ -64,7 +64,7 @@ persist = true              # keep carried messages on disk across restarts
 # keywords = ["medical", "injured", "ambulance"]
 # actions = ["sound", "banner", "notify"]
 
-# Driver instances. Kinds available in a build: `am-node drivers`.
+# Driver instances. Kinds available in a build: `am-node components`.
 
 [[drivers]]
 name = "lan"
