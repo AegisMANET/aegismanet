@@ -28,7 +28,7 @@ jobs:
       # so one tool covers both.
       # A release binary, not the cargo-deny action: that action builds a Docker image
       # from Docker Hub, and those pulls fail on the runners (401 from auth.docker.io).
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-deny@0.22
       - run: cargo deny --locked check advisories
