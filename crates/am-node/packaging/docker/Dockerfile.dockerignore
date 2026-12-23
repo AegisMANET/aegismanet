@@ -1,0 +1,9 @@
+# Only what the image build needs. rust-toolchain.toml is left out on purpose: it would
+# make rustup download the lint tools and the embedded targets.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!LICENSE-APACHE
+!LICENSE-MIT
+!THIRD-PARTY-LICENSES.md

@@ -55,8 +55,9 @@ async fn gateway(seed: u8, position: [f64; 2], port: u16, peer_seed: u8, peer_po
         name: "backbone".into(),
         kind: "backbone".into(),
         enabled: true,
+        // No ticket responder: it would take the next port, which is the other node's.
         config: toml::from_str(&format!(
-            "port = {port}\nport_mapping = false\nloopback_only = true\n\
+            "port = {port}\nport_mapping = false\nloopback_only = true\nticket_port = 0\n\
              [[peers]]\nkey = '{peer}'\nendpoints = ['[::1]:{peer_port}', '127.0.0.1:{peer_port}']"
         ))
         .unwrap(),

@@ -1,0 +1,39 @@
+# am-node in a container, as an internet relay without a radio. `am-node init NAME`
+# writes this file to the state volume. All settings: crates/am-host/am-node.example.toml.
+
+[node]
+# name = "Clinic north"
+
+[api]
+# All addresses inside the container, or the port could not be published. There is no
+# TLS yet: publish it on the host's loopback only (-p 127.0.0.1:8470:8470).
+listen = "0.0.0.0:8470"
+allow_remote = true
+
+[mail]
+enabled = false             # SMTP and IMAP have no TLS yet either
+
+[components.forwarder]
+kind = "dtn"
+
+[components.forwarder.config]
+# Leave this false unless a radio is attached: a node with `gateway = true` and a
+# position tells other gateways that it can pass their messages on by radio.
+gateway = false
+# Where the relay is (latitude, longitude), to find gateways near it. Coarse is enough.
+# position = [40.42, -3.70]
+
+[[drivers]]
+name = "backbone"
+kind = "backbone"
+
+[drivers.config]
+port = 7400                 # UDP; ticket requests are answered on port 7401
+port_mapping = false        # no home router to ask
+# This host's public address, which the container cannot see for itself. Other gateways
+# are told it once one of them has reached it.
+# public_addresses = ["203.0.113.5:7400"]
+
+# Gateways to start from: a ticket (from `am-node peer-info` there) or an address.
+# [[drivers.config.peers]]
+# address = "gateway.example.org:7400"

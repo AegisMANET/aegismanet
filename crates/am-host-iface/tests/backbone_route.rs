@@ -68,7 +68,7 @@ async fn node(s: Spec<'_>) -> Node {
             kind: "backbone".into(),
             enabled: true,
             config: toml::from_str(&format!(
-                "port = {port}\nport_mapping = false\nloopback_only = true\n\
+                "port = {port}\nport_mapping = false\nloopback_only = true\nticket_port = 0\n\
                  [[peers]]\nkey = '{peer}'\nendpoints = ['[::1]:{peer_port}', '127.0.0.1:{peer_port}']"
             ))
             .unwrap(),

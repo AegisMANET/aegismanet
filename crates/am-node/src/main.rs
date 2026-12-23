@@ -26,7 +26,9 @@ struct Cli {
 enum Cmd {
     /// Run the daemon (the default).
     Run,
-    /// Write a starting configuration file for a node with this name.
+    /// Write a starting configuration file for a node with this name. The environment
+    /// variable `AM_NODE_TEMPLATE` names a file to start from instead of the built-in
+    /// one; the container image sets it.
     Init {
         /// A short name people will recognise, such as "Clinic north" (at most 24
         /// characters). Neighbours see it; an admin can change it later.
@@ -93,7 +95,16 @@ async fn run(cli: &Cli) -> Result<(), String> {
     let path = config_path(cli);
     match cli.cmd.as_ref().unwrap_or(&Cmd::Run) {
         Cmd::Init { name, force } => {
-            let text = NodeConfig::template_named(name).map_err(|e| e.to_string())?;
+            let text = match std::env::var_os("AM_NODE_TEMPLATE") {
+                Some(t) => {
+                    let t = PathBuf::from(t);
+                    let base = std::fs::read_to_string(&t)
+                        .map_err(|e| format!("template {}: {e}", t.display()))?;
+                    NodeConfig::name_template(&base, name)
+                }
+                None => NodeConfig::template_named(name),
+            }
+            .map_err(|e| e.to_string())?;
             if path.exists() && !force {
                 return Err(format!(
                     "{} exists (use --force to overwrite)",

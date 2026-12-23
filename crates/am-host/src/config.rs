@@ -555,9 +555,29 @@ impl NodeConfig {
     /// # Errors
     /// The name breaks the rules of [`normalise_node_name`].
     pub fn template_named(name: &str) -> Result<String, HostError> {
+        Self::name_template(Self::template(), name)
+    }
+
+    /// Any starting configuration (such as the container image's) with the node name
+    /// filled in, in place of its line `# name = "Clinic north"`.
+    ///
+    /// # Errors
+    /// The name breaks the rules of [`normalise_node_name`], or the template has no
+    /// such line or does not parse.
+    pub fn name_template(template: &str, name: &str) -> Result<String, HostError> {
+        const PLACEHOLDER: &str = "# name = \"Clinic north\"";
         let name = normalise_node_name(name)?;
+        if !template.contains(PLACEHOLDER) {
+            return Err(HostError::Config(format!(
+                "the template has no line {PLACEHOLDER}"
+            )));
+        }
         let line = format!("name = {}", toml::Value::String(name));
-        Ok(Self::template().replacen("# name = \"Clinic north\"", &line, 1))
+        let text = template.replacen(PLACEHOLDER, &line, 1);
+        toml::from_str::<Self>(&text)
+            .map_err(|e| HostError::Config(format!("template: {e}")))?
+            .validate()?;
+        Ok(text)
     }
 }
 
@@ -618,6 +638,19 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!(cfg.node.name, "Clinic \"north\"");
         assert!(NodeConfig::template_named("").is_err());
+        // The container image's template works too, and a template without the name line
+        // is refused.
+        let t = include_str!("../../am-node/packaging/docker/am-node.toml");
+        let cfg: NodeConfig =
+            toml::from_str(&NodeConfig::name_template(t, "Madrid").unwrap()).unwrap();
+        assert_eq!(cfg.node.name, "Madrid");
+        assert!(cfg.drivers.iter().any(|d| d.kind == "backbone"));
+        // It has no radio, so it must not be designated a gateway, which claims one.
+        assert_eq!(
+            cfg.components.forwarder.config["gateway"].as_bool(),
+            Some(false)
+        );
+        assert!(NodeConfig::name_template("[node]\n", "Madrid").is_err());
     }
 
     #[test]
