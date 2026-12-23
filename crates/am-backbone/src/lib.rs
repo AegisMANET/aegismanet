@@ -310,7 +310,8 @@ fn endpoint_addr(key: &Key, endpoints: &[Endpoint]) -> Result<EndpointAddr, Erro
 }
 
 impl Backbone {
-    /// Bind and start accepting.
+    /// Bind and start accepting, on IPv6 and IPv4, or on IPv4 alone if the host has no
+    /// IPv6.
     ///
     /// # Errors
     /// [`Error::Bind`] or [`Error::BadRelay`].
@@ -340,12 +341,13 @@ impl Backbone {
                 (std::net::Ipv4Addr::UNSPECIFIED, cfg.port).into(),
             )
         };
-        b = b
-            .clear_ip_transports()
-            .bind_addr(v6)
-            .map_err(|e| Error::Bind(e.to_string()))?
-            .bind_addr(v4)
-            .map_err(|e| Error::Bind(e.to_string()))?;
+        b = b.clear_ip_transports();
+        // A host or container can run with IPv6 off. Use IPv4 alone there; on any other
+        // host a port that cannot be bound is still an error.
+        if std::net::UdpSocket::bind((v6.ip(), 0)).is_ok() {
+            b = b.bind_addr(v6).map_err(|e| Error::Bind(e.to_string()))?;
+        }
+        b = b.bind_addr(v4).map_err(|e| Error::Bind(e.to_string()))?;
         let ep = b.bind().await.map_err(|e| Error::Bind(e.to_string()))?;
         let (tx, rx) = mpsc::channel(256);
         let tx = Arc::new(tx);
