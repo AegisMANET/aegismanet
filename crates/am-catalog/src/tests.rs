@@ -433,3 +433,15 @@ fn sync_messages_round_trip() {
     assert_eq!(Message::decode(&b), Ok(m));
     assert!(Message::decode(&b[..b.len() - 1]).is_err());
 }
+
+#[test]
+fn the_default_policy_allows_a_few_minutes_of_clock_difference() {
+    let mut c = Catalog::new(Policy::default());
+    // The receiver's clock is 4 minutes behind the issuer's: taken.
+    assert_eq!(c.insert(rec(1, VLC, 1), NOW - DEFAULT_MAX_SKEW + 1), Ok(()));
+    // 6 minutes behind: refused until its clock catches up.
+    assert_eq!(
+        c.insert(rec(2, VLC, 1), NOW - DEFAULT_MAX_SKEW - 1),
+        Err(Refused::Time)
+    );
+}

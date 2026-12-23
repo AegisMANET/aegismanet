@@ -10,8 +10,13 @@ use am_types::Protection;
 use crate::record::{Egress, Record};
 use crate::{Minutes, PublicKey};
 
+/// How far ahead of the receiver's clock a record's `issued` may be, by default
+/// (minutes). Gateways' clocks are rarely exact; without slack, a gateway whose clock is
+/// a little behind refuses every fresh record until its own clock catches up.
+pub const DEFAULT_MAX_SKEW: Minutes = 5;
+
 /// How a replica admits records.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Policy {
     /// Never choose a gateway without a valid `gateway.operate` chain as an exit.
     /// Such records are still stored and synced either way, so that replicas with
@@ -28,6 +33,18 @@ pub struct Policy {
     pub max_skew: Minutes,
     /// Longest validity a record may claim (minutes); longer records are refused.
     pub max_ttl: Minutes,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            require_credential: false,
+            trust: TrustConfig::default(),
+            revocations: Revocations::default(),
+            max_skew: DEFAULT_MAX_SKEW,
+            max_ttl: 0,
+        }
+    }
 }
 
 /// Why a record was not taken.
