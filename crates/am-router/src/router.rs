@@ -158,7 +158,9 @@
 //! view goes to the same neighbour at most every [`BEACON_RESEND_MS`] while the node
 //! carries more than one view that is not stale (a split is in sight), and every
 //! [`BEACON_CALM_RESEND_MS`] otherwise, and never back to the neighbour it came from
-//! within that time. Beacons do not go
+//! within that time. A neighbour that opens its contact again on a link that is not a
+//! shared radio channel has restarted or lost its side, and is handed what it lacks at
+//! once. Beacons do not go
 //! on leaf links or over the backbone itself. They are signed, not encrypted, so they
 //! may use amateur links.
 
@@ -2662,12 +2664,14 @@ impl Router {
         }
         if c.hello_rcvd_ms.is_some() {
             // The peer may have lost its side of the contact (its link went down and up,
-            // or it restarted): a refresh hello lets it reopen. On a shared radio
-            // channel the next one to everyone comes sooner.
+            // or it restarted): a refresh hello lets it reopen. It carries our key,
+            // because such a peer has forgotten our short id and could not tell whose
+            // hello it is. On a shared radio channel the next one to everyone comes
+            // sooner.
             if self.shared(&l) {
                 self.hello_soon(&l, now);
             } else {
-                self.send_refresh(key, now, out);
+                self.send_refresh_with(key, true, now, out);
             }
         } else if now.saturating_sub(c.hello_sent_ms) >= c.hello_retry_ms {
             // Not answered yet: again, no sooner than the back-off allows.
@@ -2692,9 +2696,21 @@ impl Router {
         } else {
             self.peer_views.insert(peer, wh.views.clone());
         }
+        let key = (peer, carrier);
+        if !wh.refresh
+            && !self.shared(link)
+            && self
+                .contacts
+                .get(&key)
+                .is_some_and(|c| c.hello_rcvd_ms.is_some())
+        {
+            // An opening hello on a contact that was open here: the peer restarted or
+            // lost its side, and with it the beacons we gave it. Its hello lists the
+            // views it still has, so only what it lacks goes again.
+            self.beacon_sent.retain(|(p, _), _| *p != peer);
+        }
         self.hand_beacons(peer, link, now, out);
         self.hand_map(peer, link, now, out);
-        let key = (peer, carrier);
         let reopen = match self.contacts.get(&key) {
             None => true,
             Some(c) => {
@@ -2729,6 +2745,19 @@ impl Router {
                 return;
             }
             self.open_contact(peer, carrier, &l, now, out);
+        } else if let Some(c) = self
+            .contacts
+            .get_mut(&key)
+            .filter(|c| c.peer_session.is_some_and(|s| s != wh.session))
+        {
+            // The peer restarted, and our refresh hello on its ident has just gone out,
+            // so no opening hello is due. A bundle in flight was sent to the session
+            // that ended: nothing will ack it, so offer it again now.
+            c.paused_until = 0;
+            c.failures = 0;
+            if c.flight.take().is_some() {
+                self.engine.tx_done(peer, carrier, false, ts(now));
+            }
         }
         let mut tombstones = heapless::Vec::<Tombstone, { dtn_core::TOMBSTONES }>::new();
         for t in wh.tombstones.iter().take(dtn_core::TOMBSTONES) {
