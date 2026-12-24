@@ -130,8 +130,8 @@ transmits only when its whole signal is inside a range that is switched on.
 - **Aegis channels** are in
   [`crates/am-host/channel-plan.toml`](../../crates/am-host/channel-plan.toml). They are the
   same on every node with the same plan version, so you can only switch them on or off. A
-  range can have none yet. "To be confirmed" marks a value that still has to be checked or
-  chosen.
+  range can have none yet. "To be confirmed" marks a channel that has a setting still to be
+  chosen, or that some countries do not allow, and says which.
 - **Your own ranges** hold channels that you define. Anyone you want to reach needs the same
   ones.
 - **A calling channel** is where nodes listen for others.
