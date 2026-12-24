@@ -788,6 +788,10 @@ mod tests {
         for c in &channel_plan().channel {
             assert!(ids.insert(&c.id), "{} twice", c.id);
             assert!(plan().iter().any(|p| p.id == c.range), "{}", c.range);
+            // HF signals sit on a 1500 Hz audio tone above the dial.
+            let hf = c.channel.center_hz < 30_000_000;
+            let dial = hf.then(|| c.channel.center_hz - 1_500);
+            assert_eq!(c.channel.dial_hz, dial, "{}", c.id);
         }
     }
 

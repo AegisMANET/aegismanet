@@ -118,11 +118,12 @@ note = "Up to 500 Hz wide."
 id = "am-60m"
 name = "60 m"
 carrier = "amateur"
-low_hz = 5_357_000
-high_hz = 5_359_800
+low_hz = 5_351_500
+high_hz = 5_366_500
 power_mw = 15_000
 power_basis = "eirp"
-note = "One channel, 5357.0 kHz USB dial. National terms vary."
+enabled = false
+note = "National terms vary, and some countries do not allow all of it."
 
 [[range]]
 id = "am-40m"
