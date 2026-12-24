@@ -242,7 +242,7 @@ pub async fn read_seeds(
 }
 
 #[cfg(feature = "dht")]
-pub use dht::Dht;
+pub use dht::{Dht, Start, NODES_KEPT};
 
 #[cfg(feature = "dht")]
 mod dht {
@@ -291,9 +291,104 @@ mod dht {
         sha1_smol::Sha1::from(b).digest().bytes()
     }
 
+    /// How often the DHT nodes met are saved, besides at stop.
+    pub const SAVE_NODES_EVERY: Duration = Duration::from_secs(30 * 60);
+    /// DHT nodes saved, at most.
+    pub const NODES_KEPT: usize = 32;
+
+    /// Where a DHT client starts from.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Start {
+        /// The operator's own list (`dht_bootstrap`), as configured.
+        Configured(Vec<String>),
+        /// DHT nodes met in an earlier run; the public bootstrap servers only if none
+        /// of them answers.
+        Remembered(Vec<String>),
+        /// The public bootstrap servers (first run, or nothing saved).
+        Public,
+    }
+
+    impl Start {
+        /// Choose: the operator's list wins, then nodes met before, then the public
+        /// servers.
+        #[must_use]
+        pub fn choose(configured: &[String], remembered: Vec<String>) -> Self {
+            if !configured.is_empty() {
+                Self::Configured(configured.to_vec())
+            } else if !remembered.is_empty() {
+                Self::Remembered(remembered)
+            } else {
+                Self::Public
+            }
+        }
+    }
+
+    /// Read the DHT nodes saved by an earlier run (`ip:port` each, JSON). Missing or
+    /// unreadable: none.
+    #[must_use]
+    pub fn load_nodes(path: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.parse::<std::net::SocketAddrV4>().is_ok())
+            .take(NODES_KEPT)
+            .collect()
+    }
+
+    /// Up to [`NODES_KEPT`] of `nodes`, spread over the whole list (the routing table
+    /// lists them by distance, so this keeps near and far ones).
+    #[must_use]
+    pub fn sample(nodes: &[String]) -> Vec<String> {
+        if nodes.len() <= NODES_KEPT {
+            return nodes.to_vec();
+        }
+        (0..NODES_KEPT)
+            .map(|i| nodes[i * nodes.len() / NODES_KEPT].clone())
+            .collect()
+    }
+
+    fn build(start: &Start, loopback: bool) -> std::io::Result<mainline::async_dht::AsyncDht> {
+        let mut b = mainline::Dht::builder();
+        match start {
+            Start::Configured(v) | Start::Remembered(v) => {
+                b.bootstrap(v);
+            }
+            Start::Public => {}
+        }
+        if loopback {
+            b.bind_address(std::net::Ipv4Addr::LOCALHOST);
+        }
+        Ok(b.build()?.as_async())
+    }
+
+    async fn save_nodes(dht: &mainline::async_dht::AsyncDht, path: Option<&std::path::Path>) {
+        let Some(path) = path else { return };
+        let nodes = sample(&dht.to_bootstrap().await);
+        // Keep what an earlier run saved rather than write an empty list.
+        if nodes.is_empty() {
+            return;
+        }
+        let Ok(text) = serde_json::to_string(&nodes) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .is_err()
+        {
+            tracing::debug!(path = %path.display(), "could not save the DHT nodes");
+        }
+    }
+
     /// The DHT client and what it found.
     pub struct Dht {
-        dht: mainline::async_dht::AsyncDht,
+        /// The client. Replaced once if the remembered nodes do not answer.
+        dht: Arc<Mutex<mainline::async_dht::AsyncDht>>,
+        /// Where the nodes met are saved, if anywhere.
+        nodes_path: Option<std::path::PathBuf>,
+        saved_at: Option<tokio::time::Instant>,
         announce: bool,
         found: Arc<Mutex<Vec<Found>>>,
         published_at: Option<tokio::time::Instant>,
@@ -310,8 +405,11 @@ mod dht {
     }
 
     impl Dht {
-        /// Join the DHT as a client. `bootstrap`: nodes to start from (`host:port`);
-        /// empty: the usual public ones. `loopback`: bind to 127.0.0.1 (tests).
+        /// Join the DHT as a client. `bootstrap`: the operator's nodes to start from
+        /// (`host:port`), used as given. Without them, the nodes saved at `nodes_path`
+        /// by an earlier run are tried first, and the usual public bootstrap servers only
+        /// if none of those answers (or on a first run). `loopback`: bind to 127.0.0.1
+        /// (tests).
         ///
         /// # Errors
         /// The socket could not be opened.
@@ -319,16 +417,32 @@ mod dht {
             bootstrap: &[String],
             announce: bool,
             loopback: bool,
+            nodes_path: Option<std::path::PathBuf>,
         ) -> std::io::Result<Self> {
-            let mut b = mainline::Dht::builder();
-            if !bootstrap.is_empty() {
-                b.bootstrap(bootstrap);
-            }
-            if loopback {
-                b.bind_address(std::net::Ipv4Addr::LOCALHOST);
+            let remembered = nodes_path.as_deref().map(load_nodes).unwrap_or_default();
+            let start = Start::choose(bootstrap, remembered);
+            let dht = Arc::new(Mutex::new(build(&start, loopback)?));
+            if let Start::Remembered(v) = &start {
+                tracing::info!(nodes = v.len(), "joining the DHT through nodes met before");
+                let slot = dht.clone();
+                let first = dht.lock().expect("lock").clone();
+                tokio::spawn(async move {
+                    if first.bootstrapped().await {
+                        return;
+                    }
+                    tracing::info!(
+                        "no DHT node met before answered; joining through the public bootstrap servers"
+                    );
+                    match build(&Start::Public, loopback) {
+                        Ok(d) => *slot.lock().expect("lock") = d,
+                        Err(e) => tracing::warn!(error = %e, "could not rejoin the DHT"),
+                    }
+                });
             }
             Ok(Self {
-                dht: b.build()?.as_async(),
+                dht,
+                nodes_path,
+                saved_at: Some(tokio::time::Instant::now()),
                 announce,
                 found: Arc::default(),
                 published_at: None,
@@ -339,6 +453,32 @@ mod dht {
                 tried: Arc::default(),
                 found_count: Arc::default(),
             })
+        }
+
+        /// The current client.
+        pub(crate) fn handle(&self) -> mainline::async_dht::AsyncDht {
+            self.dht.lock().expect("lock").clone()
+        }
+
+        /// Save the DHT nodes met, every [`SAVE_NODES_EVERY`], so the next start needs
+        /// no public bootstrap server.
+        pub fn keep_nodes(&mut self) {
+            if self.nodes_path.is_none()
+                || self
+                    .saved_at
+                    .is_some_and(|t| t.elapsed() < SAVE_NODES_EVERY)
+            {
+                return;
+            }
+            self.saved_at = Some(tokio::time::Instant::now());
+            let dht = self.handle();
+            let path = self.nodes_path.clone();
+            tokio::spawn(async move { save_nodes(&dht, path.as_deref()).await });
+        }
+
+        /// Save the DHT nodes met now (at stop).
+        pub async fn save(&self) {
+            save_nodes(&self.handle(), self.nodes_path.as_deref()).await;
         }
 
         /// Whether this gateway announces itself under the public topic.
@@ -385,7 +525,7 @@ mod dht {
             }
             let Some(ticket) = ticket else { return };
             self.published_at = Some(tokio::time::Instant::now());
-            let dht = self.dht.clone();
+            let dht = self.handle();
             let sk = mainline::SigningKey::from_bytes(secret);
             let topics: Vec<Id> = if self.announce {
                 self.region
@@ -430,7 +570,7 @@ mod dht {
                 }
                 self.asked.insert(key, tokio::time::Instant::now());
                 n += 1;
-                let dht = self.dht.clone();
+                let dht = self.handle();
                 let found = self.found.clone();
                 let count = self.found_count.clone();
                 tokio::spawn(async move {
@@ -458,7 +598,7 @@ mod dht {
             }
             self.searched_at = Some(tokio::time::Instant::now());
             let topics = self.search_topics();
-            let dht = self.dht.clone();
+            let dht = self.handle();
             let found = self.found.clone();
             let tried = self.tried.clone();
             let count = self.found_count.clone();
@@ -584,8 +724,8 @@ mod dht_tests {
         }
         .sign(|m| sk.sign(m).to_bytes())
         .unwrap();
-        let mut a = Dht::start(&net.bootstrap, false, true).unwrap();
-        let mut b = Dht::start(&net.bootstrap, false, true).unwrap();
+        let mut a = Dht::start(&net.bootstrap, false, true, None).unwrap();
+        let mut b = Dht::start(&net.bootstrap, false, true, None).unwrap();
         a.publish(&[9; 32], Some(ticket.encode()), 7400);
         let mut got = Vec::new();
         for _ in 0..20 {
@@ -620,9 +760,9 @@ mod dht_tests {
         let port = sock.local_addr().unwrap().port() - 1;
         let slot = Arc::new(Mutex::new(Some(ticket.encode())));
         tokio::spawn(crate::gwticket::serve(sock, slot));
-        let mut a = Dht::start(&net.bootstrap, true, true).unwrap();
+        let mut a = Dht::start(&net.bootstrap, true, true, None).unwrap();
         a.publish(&[11; 32], Some(ticket.encode()), port);
-        let mut b = Dht::start(&net.bootstrap, false, true).unwrap();
+        let mut b = Dht::start(&net.bootstrap, false, true, None).unwrap();
         let mut got = Vec::new();
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -645,7 +785,7 @@ mod dht_tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _g = rt.enter();
         let net = mainline::Testnet::builder(3).build().unwrap();
-        let mut d = Dht::start(&net.bootstrap, false, true).unwrap();
+        let mut d = Dht::start(&net.bootstrap, false, true, None).unwrap();
         assert_eq!(d.search_topics(), vec![dht::topic()]);
         d.set_region(Some(madrid));
         let mut seen = std::collections::HashSet::new();
@@ -657,5 +797,52 @@ mod dht_tests {
             seen.insert(t[1]);
         }
         assert_eq!(seen.len(), 6, "all six neighbours in six rounds");
+    }
+
+    #[test]
+    fn the_start_list_is_configured_then_remembered_then_public() {
+        let mine = vec!["dht.example.org:6881".to_owned()];
+        let met = vec!["192.0.2.9:6881".to_owned()];
+        assert_eq!(
+            Start::choose(&mine, met.clone()),
+            Start::Configured(mine.clone())
+        );
+        assert_eq!(Start::choose(&[], met.clone()), Start::Remembered(met));
+        assert_eq!(Start::choose(&[], Vec::new()), Start::Public);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restarted_client_joins_through_the_nodes_it_met() {
+        let net = mainline::Testnet::builder(10).build().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "am-dht-nodes-{}",
+            am_host::util::hex(&am_host::util::random_bytes::<8>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dht-nodes.json");
+        // First run: from the configured list; the nodes it met are saved at stop.
+        let a = Dht::start(&net.bootstrap, false, true, Some(path.clone())).unwrap();
+        assert!(a.handle().bootstrapped().await);
+        a.save().await;
+        let saved = super::dht::load_nodes(&path);
+        assert!(!saved.is_empty(), "nodes saved");
+        assert!(saved.len() <= NODES_KEPT);
+        // Second run, nothing configured: it joins through the saved nodes alone (in
+        // a test, the public servers are out of reach).
+        let b = Dht::start(&[], false, true, Some(path.clone())).unwrap();
+        assert!(
+            b.handle().bootstrapped().await,
+            "joined through saved nodes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sample_keeps_near_and_far_nodes() {
+        let all: Vec<String> = (0..100).map(|i| format!("192.0.2.{i}:6881")).collect();
+        let s = super::dht::sample(&all);
+        assert_eq!(s.len(), NODES_KEPT);
+        assert_eq!(s[0], all[0]);
+        assert_eq!(s[NODES_KEPT - 1], all[96]);
     }
 }
