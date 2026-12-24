@@ -537,7 +537,7 @@ function peerSection(d) {
           edits.set(n, gone ? [...cur, a] : cur.filter((x) => x !== a));
           draw(); updateBar();
         } } }, gone ? "Undo remove" : "Remove");
-        const tr = el("tr", {}, [label(n), a, state, node, btn].map((c) => el("td", {}, c)));
+        const tr = el("tr", {}, [label(n), a, state, node, el("div", { class: "rowacts" }, btn)].map((c) => el("td", {}, c)));
         if (gone) tr.classList.add("removed");
         if (added) tr.classList.add("changed");
         rows.push(tr);
