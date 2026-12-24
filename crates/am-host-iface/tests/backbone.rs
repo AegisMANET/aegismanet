@@ -89,3 +89,30 @@ async fn gateways_exchange_messages_over_the_backbone() {
     a.shutdown();
     b.shutdown();
 }
+
+/// Once `drivers_stopped` resolves the backbone is really closed: the address book is on
+/// disk, and the other gateway was told rather than left to time out.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_waits_for_the_backbone_to_close() {
+    let a = node(23, 47_293, 24, 47_294).await;
+    let b = node(24, 47_294, 23, 47_293).await;
+    let t0 = tokio::time::Instant::now();
+    while a.links().is_empty() || b.links().is_empty() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "no link");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let book = a.state_dir().join("backbone-book.json");
+    let _ = std::fs::remove_file(&book);
+    a.shutdown();
+    tokio::time::timeout(Duration::from_secs(10), a.drivers_stopped())
+        .await
+        .expect("the backbone driver finishes");
+    assert!(book.exists(), "address book saved");
+    // The driver looks at its connections every 2 s; an idle timeout takes far longer.
+    let t0 = tokio::time::Instant::now();
+    while !b.links().is_empty() {
+        assert!(t0.elapsed() < Duration::from_secs(6), "no goodbye");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    b.shutdown();
+}

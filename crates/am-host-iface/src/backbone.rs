@@ -857,9 +857,8 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
     }
     save_book(&st.book, &st.book_path);
     sink.status(DriverState::Stopped, "").await;
-    if let Ok(bb) = Arc::try_unwrap(st.bb) {
-        bb.close().await;
-    }
+    // Send tasks may still hold the transport for a moment; closing ends their sends.
+    st.bb.close().await;
 }
 
 async fn link_up(st: &mut State, ctx: &DriverContext, key: Key) -> LinkId {

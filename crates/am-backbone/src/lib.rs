@@ -539,7 +539,7 @@ impl Backbone {
     }
 
     /// Close every connection and the endpoint.
-    pub async fn close(self) {
+    pub async fn close(&self) {
         self.task.abort();
         self.ep.close().await;
     }

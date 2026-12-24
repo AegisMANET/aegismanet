@@ -579,3 +579,57 @@ async fn inputs_never_show_the_forwarder_older_links() {
     assert_eq!(missing.load(std::sync::atomic::Ordering::Relaxed), 0);
     n.shutdown();
 }
+
+/// A driver that takes a while to clean up, from a task it handed its context to.
+struct SlowToStop(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl am_host::driver::Driver for SlowToStop {
+    fn start(
+        self: Box<Self>,
+        ctx: am_host::driver::DriverContext,
+    ) -> Result<(), am_host::HostError> {
+        let inner = ctx.clone();
+        tokio::spawn(async move {
+            inner.cancel.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn drivers_stopped_waits_for_cleanup() {
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut reg = Registry::with_builtins();
+    let d = done.clone();
+    reg.add_driver(
+        "slow",
+        am_host::InterfaceKind::Other,
+        "slow to stop",
+        std::sync::Arc::new(move |_: &toml::Table| {
+            Ok(Box::new(SlowToStop(d.clone())) as Box<dyn am_host::Driver>)
+        }),
+    );
+    let mut cfg = NodeConfig::default();
+    cfg.node.state_dir = temp_dir();
+    for name in ["one", "two"] {
+        cfg.drivers.push(DriverConfig {
+            name: name.into(),
+            kind: "slow".into(),
+            enabled: true,
+            config: toml::Table::new(),
+        });
+    }
+    let n = Node::start(cfg, reg, None).await.unwrap();
+    // Not while the node runs, even with no driver left to wait for.
+    let early = tokio::time::timeout(Duration::from_millis(50), n.drivers_stopped()).await;
+    assert!(early.is_err());
+    // One removed just before the shutdown is still cleaning up, and counts.
+    n.remove_driver("one").unwrap();
+    n.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), n.drivers_stopped())
+        .await
+        .expect("drivers finish");
+    assert_eq!(done.load(std::sync::atomic::Ordering::SeqCst), 2);
+}

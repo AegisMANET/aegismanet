@@ -6,6 +6,10 @@
 //! hands over with each link, and stops when its cancellation token fires. One driver
 //! instance may bring up many links (for example one per LAN peer).
 //!
+//! When the node shuts down it waits a moment for its drivers to finish. A driver counts
+//! as running while any clone of its [`DriverContext`] exists, so the task that cleans up
+//! must keep the context until it is done.
+//!
 //! Drivers are created from configuration by name through the [`crate::Registry`], so
 //! a build lists exactly which drivers it contains and the operator chooses which run.
 //! Hardware that needs GPL or LGPL software (Direwolf, Hamlib) is reached out of process
@@ -16,6 +20,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::caps::{InterfaceKind, LinkCapabilities};
 use crate::error::HostError;
@@ -404,6 +409,16 @@ pub struct DriverContext {
     /// 75, see [`crate::station_id`]) and keep transmissions inside the frequency ranges
     /// for attended or unattended operation (issue 73).
     pub operator: tokio::sync::watch::Receiver<OperatorOnAir>,
+    /// Held, never read: [`crate::Node::drivers_stopped`] waits until every clone is
+    /// dropped.
+    pub running: TaskTrackerToken,
+}
+
+/// Does nothing, but keeps a context whole. Without it, an `async move` block that uses
+/// only `ctx.cancel` and `ctx.sink` captures just those, `running` is dropped at once, and
+/// the driver counts as finished while it runs.
+impl Drop for DriverContext {
+    fn drop(&mut self) {}
 }
 
 /// What drivers need to know about the operator.

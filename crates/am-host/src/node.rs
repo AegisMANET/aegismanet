@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::auth::{Authenticator, Principal};
 use crate::config::{ComponentRef, DriverConfig, NodeConfig};
@@ -242,6 +243,8 @@ struct Inner {
     link_tx: mpsc::Sender<LinkEvent>,
     bus: broadcast::Sender<NodeEvent>,
     cancel: CancellationToken,
+    /// Counts drivers that have not finished, stopped ones still cleaning up included.
+    running: TaskTracker,
 }
 
 /// A link whose oldest queued unit has waited this long is reported backed up.
@@ -492,6 +495,7 @@ impl Node {
                 link_tx,
                 bus,
                 cancel: CancellationToken::new(),
+                running: TaskTracker::new(),
             }),
         };
         node.spawn_loops(link_rx);
@@ -527,9 +531,19 @@ impl Node {
         });
     }
 
-    /// Stop drivers and background tasks.
+    /// Tell drivers and background tasks to stop. Returns at once; wait for
+    /// [`Node::drivers_stopped`] before ending the process.
     pub fn shutdown(&self) {
         self.inner.cancel.cancel();
+        self.inner.running.close();
+    }
+
+    /// Resolves when the node has been shut down and every driver has finished cleaning
+    /// up: the backbone has said goodbye to other gateways and saved its address book,
+    /// an ad-hoc Wi-Fi network has been left. A driver can take a while (a radio that
+    /// does not answer), so callers should give up after a time.
+    pub async fn drivers_stopped(&self) {
+        self.inner.running.wait().await;
     }
 
     /// Resolves when the node has been shut down.
@@ -2891,6 +2905,7 @@ impl Node {
                             .to_config()
                             .unwrap_or_default(),
                         operator: self.inner.operator_call.subscribe(),
+                        running: self.inner.running.token(),
                     };
                     inst.status = match driver.start(ctx) {
                         Ok(()) => {
