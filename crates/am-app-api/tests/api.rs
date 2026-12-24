@@ -1315,5 +1315,57 @@ async fn frequencies_and_unattended_choice() {
         (&v["unattended"], &v["attended"]),
         (&"full".into(), &false.into())
     );
+
+    let path = "/api/v1/operator/third-party";
+    assert_eq!(v["third_party"], "emergency", "the default");
+    assert_eq!(put(path, &t.user, r#"{"carry":"always"}"#).await, 403);
+    assert_eq!(put(path, &t.admin, r#"{"carry":"always"}"#).await, 200);
+    assert_ne!(put(path, &t.admin, r#"{"carry":"maybe"}"#).await, 200);
+    let r = req(p, "GET", "/api/v1/operator", &h, Some(&t.user), None).await;
+    assert_eq!(json_body(&r.1)["third_party"], "always");
+    t.node.shutdown();
+}
+
+/// A person declares their own callsign, and only that labels what they write.
+#[tokio::test]
+async fn a_callsign_labels_the_persons_messages() {
+    let t = start().await;
+    let p = t.port;
+    let h = format!("127.0.0.1:{p}");
+    let call = |method: &'static str, path: &'static str, token: &str, body: &'static str| {
+        let (h, token) = (h.clone(), token.to_string());
+        async move {
+            let r = req(p, method, path, &h, Some(&token), Some(body)).await;
+            (r.0, json_body(&r.1))
+        }
+    };
+    // A label in the request is not taken over.
+    let chat = r#"{"class":"chat","destination":{"kind":"channel","name":"x"},"body":"hi","label":"amateur"}"#;
+    let me = "/api/v1/persons/me/callsign";
+    let (code, m) = call("POST", "/api/v1/messages", &t.user, chat).await;
+    assert_eq!(code, 200, "{m}");
+    assert!(m.get("label").is_none(), "{m}");
+    assert_ne!(
+        call("PUT", me, &t.user, r#"{"callsign":"no"}"#).await.0,
+        200
+    );
+    let (code, v) = call("PUT", me, &t.user, r#"{"callsign":" n0call "}"#).await;
+    assert_eq!((code, &v["callsign"]), (200, &"N0CALL".into()));
+    let (_, m) = call("POST", "/api/v1/messages", &t.user, chat).await;
+    assert_eq!(m["label"], "amateur");
+    let (_, m) = call("POST", "/api/v1/messages", &t.admin, chat).await;
+    assert!(
+        m.get("label").is_none(),
+        "one person's callsign is theirs alone"
+    );
+    assert_eq!(call("PUT", me, &t.user, r#"{"callsign":""}"#).await.0, 200);
+    let (_, m) = call("POST", "/api/v1/messages", &t.user, chat).await;
+    assert!(m.get("label").is_none(), "{m}");
+
+    // Turning amateur mode on declares the licence of the person who does it.
+    let on = r#"{"callsign":"N0CALL","declaration":true}"#;
+    assert_eq!(call("PUT", "/api/v1/amateur", &t.admin, on).await.0, 200);
+    let (_, m) = call("POST", "/api/v1/messages", &t.admin, chat).await;
+    assert_eq!(m["label"], "amateur");
     t.node.shutdown();
 }

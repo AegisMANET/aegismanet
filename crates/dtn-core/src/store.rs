@@ -276,6 +276,7 @@ mod tests {
             hop_limit: 0,
             region: None,
             backboned: false,
+            label: Default::default(),
             auth: crate::bundle::Auth::Signed,
         }
     }

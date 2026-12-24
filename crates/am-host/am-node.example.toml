@@ -21,6 +21,10 @@ attended = false
 # Policy page.
 # unattended = "off"
 # unattended_links = { "tnc" = "respond-only" }   # per link or driver instance
+# Whether amateur links carry messages for people without a licence: "emergency" (only
+# emergency traffic, and everything while this node is in emergency mode), "always" or
+# "never". Also on the Radio Policy page.
+# third_party = "emergency"
 
 [api]
 listen = "127.0.0.1:8470"   # REST API and the management web UI at http://127.0.0.1:8470/

@@ -13,7 +13,7 @@
 //! preferences ([`crate::profile::RoutingMatrix`]) so that no routing configuration
 //! can widen it.
 
-use am_types::{CarrierClass, MeshMode, MessageClass, Protection};
+use am_types::{CarrierClass, MeshMode, MessageClass, OriginLabel, Protection, ThirdPartyTraffic};
 
 /// What the law permits on one carrier class in one mesh mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +109,10 @@ pub struct RegProfile {
     pub bridge: bool,
     /// Current mesh mode at this node.
     pub mode: MeshMode,
+    /// Whether this node's amateur links carry messages for people without a licence.
+    /// Local: not in a hello, and only the sender's own choice is applied.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub third_party: ThirdPartyTraffic,
 }
 
 /// What the link layer reports about a link: carrier, rate, and the regional duty cycle
@@ -219,6 +223,9 @@ pub enum Refusal {
     NeedsBridge,
     /// Public broadcast class on a link that forbids broadcasting.
     BroadcastForbidden,
+    /// Written by someone without a licence, on an amateur link whose operator does not
+    /// carry such messages now.
+    ThirdParty,
 }
 
 /// Outcome of the admission check.
@@ -249,6 +256,16 @@ pub fn admit(bundle: &BundleMeta, env: &Envelope, local: &RegProfile) -> Admissi
     }
     if matches!(bundle.class, MessageClass::Bulletin) && !env.allows_public_broadcast {
         return Admission::Refused(Refusal::BroadcastForbidden);
+    }
+    if matches!(env.carrier, CarrierClass::Amateur) {
+        let label = match bundle.label {
+            OriginLabel::Unlabelled if bundle.class.is_emergency() => OriginLabel::Emergency,
+            l => l,
+        };
+        let emergency = matches!(local.mode, MeshMode::Emergency);
+        if !local.third_party.carries(label, emergency) {
+            return Admission::Refused(Refusal::ThirdParty);
+        }
     }
     match (bundle.protection, env.allows_encrypted) {
         (Protection::SignedOnly, _) | (_, true) => Admission::Allowed,
@@ -283,6 +300,7 @@ mod tests {
             region: None,
             backboned: false,
             auth: crate::bundle::Auth::Signed,
+            label: OriginLabel::Amateur,
         }
     }
 
@@ -296,6 +314,7 @@ mod tests {
         amateur_licensed: true,
         bridge: false,
         mode: MeshMode::Normal,
+        third_party: ThirdPartyTraffic::Emergency,
     };
 
     #[test]
@@ -352,6 +371,51 @@ mod tests {
         };
         let env = envelope(&HAM, &emerg, &LICENSED);
         assert!(admit(&b, &env, &emerg).is_allowed());
+    }
+
+    #[test]
+    fn amateur_links_carry_other_peoples_messages_as_the_operator_chose() {
+        let with = |label, class| BundleMeta {
+            label,
+            ..bundle(Protection::SignedOnly, class)
+        };
+        let chat = with(OriginLabel::Unlabelled, MessageClass::Chat);
+        let refused = Admission::Refused(Refusal::ThirdParty);
+        let sent = |b: &BundleMeta, by: RegProfile| admit(b, &envelope(&HAM, &by, &LICENSED), &by);
+        // The default: nothing for others on an ordinary day, except emergency traffic.
+        assert_eq!(sent(&chat, LICENSED), refused);
+        for b in [
+            with(OriginLabel::Amateur, MessageClass::Chat),
+            with(OriginLabel::Service, MessageClass::Reunification),
+            with(OriginLabel::Emergency, MessageClass::Chat),
+            with(OriginLabel::Unlabelled, MessageClass::Sos),
+            with(OriginLabel::Unlabelled, MessageClass::Triage),
+        ] {
+            assert_eq!(sent(&b, LICENSED), Admission::Allowed, "{b:?}");
+        }
+        // This node's own emergency opens its links, whatever the label.
+        let emergency = RegProfile {
+            mode: MeshMode::Emergency,
+            ..LICENSED
+        };
+        assert_eq!(sent(&chat, emergency), Admission::Allowed);
+        let always = RegProfile {
+            third_party: ThirdPartyTraffic::Always,
+            ..LICENSED
+        };
+        assert_eq!(sent(&chat, always), Admission::Allowed);
+        let never = RegProfile {
+            third_party: ThirdPartyTraffic::Never,
+            ..emergency
+        };
+        let sos = with(OriginLabel::Unlabelled, MessageClass::Sos);
+        assert_eq!(sent(&sos, never), refused);
+        // Other carriers take everything.
+        let lf = LinkProfile {
+            carrier: CarrierClass::LicenceFree,
+            ..HAM
+        };
+        assert!(admit(&chat, &envelope(&lf, &never, &never), &never).is_allowed());
     }
 
     #[test]

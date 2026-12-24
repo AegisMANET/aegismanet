@@ -53,6 +53,7 @@ class MainActivity : Activity() {
             prefs.getString("display-name", null),
             false,
         )
+        client.setCallsign(prefs.getString("callsign", null))
         buildUi()
         link = LeafLink(
             this, client,
@@ -168,6 +169,19 @@ class MainActivity : Activity() {
                 } catch (e: Exception) {
                     person.text = e.toString()
                 }
+            }
+        }.also { col.addView(it) }
+
+        val call = EditText(this).apply {
+            hint = "Amateur callsign, only if you hold a licence"
+            setText(prefs.getString("callsign", ""))
+        }.also { col.addView(it) }
+        Button(this).apply {
+            text = "Save callsign"
+            setOnClickListener {
+                val c = call.text.toString().trim()
+                prefs.edit().putString("callsign", c).apply()
+                client.setCallsign(c)
             }
         }.also { col.addView(it) }
 

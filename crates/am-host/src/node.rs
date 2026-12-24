@@ -223,6 +223,7 @@ struct Inner {
     persons: Arc<PersonSessions>,
     vault: Arc<crate::vault::Vault>,
     admins: Arc<crate::admins::Admins>,
+    callsigns: crate::callsigns::Callsigns,
     directory: Arc<crate::directory::PersonDirectory>,
     /// Lookups sent to the gateways: query id to (query, when, unix ms).
     asked: Mutex<HashMap<[u8; 8], (String, u64)>>,
@@ -404,6 +405,7 @@ fn operator_on_air(cfg: &NodeConfig, profile: &ModeProfile) -> crate::driver::Op
             .then(|| cfg.operator.callsign.clone())
             .flatten(),
         attended: cfg.operator.attended,
+        emergency: profile.mesh_mode == MeshMode::Emergency,
         ranges: Arc::new(allowed_ranges(cfg, profile)),
     }
 }
@@ -451,6 +453,7 @@ impl Node {
         let persons = Arc::new(PersonSessions::new());
         let vault = Arc::new(crate::vault::Vault::open(&state_dir)?);
         let admins = Arc::new(crate::admins::Admins::load(&state_dir)?);
+        let callsigns = crate::callsigns::Callsigns::load(&state_dir)?;
         let directory = Arc::new(crate::directory::PersonDirectory::load(&state_dir)?);
         directory.set_self(node_key.public());
         let auth: Arc<dyn Authenticator> = Arc::new(PersonAuth::new(persons.clone()));
@@ -483,6 +486,7 @@ impl Node {
                 persons,
                 vault,
                 admins,
+                callsigns,
                 directory,
                 asked: Mutex::new(HashMap::new()),
                 joiner: Mutex::new(crate::dirmsg::Joiner::default()),
@@ -780,6 +784,7 @@ impl Node {
         let kept = self.inner.vault.forget(identity_id)?;
         let listed = self.inner.directory.remove(identity_id);
         self.inner.admins.set(identity_id, false)?;
+        self.inner.callsigns.set(identity_id, None)?;
         self.inner.persons.sign_out_person(identity_id);
         Ok(kept || listed)
     }
@@ -979,6 +984,42 @@ impl Node {
         self.set_listed(person, listed);
         self.register_session(token, person, false);
         Ok(())
+    }
+
+    /// The callsign a person declared on their profile here, if any.
+    #[must_use]
+    pub fn person_callsign(&self, identity_id: &str) -> Option<String> {
+        self.inner.callsigns.get(identity_id)
+    }
+
+    /// A person declares their amateur callsign, or with `None` takes it back. Messages
+    /// they write here from now on are labelled as an amateur's. Returns it as stored.
+    ///
+    /// # Errors
+    /// Not a callsign, or it cannot be saved.
+    pub fn set_person_callsign(
+        &self,
+        identity_id: &str,
+        callsign: Option<&str>,
+    ) -> Result<Option<String>, HostError> {
+        self.inner.callsigns.set(identity_id, callsign)
+    }
+
+    /// The label for a message `by` writes here now (see [`crate::message::OriginLabel`]).
+    /// A callsign goes first: such a message may go wherever emergency traffic may.
+    fn label_for(&self, by: &Principal) -> crate::message::OriginLabel {
+        use crate::message::OriginLabel;
+        if by
+            .person
+            .as_ref()
+            .is_some_and(|p| self.inner.callsigns.get(&p.identity_id).is_some())
+        {
+            OriginLabel::Amateur
+        } else if self.active_profile().mesh_mode == MeshMode::Emergency {
+            OriginLabel::Emergency
+        } else {
+            OriginLabel::Unlabelled
+        }
     }
 
     /// Whether the operator designated this node a gateway.
@@ -1619,6 +1660,7 @@ impl Node {
             source_node: self.inner.node_id.clone(),
             owner: Some(by.name.clone()),
             sender_name,
+            label: self.label_for(by),
             message,
             created_ms: now,
             updated_ms: now,
@@ -1674,6 +1716,7 @@ impl Node {
             attended: cfg.operator.attended,
             licence_declared: cfg.operator.licensed(),
             unattended: cfg.operator.unattended_for(id),
+            third_party: cfg.operator.third_party,
         };
         let policy = self.inner.policy.read().expect("lock").clone();
         let mut env = policy.envelope(&ctx, caps);
@@ -1934,12 +1977,16 @@ impl Node {
         let mut fwd = self.inner.forwarder.lock().expect("lock");
         let links = self.links();
         let profile = self.active_profile();
-        let node_name = self.inner.cfg.read().expect("lock").node.name.clone();
+        let (node_name, third_party) = {
+            let cfg = self.inner.cfg.read().expect("lock");
+            (cfg.node.name.clone(), cfg.operator.third_party)
+        };
         let ctx = ForwarderCtx {
             local_node: &self.inner.node_id,
             node_name: &node_name,
             links: &links,
             profile: &profile,
+            third_party,
             now_ms: util::now_ms(),
             gateway: &self.inner.gateway,
         };
@@ -2514,6 +2561,15 @@ impl Node {
         self.recompute_envelopes();
         self.emit(NodeEvent::Config);
         Ok(())
+    }
+
+    /// Choose whether amateur links carry messages for people without a licence. Messages
+    /// that may not use them now stay held for another link; envelopes are recomputed.
+    pub fn set_third_party(&self, choice: am_types::ThirdPartyTraffic) {
+        self.inner.cfg.write().expect("lock").operator.third_party = choice;
+        tracing::info!(?choice, "third-party traffic on amateur links changed");
+        self.recompute_envelopes();
+        self.emit(NodeEvent::Config);
     }
 
     /// Choose the region, which decides the plan rows that start switched on in every

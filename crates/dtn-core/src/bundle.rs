@@ -4,7 +4,7 @@
 //! on the reference node, nowhere at all in the simulator) and the engine decides what
 //! moves where.
 
-use am_types::{MessageClass, NodeId, Priority, Protection, Timestamp};
+use am_types::{MessageClass, NodeId, OriginLabel, Priority, Protection, Timestamp};
 
 /// Globally unique bundle identity: the originating node and its sequence number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -127,6 +127,10 @@ pub struct BundleMeta {
     pub region: Option<u64>,
     /// The bundle has crossed the internet backbone once; it never enters it again.
     pub backboned: bool,
+    /// The originator's signed label, which decides whether an amateur link may carry
+    /// the bundle (see [`crate::law::admit`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub label: OriginLabel,
 }
 
 impl BundleMeta {

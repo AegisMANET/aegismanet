@@ -398,6 +398,8 @@ impl<P: ForwardingPolicy> World<P> {
                 amateur_licensed: setup.chance(sc.amateur_fraction),
                 bridge: setup.chance(sc.bridge_fraction),
                 mode: sc.mesh_mode,
+                // Scenarios measure routing over amateur links open to all senders.
+                third_party: am_types::ThirdPartyTraffic::Always,
             };
             mobile.push(!setup.chance(sc.mobility.static_fraction));
             fitted.push(
@@ -447,6 +449,8 @@ impl<P: ForwardingPolicy> World<P> {
                     amateur_licensed: false,
                     bridge: false,
                     mode: sc.mesh_mode,
+                    // Scenarios measure routing over amateur links open to all senders.
+                    third_party: am_types::ThirdPartyTraffic::Always,
                 };
                 mobile.push(!setup_h.chance(sc.mobility.static_fraction));
                 ios.push(setup_h.chance(hc.ios_fraction));
@@ -2122,6 +2126,7 @@ impl<P: ForwardingPolicy> World<P> {
         }
         let region = self.hint(addr);
         let opts = Originate {
+            label: am_types::OriginLabel::Unlabelled,
             hop_limit: tc.hop_limit,
             copies: tc.copies,
             region,
@@ -2318,12 +2323,14 @@ impl<P: ForwardingPolicy> World<P> {
                     auth,
                     region: None,
                     backboned: false,
+                    label: am_types::OriginLabel::Unlabelled,
                 }),
             hops: 0,
             hop_limit: 0,
             auth,
             region: None,
             backboned: false,
+            label: am_types::OriginLabel::Unlabelled,
         };
         if self.engines[n as usize].inject(meta, t).is_ok() {
             self.msg_index.insert(meta.id, self.msgs.len());
@@ -2668,6 +2675,7 @@ impl<P: ForwardingPolicy> World<P> {
             let opts = Originate {
                 hop_limit: 0,
                 copies: None,
+                label: am_types::OriginLabel::Unlabelled,
                 region: self.hint(addr),
             };
             let r = self.engines[node as usize].originate_with(
@@ -2716,6 +2724,7 @@ impl<P: ForwardingPolicy> World<P> {
         let opts = Originate {
             hop_limit: 0,
             copies: None,
+            label: am_types::OriginLabel::Unlabelled,
             region: self.hint(to),
         };
         match self.engines[node as usize].originate_with(

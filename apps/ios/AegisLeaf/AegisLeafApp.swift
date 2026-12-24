@@ -22,6 +22,7 @@ final class Model: ObservableObject {
         let seed = try! Keys.nodeSeed()
         client = try! LeafClient(nodeSeed: seed, firstSeq: seq,
                                  senderName: d.string(forKey: "display-name"), coded: false)
+        client.setCallsign(callsign: d.string(forKey: "callsign"))
         link = LeafLink(
             client: client,
             onStep: { [weak self] s in Task { @MainActor in self?.apply(s) } },
@@ -51,6 +52,12 @@ final class Model: ObservableObject {
         } catch {
             self.error = "\(error)"
         }
+    }
+
+    /// Labels this person's messages as an amateur's; blank takes it back.
+    func setCallsign(_ call: String) {
+        UserDefaults.standard.set(call, forKey: "callsign")
+        client.setCallsign(callsign: call)
     }
 
     func createPerson(displayName: String) {
@@ -88,6 +95,7 @@ struct ContentView: View {
     @State private var kind = 0
     @State private var cls = LeafClass.chat
     @State private var name = ""
+    @AppStorage("callsign") private var callsign = ""
 
     var body: some View {
         NavigationStack {
@@ -114,6 +122,14 @@ struct ContentView: View {
                         Button("Create identity") { m.createPerson(displayName: name) }
                             .disabled(name.isEmpty)
                     }
+                }
+                Section("Amateur radio") {
+                    TextField("Callsign", text: $callsign)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .onChange(of: callsign) { c in m.setCallsign(c) }
+                    Text("Only if you hold an amateur licence. Amateur links can then carry your messages on any day.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Send") {
                     Picker("Class", selection: $cls) {

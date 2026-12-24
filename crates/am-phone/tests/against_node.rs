@@ -34,6 +34,7 @@ impl Driver for FakeBle {
         let (mut writes, notify) = self.0.lock().unwrap().take().expect("one phone link");
         tokio::spawn(async move {
             let mut leaves = LeafLinks::new(ctx.node_id, am_leaf::Phy::Le1M);
+            leaves.set_emergency(ctx.operator.borrow().emergency);
             let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
             let mut link = None;
             ctx.sink.status(DriverState::Running, "fake BLE").await;
@@ -97,7 +98,12 @@ fn temp_dir() -> PathBuf {
 }
 
 async fn node(medium: &str, phone: Option<Air>) -> Node {
+    node_in("unlicensed", medium, phone).await
+}
+
+async fn node_in(profile: &str, medium: &str, phone: Option<Air>) -> Node {
     let mut cfg = NodeConfig::default();
+    cfg.mode.profile = profile.into();
     cfg.node.state_dir = temp_dir();
     cfg.components.forwarder = ComponentRef {
         kind: "dtn".into(),
@@ -503,4 +509,38 @@ async fn a_message_for_the_phone_reaches_it_through_the_node_it_is_on() {
 
     near.shutdown();
     far.shutdown();
+}
+
+/// A phone signs its own messages, so it labels them itself: with the person's callsign, or
+/// as emergency traffic when the node it meets is in emergency mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_labels_its_messages_for_amateur_links() {
+    use am_host::message::OriginLabel;
+    for (callsign, emergency, want) in [
+        (None, false, OriginLabel::Unlabelled),
+        (None, true, OriginLabel::Emergency),
+        (Some("N0CALL"), true, OriginLabel::Amateur),
+    ] {
+        let (p, air) = phone();
+        let profile = if emergency { "emergency" } else { "unlicensed" };
+        let near = node_in(profile, "phone-label", Some(air)).await;
+        p.client.set_callsign(callsign.map(Into::into));
+        // Written before the phone knows the node, so labelled again when it meets it.
+        let s = p
+            .client
+            .send_text(
+                LeafClass::Chat,
+                LeafDestination::Node {
+                    id: near.node_id().into(),
+                },
+                "hi".into(),
+                now_ms(),
+            )
+            .unwrap();
+        p.apply(s);
+        p.apply(p.client.connected(ATT_MTU));
+        let got = until("delivery", || inbox(&near).into_iter().next()).await;
+        assert_eq!(got.label, want);
+        near.shutdown();
+    }
 }

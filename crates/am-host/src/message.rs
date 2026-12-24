@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-pub use am_types::Priority;
+pub use am_types::{OriginLabel, Priority};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::Principal;
@@ -105,6 +105,12 @@ impl MessageClass {
     #[must_use]
     pub const fn needs_credential(self) -> bool {
         matches!(self, Self::SosAck | Self::ResponderOps | Self::Bulletin)
+    }
+
+    /// Emergency traffic by its nature (see [`am_types::MessageClass::is_emergency`]).
+    #[must_use]
+    pub const fn is_emergency(self) -> bool {
+        matches!(self, Self::Sos | Self::SosAck | Self::Triage)
     }
 
     /// The class name as used in addresses, headers and JSON.
@@ -451,12 +457,36 @@ pub struct MessageRecord {
     pub sender_name: Option<String>,
     /// The normalised submission.
     pub message: Submission,
+    /// The originator's label for amateur links: set by the node where the message was
+    /// written, and signed with it. Never taken from the application.
+    #[serde(default, skip_serializing_if = "is_unlabelled")]
+    pub label: OriginLabel,
     /// Creation time, ms since the Unix epoch.
     pub created_ms: u64,
     /// Last state change.
     pub updated_ms: u64,
     /// Lifecycle state.
     pub state: Lifecycle,
+}
+
+/// Nothing to store or send for this label.
+#[must_use]
+pub fn is_unlabelled(l: &OriginLabel) -> bool {
+    *l == OriginLabel::Unlabelled
+}
+
+/// What a message counts as on an amateur link: its label, or without one what its
+/// (signed) type says by itself. Directory records are the mesh's own, and distress calls
+/// and casualty records are emergency traffic, also from nodes that send no labels.
+#[must_use]
+pub fn effective_label(label: OriginLabel, m: &Submission) -> OriginLabel {
+    match label {
+        OriginLabel::Unlabelled if m.content_type == crate::dirmsg::CONTENT_TYPE => {
+            OriginLabel::Service
+        }
+        OriginLabel::Unlabelled if m.class.is_emergency() => OriginLabel::Emergency,
+        l => l,
+    }
 }
 
 impl MessageRecord {

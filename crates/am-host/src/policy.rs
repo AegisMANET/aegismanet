@@ -11,6 +11,7 @@
 //! whatever the forwarder asked for. Policies are pluggable so a region, a deployment or
 //! an experiment can bring its own; none of them can be bypassed by a driver.
 
+use am_types::ThirdPartyTraffic;
 use serde::{Deserialize, Serialize};
 
 use crate::caps::{CarrierClass, Certification, LinkCapabilities};
@@ -28,6 +29,11 @@ pub struct Envelope {
     pub allows_encrypted: bool,
     /// Public broadcasts (bulletins) may leave on it.
     pub allows_public_broadcast: bool,
+    /// Which messages of people without a licence may leave on it. `always` on links that
+    /// are not amateur; the operator's choice, with this node's emergency mode taken into
+    /// account, on those that are.
+    #[serde(default)]
+    pub third_party: ThirdPartyTraffic,
     /// Every transmission must identify the station.
     pub station_id_required: bool,
     /// Unattended operation, and the link runs respond-only (issue 73): nothing to
@@ -53,6 +59,8 @@ pub struct PolicyContext<'a> {
     pub licence_declared: bool,
     /// What this link does in unattended operation (issue 73).
     pub unattended: crate::config::UnattendedMode,
+    /// Whether amateur links carry messages for people without a licence.
+    pub third_party: ThirdPartyTraffic,
     /// The frequency ranges in use in the active profile.
     pub ranges: &'a crate::frequencies::AllowedRanges,
 }
@@ -80,6 +88,10 @@ pub trait PolicyProvider: Send + Sync {
             && !env.allows_public_broadcast
         {
             return Err("public broadcasts are not allowed on this link".into());
+        }
+        let label = crate::message::effective_label(msg.label, &msg.message);
+        if !env.third_party.carries(label, false) {
+            return Err("this amateur link does not carry messages for people without a licence (Radio > Radio Policy)".into());
         }
         Ok(())
     }
@@ -177,6 +189,16 @@ impl PolicyProvider for BaselinePolicy {
             may_receive: caps.direction.can_rx(),
             allows_encrypted,
             allows_public_broadcast: rule.allows_public_broadcast,
+            third_party: match ctx.third_party {
+                _ if !amateur => ThirdPartyTraffic::Always,
+                // This node's own emergency opens its links to everyone's messages.
+                ThirdPartyTraffic::Emergency
+                    if ctx.profile.mesh_mode == crate::profile::MeshMode::Emergency =>
+                {
+                    ThirdPartyTraffic::Always
+                }
+                chosen => chosen,
+            },
             station_id_required: amateur,
             respond_only: respond_only && tx,
             // The tighter of the profile's rule and what the link reports for its band.
@@ -245,6 +267,7 @@ mod tests {
             callsign: call,
             attended: true,
             licence_declared: build,
+            third_party: ThirdPartyTraffic::Emergency,
             unattended: crate::config::UnattendedMode::Off,
         }
     }
@@ -308,6 +331,59 @@ mod tests {
             high_hz: 148_000_000,
         }];
         assert!(p.envelope(&x, &own).may_transmit);
+    }
+
+    #[test]
+    fn other_peoples_messages_follow_the_operators_choice() {
+        use crate::message::{Destination, MessageClass, MessageId, OriginLabel, Submission};
+        let set = ProfileSet::builtin();
+        let msg = |label, class| MessageRecord {
+            id: MessageId([0; 16]),
+            seq: 0,
+            flow: crate::message::Flow::Outbound,
+            source_node: String::new(),
+            owner: None,
+            sender_name: None,
+            message: Submission {
+                class,
+                priority: None,
+                destination: Destination::Neighbourhood { hops: 1 },
+                lifetime_s: None,
+                protection: Protection::Signed,
+                content_type: "text/plain".into(),
+                body: "hi".into(),
+                region: None,
+            },
+            label,
+            created_ms: 0,
+            updated_ms: 0,
+            state: crate::message::Lifecycle::Queued,
+        };
+        let chat = msg(OriginLabel::Unlabelled, MessageClass::Chat);
+        let sos = msg(OriginLabel::Unlabelled, MessageClass::Sos);
+        let ham = msg(OriginLabel::Amateur, MessageClass::Chat);
+        let mut directory = chat.clone();
+        directory.message.content_type = crate::dirmsg::CONTENT_TYPE.into();
+        let p = BaselinePolicy;
+        let sent = |profile, choice, m: &MessageRecord| {
+            let mut c = ctx(set.get(profile).unwrap(), Some("N0CALL"), true);
+            c.third_party = choice;
+            p.admit(&p.envelope(&c, &handheld()), m).is_ok()
+        };
+        use ThirdPartyTraffic as T;
+        assert!(!sent("licensed", T::Emergency, &chat));
+        assert!(sent("licensed", T::Emergency, &sos));
+        assert!(sent("licensed-emergency", T::Emergency, &chat));
+        assert!(sent("licensed", T::Always, &chat));
+        assert!(!sent("licensed-emergency", T::Never, &sos));
+        for m in [&ham, &directory] {
+            assert!(sent("licensed", T::Never, m));
+        }
+        let lan = p.envelope(
+            &ctx(set.get("licensed").unwrap(), None, false),
+            &LinkCapabilities::ip_lan(InterfaceKind::Ethernet),
+        );
+        assert!(p.admit(&lan, &chat).is_ok());
     }
 
     #[test]
