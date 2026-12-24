@@ -19,6 +19,8 @@ async fn node_with(port: u16, profile: &str, callsign: Option<&str>, extra: &str
         "am-kiss-{}",
         am_host::util::hex(&am_host::util::random_bytes::<8>())
     ));
+    // These tests are about callsigns and frequencies, not about who wrote the message.
+    cfg.operator.third_party = am_host::config::ThirdPartyTraffic::Always;
     cfg.components.store = ComponentRef {
         kind: "memory".into(),
         config: toml::Table::new(),

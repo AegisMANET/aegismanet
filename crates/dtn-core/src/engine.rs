@@ -13,7 +13,9 @@
 //! No allocation, clock or radio is involved, so the simulator and the firmware run the
 //! same code.
 
-use am_types::{CarrierClass, MeshMode, MessageClass, NodeId, Priority, Protection, Timestamp};
+use am_types::{
+    CarrierClass, MeshMode, MessageClass, NodeId, OriginLabel, Priority, Protection, Timestamp,
+};
 use heapless::Vec;
 
 use crate::bloom::Summary;
@@ -112,6 +114,8 @@ pub struct Originate {
     pub copies: Option<u16>,
     /// Region hint for the destination (see [`BundleMeta::region`]).
     pub region: Option<u64>,
+    /// The originator's label (see [`BundleMeta::label`]).
+    pub label: OriginLabel,
 }
 
 /// What happened to a received bundle.
@@ -447,6 +451,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             hop_limit: opts.hop_limit,
             region: opts.region,
             backboned: false,
+            label: opts.label,
             auth: if self.credentialed {
                 Auth::Credentialed
             } else {
@@ -1789,6 +1794,7 @@ mod tests {
         chat_to_channel(
             &mut a,
             Originate {
+                label: OriginLabel::Unlabelled,
                 hop_limit: 1,
                 copies: None,
                 region: None,

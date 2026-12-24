@@ -401,6 +401,7 @@ mod tests {
             auth: Auth::Signed,
             region,
             backboned: false,
+            label: Default::default(),
         }
     }
 

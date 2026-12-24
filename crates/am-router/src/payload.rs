@@ -16,6 +16,7 @@
 //! | 6 | requested lifetime, seconds; null for none | the bundle's lifetime |
 //! | 7 | destination region hint (H3 cell, hex), text | none |
 //! | 8 | `true`: end-to-end encrypted | signed only |
+//! | 9 | originator's label for amateur links: 1 written by a licensed amateur, 2 emergency traffic | neither |
 //!
 //! Destinations: `[0, id]` a node, `[1, hops]` the neighbourhood, `[2, cell]` an area,
 //! `[3, name]` a channel, `[4, role]` or `[4, role, cell]` a role.
@@ -23,10 +24,15 @@
 //! Content type codes (a public dictionary; new codes are only ever added): 0
 //! `text/plain; charset=utf-8`, 1 `text/plain`, 2 `text/vnd.aegis.form; charset=utf-8`.
 //!
+//! The label costs two bytes when there is one. A router from before it skips the key and
+//! relays the bundle with its signature intact, carrying it as it always did. A label code
+//! that a reader does not know counts as no label.
+//!
 //! A legacy bundle ([`Form::Legacy`]) carries the same message as JSON.
 
 use am_host::message::{
-    Destination, MessageClass as HostClass, MessageId, Protection as HostProtection, Submission,
+    Destination, MessageClass as HostClass, MessageId, OriginLabel, Protection as HostProtection,
+    Submission,
 };
 use am_types::Priority;
 use minicbor::data::Type;
@@ -41,6 +47,8 @@ pub(crate) struct Payload {
     #[serde(default)]
     pub sender_name: Option<String>,
     pub message: Submission,
+    #[serde(default, skip_serializing_if = "am_host::message::is_unlabelled")]
+    pub label: OriginLabel,
     pub created_ms: u64,
 }
 
@@ -61,6 +69,7 @@ const P_PRIORITY: u8 = 5;
 const P_LIFETIME: u8 = 6;
 const P_REGION: u8 = 7;
 const P_ENCRYPTED: u8 = 8;
+const P_LABEL: u8 = 9;
 
 /// Encode `p` as the payload of `w` (whose form, destination, tier and lifetime are
 /// set).
@@ -114,7 +123,8 @@ fn encode_cbor(p: &Payload, w: &WireBundle) -> Result<Vec<u8>, EncError> {
         + u64::from(priority.is_some())
         + u64::from(lifetime.is_some())
         + u64::from(m.region.is_some())
-        + u64::from(m.protection == HostProtection::Encrypted);
+        + u64::from(m.protection == HostProtection::Encrypted)
+        + u64::from(p.label.code().is_some());
     let mut e = minicbor::Encoder::new(Vec::with_capacity(m.body.len() + 32));
     e.map(fields)?;
     e.u8(P_MID)?.bytes(&p.mid.0)?;
@@ -178,6 +188,9 @@ fn encode_cbor(p: &Payload, w: &WireBundle) -> Result<Vec<u8>, EncError> {
     if m.protection == HostProtection::Encrypted {
         e.u8(P_ENCRYPTED)?.bool(true)?;
     }
+    if let Some(c) = p.label.code() {
+        e.u8(P_LABEL)?.u8(c)?;
+    }
     Ok(e.into_writer())
 }
 
@@ -198,6 +211,7 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
     let mut lifetime_s = lifetime_of(w);
     let mut region = None;
     let mut protection = HostProtection::Signed;
+    let mut label = OriginLabel::Unlabelled;
     for _ in 0..n {
         match d.u8()? {
             P_MID => mid = <[u8; 16]>::try_from(d.bytes()?).ok().map(MessageId),
@@ -239,6 +253,14 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
                     protection = HostProtection::Encrypted;
                 }
             }
+            P_LABEL => {
+                label = if d.datatype()? == Type::U8 {
+                    OriginLabel::from_code(d.u8()?)
+                } else {
+                    d.skip()?;
+                    OriginLabel::Unlabelled
+                };
+            }
             _ => d.skip()?,
         }
     }
@@ -267,6 +289,7 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
             body,
             region,
         },
+        label,
         created_ms: w.created_ms,
     }))
 }
@@ -364,6 +387,7 @@ mod tests {
                 body: "x".repeat(100),
                 region: None,
             },
+            label: OriginLabel::Unlabelled,
             created_ms: 1_765_000_000_000,
         }
     }
@@ -378,6 +402,25 @@ mod tests {
         // Map header; key and id (1 + 1 + 16); key and body (1 + 2 + 100); key and name
         // (1 + 1 + 3). As JSON it was about 330 bytes.
         assert_eq!(len, 1 + 18 + 103 + 5);
+    }
+
+    /// Pinned bytes: the label is key 9 and one byte, and nothing when there is none.
+    #[test]
+    fn a_label_costs_two_bytes_and_unknown_ones_count_as_none() {
+        let n = [0xab; 16];
+        let mut p = chat(Destination::Node { id: node_hex(&n) });
+        let plain = round_trip(&p, WireDst::Node(n));
+        for (label, code) in [(OriginLabel::Amateur, 1), (OriginLabel::Emergency, 2)] {
+            p.label = label;
+            assert_eq!(round_trip(&p, WireDst::Node(n)), plain + 2);
+            let mut w = bundle(WireDst::Node(n), Vec::new(), 7);
+            w.payload = encode(&p, &w);
+            assert_eq!(w.payload[0], 0xa4, "a map of four");
+            assert!(w.payload.ends_with(&[0x09, code]));
+            let last = w.payload.len() - 1;
+            w.payload[last] = 23;
+            assert_eq!(decode(&w).unwrap().label, OriginLabel::Unlabelled);
+        }
     }
 
     #[test]

@@ -205,6 +205,8 @@ pub struct Outgoing<'a> {
     pub now_ms: u64,
     /// Replication tokens for unicast and channel messages.
     pub copies: u16,
+    /// Label for amateur links: an amateur's message, or emergency traffic.
+    pub label: am_types::OriginLabel,
 }
 
 /// Why a message cannot be built.
@@ -277,7 +279,12 @@ pub fn bundle_frame(key: &NodeKey, to: [u8; 16], m: &Outgoing<'_>) -> Result<Vec
     };
     // CBOR into a Vec cannot fail.
     let _ = (|| -> Result<(), minicbor::encode::Error<core::convert::Infallible>> {
-        e.map(2 + u64::from(m.sender_name.is_some()) + u64::from(dest_field))?;
+        let label = m.label.code();
+        e.map(
+            2 + u64::from(m.sender_name.is_some())
+                + u64::from(dest_field)
+                + u64::from(label.is_some()),
+        )?;
         e.u8(0)?.bytes(&m.mid)?;
         e.u8(1)?.str(m.body)?;
         if let Some(n) = m.sender_name {
@@ -291,6 +298,9 @@ pub fn bundle_frame(key: &NodeKey, to: [u8; 16], m: &Outgoing<'_>) -> Result<Vec
             LeafDestination::Neighbourhood { .. } => {
                 e.u8(4)?.array(2)?.u8(1)?.u8(hop_limit)?;
             }
+        }
+        if let Some(c) = label {
+            e.u8(9)?.u8(c)?;
         }
         Ok(())
     })();
@@ -785,6 +795,7 @@ mod tests {
             sender_name: Some("Ana"),
             now_ms: 1_765_000_000_000,
             copies: 4,
+            label: am_types::OriginLabel::Unlabelled,
         };
         let mut f = bundle_frame(&key, EVERYONE, &m).unwrap();
         match parse(&f) {
@@ -828,6 +839,7 @@ mod tests {
                 sender_name: Some("Ana"),
                 now_ms: 1_765_000_000_123,
                 copies: 4,
+                label: am_types::OriginLabel::Unlabelled,
             };
             let f = bundle_frame(&key, EVERYONE, &m).unwrap();
             let Some(am_router::wire::Frame {
@@ -858,6 +870,7 @@ mod tests {
             sender_name: None,
             now_ms: 0,
             copies: 1,
+            label: am_types::OriginLabel::Unlabelled,
         };
         assert_eq!(
             bundle_frame(&key, EVERYONE, &m),

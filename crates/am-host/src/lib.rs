@@ -25,6 +25,7 @@
 pub mod admins;
 pub mod alerts;
 pub mod auth;
+pub mod callsigns;
 pub mod caps;
 pub mod config;
 pub mod directory;

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+pub use am_types::ThirdPartyTraffic;
 use serde::{Deserialize, Serialize};
 
 use crate::error::HostError;
@@ -232,6 +233,11 @@ pub struct OperatorSection {
     /// instance name (`tnc`), so VHF and HF links can differ.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unattended_links: BTreeMap<String, UnattendedMode>,
+    /// Whether amateur links carry messages for people without a licence: `emergency`
+    /// (default: only emergency traffic, and everything while this node is in emergency
+    /// mode), `always` or `never`. The sender's node labels each message.
+    #[serde(default)]
+    pub third_party: ThirdPartyTraffic,
 }
 
 /// What an amateur link does in unattended operation (issue 73).
@@ -257,6 +263,7 @@ impl Default for OperatorSection {
             obsolete_attended_for_s: serde::de::IgnoredAny,
             unattended: UnattendedMode::Off,
             unattended_links: BTreeMap::new(),
+            third_party: ThirdPartyTraffic::Emergency,
         }
     }
 }

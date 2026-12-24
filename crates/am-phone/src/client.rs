@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use am_crypto::NodeKey;
 use am_leaf::msg::{Phy, FLAG_CODED};
 use am_leaf::{Fragmenter, Hello, LeafEvent, LeafSession, Message, Reassembler};
+use am_types::OriginLabel;
 
 use crate::frame::{self, hex, Incoming, LeafClass, LeafDestination, Outgoing, RouterAck};
 use crate::PhoneError;
@@ -120,13 +121,28 @@ struct Link {
     node: [u8; 16],
 }
 
+/// An outbox entry with its frame.
+struct Pending {
+    entry: OutboxEntry,
+    /// The signed frame.
+    frame: Vec<u8>,
+    /// Its number on the current link, once submitted.
+    leaf_seq: Option<u32>,
+    /// Submitted at least once, on any link.
+    sent: bool,
+}
+
 struct Inner {
     key: NodeKey,
     sender_name: Option<String>,
+    /// The person declared an amateur callsign.
+    amateur: bool,
+    /// The node last connected to was in emergency mode.
+    emergency: bool,
     phy: Phy,
     coded: bool,
     next_seq: u32,
-    outbox: Vec<(OutboxEntry, Vec<u8>, Option<u32>)>,
+    outbox: Vec<Pending>,
     link: Option<Link>,
     /// Random per client; tells the node's router this leaf restarted.
     session: u32,
@@ -148,6 +164,52 @@ fn state_name(s: &OutboxState) -> OutboxState {
 }
 
 impl Inner {
+    fn label(&self) -> OriginLabel {
+        if self.amateur {
+            OriginLabel::Amateur
+        } else if self.emergency {
+            OriginLabel::Emergency
+        } else {
+            OriginLabel::Unlabelled
+        }
+    }
+
+    /// The signed frame for an outgoing message, labelled as things stand now.
+    fn build(&self, e: &OutboxEntry) -> Result<Vec<u8>, frame::BuildError> {
+        frame::bundle_frame(
+            &self.key,
+            frame::EVERYONE,
+            &Outgoing {
+                mid: frame::unhex(&e.mid).unwrap_or_default(),
+                seq: e.seq,
+                class: e.class,
+                destination: &e.destination,
+                body: &e.body,
+                sender_name: self.sender_name.as_deref(),
+                now_ms: e.created_ms,
+                copies: LEAF_COPIES,
+                label: self.label(),
+            },
+        )
+    }
+
+    /// Learn whether the node just met is in emergency mode, and relabel what was never
+    /// sent. A message that was sent once keeps its signature: the node may hold it.
+    fn met_node(&mut self, emergency: bool) {
+        if self.emergency == emergency {
+            return;
+        }
+        self.emergency = emergency;
+        for i in 0..self.outbox.len() {
+            if self.outbox[i].sent {
+                continue;
+            }
+            if let Ok(f) = self.build(&self.outbox[i].entry) {
+                self.outbox[i].frame = f;
+            }
+        }
+    }
+
     fn send(&mut self, m: &Message, step: &mut Step) {
         let Some(l) = self.link.as_mut() else { return };
         let bytes = m.encode();
@@ -155,7 +217,7 @@ impl Inner {
     }
 
     fn set(&mut self, i: usize, state: OutboxState, step: &mut Step) {
-        let e = &mut self.outbox[i].0;
+        let e = &mut self.outbox[i].entry;
         if e.state != state {
             e.state = state.clone();
             step.events.push(ClientEvent::Outbox {
@@ -172,14 +234,15 @@ impl Inner {
             return;
         }
         for i in 0..self.outbox.len() {
-            if self.outbox[i].0.state != OutboxState::Queued {
+            if self.outbox[i].entry.state != OutboxState::Queued {
                 continue;
             }
             let Some(l) = self.link.as_mut() else { return };
-            let frame = self.outbox[i].1.clone();
+            let frame = self.outbox[i].frame.clone();
             match l.session.submit(frame) {
                 Some((leaf_seq, m)) => {
-                    self.outbox[i].2 = Some(leaf_seq);
+                    self.outbox[i].leaf_seq = Some(leaf_seq);
+                    self.outbox[i].sent = true;
                     self.send(&m, step);
                     self.set(i, OutboxState::Sent, step);
                 }
@@ -203,7 +266,7 @@ impl Inner {
     }
 
     fn by_leaf_seq(&self, seq: u32) -> Option<usize> {
-        self.outbox.iter().position(|(_, _, s)| *s == Some(seq))
+        self.outbox.iter().position(|p| p.leaf_seq == Some(seq))
     }
 
     fn on_frame(&mut self, bytes: &[u8], step: &mut Step) {
@@ -228,6 +291,7 @@ impl Inner {
                     if let Some(l) = self.link.as_mut() {
                         l.node = node;
                     }
+                    self.met_node(h.flags & am_leaf::msg::FLAG_EMERGENCY != 0);
                     step.events.push(ClientEvent::Ready {
                         node_id: hex(&h.id),
                         uplink: h.flags & am_leaf::msg::FLAG_UPLINK != 0,
@@ -289,7 +353,7 @@ impl Inner {
         let me = self.key.node_id();
         match frame::parse(bundle) {
             Incoming::Ack { src, seq, status } if src == me => {
-                if let Some(i) = self.outbox.iter().position(|(e, _, _)| e.seq == seq) {
+                if let Some(i) = self.outbox.iter().position(|p| p.entry.seq == seq) {
                     let s = if status.taken() {
                         OutboxState::InMesh
                     } else {
@@ -345,10 +409,10 @@ impl Inner {
         }
         for i in 0..self.outbox.len() {
             if matches!(
-                self.outbox[i].0.state,
+                self.outbox[i].entry.state,
                 OutboxState::Sent | OutboxState::HandedOff
             ) {
-                self.outbox[i].2 = None;
+                self.outbox[i].leaf_seq = None;
                 self.set(i, OutboxState::Queued, step);
             }
         }
@@ -386,6 +450,8 @@ impl LeafClient {
         Ok(Self(Mutex::new(Inner {
             key: NodeKey::from_seed(&seed),
             sender_name,
+            amateur: false,
+            emergency: false,
             phy: Phy::Le1M,
             coded,
             next_seq: first_seq.max(1),
@@ -405,6 +471,14 @@ impl LeafClient {
     #[must_use]
     pub fn node_id(&self) -> String {
         hex(&self.lock().key.node_id())
+    }
+
+    /// The person's amateur callsign, if they hold a licence and say so: their messages
+    /// are then labelled as an amateur's, so amateur links carry them on any day. Nothing
+    /// or blank takes it back. Applies to messages written from now on; the app stores it
+    /// and sets it at each start.
+    pub fn set_callsign(&self, callsign: Option<String>) {
+        self.lock().amateur = callsign.is_some_and(|c| !c.trim().is_empty());
     }
 
     /// The next router sequence number; store it.
@@ -509,25 +583,6 @@ impl LeafClient {
         let mut mid = [0u8; 16];
         getrandom::fill(&mut mid).map_err(|_| PhoneError::NoRandomness)?;
         let seq = g.next_seq;
-        let frame = frame::bundle_frame(
-            &g.key,
-            frame::EVERYONE,
-            &Outgoing {
-                mid,
-                seq,
-                class,
-                destination: &destination,
-                body: &body,
-                sender_name: g.sender_name.as_deref(),
-                now_ms,
-                copies: LEAF_COPIES,
-            },
-        )
-        .map_err(|e| match e {
-            frame::BuildError::BadNodeId => PhoneError::BadNodeId,
-            frame::BuildError::TooLarge { limit } => PhoneError::TooLarge { limit },
-        })?;
-        g.next_seq = seq.wrapping_add(1).max(1);
         let entry = OutboxEntry {
             mid: hex(&mid),
             seq,
@@ -537,12 +592,22 @@ impl LeafClient {
             created_ms: now_ms,
             state: OutboxState::Queued,
         };
+        let frame = g.build(&entry).map_err(|e| match e {
+            frame::BuildError::BadNodeId => PhoneError::BadNodeId,
+            frame::BuildError::TooLarge { limit } => PhoneError::TooLarge { limit },
+        })?;
+        g.next_seq = seq.wrapping_add(1).max(1);
         let mut step = Step::default();
         step.events.push(ClientEvent::Outbox {
             mid: entry.mid.clone(),
             state: OutboxState::Queued,
         });
-        g.outbox.push((entry, frame, None));
+        g.outbox.push(Pending {
+            entry,
+            frame,
+            leaf_seq: None,
+            sent: false,
+        });
         g.pump(&mut step);
         Ok(step)
     }
@@ -550,17 +615,16 @@ impl LeafClient {
     /// The outbox, oldest first.
     #[must_use]
     pub fn outbox(&self) -> Vec<OutboxEntry> {
-        self.lock()
-            .outbox
-            .iter()
-            .map(|(e, _, _)| e.clone())
-            .collect()
+        self.lock().outbox.iter().map(|p| p.entry.clone()).collect()
     }
 
     /// Forget messages that are in the mesh or refused.
     pub fn prune(&self) {
-        self.lock().outbox.retain(|(e, _, _)| {
-            !matches!(e.state, OutboxState::InMesh | OutboxState::Refused { .. })
+        self.lock().outbox.retain(|p| {
+            !matches!(
+                p.entry.state,
+                OutboxState::InMesh | OutboxState::Refused { .. }
+            )
         });
     }
 }

@@ -984,7 +984,7 @@ const views = {
   },
   // Radio Policy: the mode profile, emergencies, amateur mode and unattended operation.
   async policy(v, ctx) {
-    const [p, op, s, am] = await Promise.all([api("GET", "/profiles"), api("GET", "/operator"), api("GET", "/status"), api("GET", "/amateur")]);
+    const [p, op, s, am, self] = await Promise.all([api("GET", "/profiles"), api("GET", "/operator"), api("GET", "/status"), api("GET", "/amateur"), api("GET", "/persons/me/identity")]);
     if (ctx.stale()) return;
     // Everyone sees the settings; only an admin can change them.
     const ro = !me.admin;
@@ -1023,6 +1023,26 @@ const views = {
       table(["Amateur link", "In unattended operation"], [
         ...op.links.map((l) => [l.link + (l.up ? "" : " (not up)"), unattendedPick(l.link, l.mode, "Unattended operation of " + l.link)]),
         [op.links.length ? "Any other amateur link" : "Every amateur link", unattendedPick(null, op.unattended, "Unattended operation of other amateur links")]]));
+    // Messages of people without a licence: the operator's choice, applied to each message
+    // by the label its sender's node gave it.
+    const carry = el("select", { id: "third-party" }, [["emergency", "Only in an emergency"], ["always", "Always"], ["never", "Never"]]
+      .map(([k, t]) => { const o = el("option", { value: k }, t); if (k === op.third_party) o.selected = true; return o; }));
+    carry.disabled = ro;
+    const carryAbout = el("p", { class: "about", role: "status" });
+    const describeCarry = () => { carryAbout.textContent = {
+      emergency: "Amateur links carry distress calls, casualty records and messages written at nodes in emergency mode. While this node is in emergency mode, they carry everyone's messages.",
+      always: "Amateur links carry everyone's messages. Many countries allow this only in an emergency, and most limit it between countries.",
+      never: "Amateur links carry only messages written by licensed amateurs. Everyone else's stay off them even in an emergency, distress calls included.",
+    }[carry.value]; };
+    describeCarry();
+    carry.addEventListener("change", () => { carry.classList.toggle("changed", carry.value !== op.third_party); describeCarry(); updateBar(); });
+    const others = el("fieldset", {}, el("legend", {}, "Messages for other people"),
+      el("div", { class: "toolbar" }, el("label", { for: "third-party" }, "Carry messages for people without a licence"), carry),
+      carryAbout,
+      el("p", { class: "muted" }, "Applies to amateur links only. A message that can't use one waits for Wi-Fi, licence-free radio or the internet. The node where a message is written labels it; a message without a label counts as from someone without a licence."),
+      self.callsign
+        ? el("p", { class: "muted" }, "Your own messages count as an amateur's: your profile has the callsign " + self.callsign + ".")
+        : el("p", {}, "Your profile has no callsign, so your own messages count as from someone without a licence. If you hold one, ", pageLink("me", "add your callsign"), "."));
     const amateur = am.enabled
       ? el("fieldset", {}, el("legend", {}, "Amateur mode"),
           el("p", {}, "On for " + am.callsign + ", declared " + new Date(am.declared_ms).toLocaleString() + "."),
@@ -1057,9 +1077,10 @@ const views = {
     sel.addEventListener("change", () => { sel.classList.toggle("changed", sel.value !== p.active); describe(); updateBar(); });
     const changed = () => unattended.filter((u) => u.sel.value !== u.was);
     setPending({
-      dirty: () => sel.value !== p.active || changed().length > 0,
+      dirty: () => sel.value !== p.active || carry.value !== op.third_party || changed().length > 0,
       apply: async () => {
         for (const u of changed()) await api("PUT", "/operator/unattended", { link: u.link, mode: u.sel.value });
+        if (carry.value !== op.third_party) await api("PUT", "/operator/third-party", { carry: carry.value });
         if (sel.value !== p.active) await api("PUT", "/profile", { id: sel.value });
       },
     });
@@ -1068,6 +1089,7 @@ const views = {
       el("fieldset", {}, el("legend", {}, "Mode profile"), el("div", { class: "toolbar" }, sel, about)),
       meshMode,
       amateur,
+      others,
       operation);
   },
   // Each mode profile's frequency table: rows of the Aegis frequency plan, which can only
@@ -1590,8 +1612,8 @@ const views = {
         linkStatsTable(r.links),
         el("p", {}, "Internet gateways: " + gatewaySummary(r) + ". ", pageLink("gateways", "Gateways page")),
         el("h3", {}, "Held messages (" + r.store.held + " of " + r.store.limit + "; " + tiers + ")"),
-        r.store.bundles.length ? table(["Id", "Origin", "Class", "To", "Tier", "Copies", "Hops", "Age", "Expires in"],
-          r.store.bundles.map((b) => [b.id, b.own ? "this node" : "carried", b.class, b.to, b.tier, b.copies,
+        r.store.bundles.length ? table(["Id", "Origin", "Class", "To", "Label", "Tier", "Copies", "Hops", "Age", "Expires in"],
+          r.store.bundles.map((b) => [b.id, b.own ? "this node" : "carried", b.class, b.to, LABEL[b.label] || b.label, b.tier, b.copies,
             b.hop_limit ? b.hops + " of " + b.hop_limit : b.hops, dur(b.age_s), dur(b.expires_in_s)]))
           : el("p", { class: "muted" }, "Nothing held."),
         el("h3", {}, "Cancels (" + r.tombstones.length + "; " + r.tombstones_refused + " refused for a bad signature)"),
@@ -1675,6 +1697,12 @@ const views = {
       catch { listed.checked = !listed.checked; return; }
       showOk(listed.checked ? "Listed: people here can find your address by name" : "Not listed: people need your full address");
     });
+    const call = el("input", { value: id.callsign || "", size: 12, autocomplete: "off", id: "my-callsign" });
+    const saveCall = async () => {
+      let r; try { r = await api("PUT", "/persons/me/callsign", { callsign: call.value.trim() }); } catch { return; }
+      call.value = r.callsign || "";
+      showOk(r.callsign ? "Saved: your messages from this node are labelled as an amateur's" : "Saved: no callsign");
+    };
     v.replaceChildren(
       el("h2", {}, "Your address"),
       el("p", {}, addressLine(id.address)),
@@ -1684,6 +1712,9 @@ const views = {
       id.node_admin ? el("p", { class: "muted" }, "You are this node's own admin. This address reaches you by node id; it is never listed in a directory nor sent to the gateways.") : el("fieldset", {}, el("legend", {}, "Directory"),
         el("label", {}, listed, " List me in the directory, so people who know my name can find my address"),
         el("p", { class: "muted" }, "Your choice. It goes to the gateways, which share it across the mesh: anyone can then look up your name and see the addresses, full names and fingerprints listed under it. A node off the internet sends it over the mesh when it reaches a gateway. Gateway administrators can also change your listing, for example if you cannot come back.")),
+      el("fieldset", {}, el("legend", {}, "Amateur callsign"),
+        el("div", { class: "toolbar" }, el("label", { for: "my-callsign" }, "Your callsign"), call, el("button", { class: "act", on: { click: saveCall } }, "Save")),
+        el("p", { class: "muted" }, "Only if you hold an amateur radio licence. By entering it you declare that you do; nobody checks it. Messages you write here are then labelled as an amateur's, so amateur radio links can carry them on any day. Leave it empty if you have no licence. It applies at this node only, so enter it at each node you use.")),
       id.kept ? downloadForm() : "",
       id.kept ? passwordForm() : "",
       id.kept
@@ -1759,6 +1790,8 @@ function drawTabs() {
   if (g) lastInSection[g.id] = current;
 }
 // A link to another page of the UI.
+// What a message counts as on amateur links (Radio Policy page).
+const LABEL = { amateur: "amateur", emergency: "emergency", service: "directory", unlabelled: "none" };
 function pageLink(page, text) { return el("a", { href: "#/" + page }, text); }
 window.addEventListener("hashchange", () => {
   if (!me) return;

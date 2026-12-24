@@ -269,6 +269,7 @@ mod tests {
                 body: body.into(),
                 region: None,
             },
+            label: Default::default(),
             created_ms: 0,
             updated_ms: 0,
             state: Lifecycle::Received,

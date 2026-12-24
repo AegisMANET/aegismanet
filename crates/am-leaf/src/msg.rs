@@ -30,6 +30,9 @@ pub const FLAG_CODED: u8 = 0x01;
 pub const FLAG_UPLINK: u8 = 0x02;
 /// `Hello` flag: the sender is a node (not a leaf).
 pub const FLAG_NODE: u8 = 0x04;
+/// `Hello` flag: the sender is a node in emergency mode, so what a leaf writes there is
+/// emergency traffic. A leaf from before this flag ignores it.
+pub const FLAG_EMERGENCY: u8 = 0x08;
 
 /// Longest id in a `Hello`.
 pub const MAX_ID: usize = 32;

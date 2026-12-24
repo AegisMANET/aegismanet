@@ -196,6 +196,7 @@ pub fn router(st: AppState) -> Router {
         .route("/mesh-mode", put(h::set_mesh_mode))
         .route("/operator", get(h::operator).put(h::set_operator))
         .route("/operator/unattended", put(h::set_unattended))
+        .route("/operator/third-party", put(h::set_third_party))
         .route("/region", put(h::set_region))
         .route("/frequencies", get(h::frequencies))
         .route("/frequencies/{profile}", put(h::set_frequencies))
@@ -228,6 +229,7 @@ pub fn router(st: AppState) -> Router {
         )
         .route("/persons/me/identity", get(h::person_identity))
         .route("/persons/me/directory", put(h::person_listing))
+        .route("/persons/me/callsign", put(h::person_callsign))
         .route(
             "/persons/me/password",
             axum::routing::post(h::change_password),

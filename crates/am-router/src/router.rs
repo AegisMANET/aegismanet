@@ -1084,6 +1084,7 @@ fn meta_of(w: &WireBundle, p: &Payload) -> Option<BundleMeta> {
         auth: Auth::Signed,
         region: w.region,
         backboned: w.backboned,
+        label: am_host::message::effective_label(p.label, &p.message),
     })
 }
 
@@ -1096,6 +1097,7 @@ fn record(p: &Payload, src: NodeId, flow: Flow, now: u64) -> MessageRecord {
         owner: None,
         sender_name: p.sender_name.clone(),
         message: p.message.clone(),
+        label: p.label,
         created_ms: p.created_ms,
         updated_ms: now,
         state: Lifecycle::Received,
@@ -1423,6 +1425,7 @@ impl Router {
                 HostMode::Normal => MeshMode::Normal,
                 HostMode::Emergency => MeshMode::Emergency,
             },
+            third_party: ctx.third_party,
         };
         if *self.engine.reg() != reg {
             self.engine.set_reg(reg);
@@ -2791,6 +2794,8 @@ impl Router {
                 } else {
                     MeshMode::Normal
                 },
+                // Not in a hello: every node applies its own.
+                third_party: am_types::ThirdPartyTraffic::default(),
             },
             knows: Summary::from_bytes(&wh.summary).unwrap_or_default(),
             gossip: Some(BackboneGossip {
@@ -3222,6 +3227,7 @@ impl Router {
                 hop_limit,
                 copies,
                 region,
+                label: am_host::message::effective_label(rec.label, m),
             },
             // Version 3 bundles carry whole seconds.
             ts(rec.created_ms / 1000 * 1000),
@@ -3234,6 +3240,7 @@ impl Router {
             mid: rec.id,
             sender_name: rec.sender_name.clone(),
             message: rec.message.clone(),
+            label: rec.label,
             created_ms: meta.created.0,
         };
         let mut w = WireBundle {
@@ -4613,6 +4620,7 @@ impl Forwarder for Router {
                     "class": class_from_code(h.map_or(u8::MAX, |h| h.wire.class)).map_or("?", HostClass::name),
                     "to": to,
                     "tier": tier_name(m.tier),
+                    "label": m.label,
                     "copies": if m.copies == UNLIMITED_COPIES { Value::from("unlimited") } else { Value::from(m.copies) },
                     "hops": m.hops,
                     "hop_limit": m.hop_limit,
@@ -5014,6 +5022,7 @@ mod tests {
     fn class_codes_round_trip() {
         for c in HostClass::ALL {
             assert_eq!(class_from_code(class_code(c)), Some(c));
+            assert_eq!(core_class(c).is_emergency(), c.is_emergency());
         }
     }
 }

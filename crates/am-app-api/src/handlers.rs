@@ -639,6 +639,7 @@ pub async fn operator(State(st): State<AppState>, h: HeaderMap) -> R {
     Ok(Json(json!({
         "attended": op.attended,
         "unattended": op.unattended,
+        "third_party": op.third_party,
         "links": links,
     })))
 }
@@ -659,6 +660,23 @@ pub async fn set_unattended(
 ) -> R {
     admin(&st, &h)?;
     st.node.set_unattended(b.link.as_deref(), b.mode)?;
+    ok()
+}
+
+#[derive(Deserialize)]
+pub struct ThirdPartyBody {
+    /// `emergency`, `always` or `never`.
+    carry: am_host::config::ThirdPartyTraffic,
+}
+
+/// Choose whether amateur links carry messages for people without a licence (admin).
+pub async fn set_third_party(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<ThirdPartyBody>,
+) -> R {
+    admin(&st, &h)?;
+    st.node.set_third_party(b.carry);
     ok()
 }
 
@@ -780,9 +798,17 @@ pub async fn enable_amateur(
     h: HeaderMap,
     Json(b): Json<AmateurBody>,
 ) -> R {
-    admin(&st, &h)?;
+    let p = admin(&st, &h)?;
     st.node
         .enable_amateur(&b.callsign, b.declaration, &b.profile)?;
+    // The person who makes this declaration says they hold the licence, so their own
+    // messages are an amateur's too, unless their profile already names a callsign.
+    if let Some(who) = p.person {
+        if st.node.person_callsign(&who.identity_id).is_none() {
+            st.node
+                .set_person_callsign(&who.identity_id, Some(&b.callsign))?;
+        }
+    }
     ok()
 }
 
@@ -1188,6 +1214,7 @@ pub async fn person_identity(State(st): State<AppState>, h: HeaderMap) -> R {
         "identity_id": identity_id,
         "fingerprint": am_host::am_identity::fingerprint(&doc.identity_id()),
         "listed": st.node.directory().is_listed(&identity_id),
+        "callsign": st.node.person_callsign(&identity_id),
         "address_qr": am_host::qr::encode(&address)?,
         "document": base64::engine::general_purpose::STANDARD.encode(doc.encode()),
     })))
@@ -1211,6 +1238,27 @@ pub async fn person_listing(
     st.node
         .set_own_listing(bearer(&h).unwrap_or_default(), &person, b.listed)?;
     Ok(Json(json!({ "listed": b.listed })))
+}
+
+#[derive(Deserialize)]
+pub struct CallsignBody {
+    /// Blank or absent takes it back.
+    #[serde(default)]
+    callsign: Option<String>,
+}
+
+/// The caller declares their own amateur callsign, which labels their messages.
+pub async fn person_callsign(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<CallsignBody>,
+) -> R {
+    let person = principal(&st, &h)?.person.ok_or_else(|| {
+        am_host::HostError::Refused("only a signed-in person has a callsign".into())
+    })?;
+    let call = b.callsign.as_deref().filter(|c| !c.trim().is_empty());
+    let call = st.node.set_person_callsign(&person.identity_id, call)?;
+    Ok(Json(json!({ "callsign": call })))
 }
 
 #[derive(Deserialize)]

@@ -211,6 +211,16 @@ impl LeafLinks {
         }
     }
 
+    /// Whether this node is in emergency mode, for leaves that connect from now on: they
+    /// label their messages by it.
+    pub fn set_emergency(&mut self, on: bool) {
+        if on {
+            self.me.flags |= am_leaf::msg::FLAG_EMERGENCY;
+        } else {
+            self.me.flags &= !am_leaf::msg::FLAG_EMERGENCY;
+        }
+    }
+
     /// A central subscribed to TX: greet it. `max_update` is its ATT MTU minus 3.
     pub fn subscribed(&mut self, central: &str, max_update: usize) -> Vec<LeafAction> {
         let mut out = self.unsubscribed(central);
@@ -430,7 +440,10 @@ async fn run_peripheral(
                     ctx.sink.status(DriverState::Failed, e).await;
                     Vec::new()
                 }
-                Some(BleEvent::Subscribed { central, max_update }) => leaves.subscribed(&central, max_update),
+                Some(BleEvent::Subscribed { central, max_update }) => {
+                    leaves.set_emergency(ctx.operator.borrow().emergency);
+                    leaves.subscribed(&central, max_update)
+                }
                 Some(BleEvent::Unsubscribed { central }) => leaves.unsubscribed(&central),
                 Some(BleEvent::Write { central, data }) => leaves.write(&central, &data),
             },

@@ -266,6 +266,13 @@ pub struct ClassRules {
 const HOUR_MS: u64 = 3_600_000;
 
 impl MessageClass {
+    /// Emergency traffic by its nature, whatever its label says: distress calls, their
+    /// answers and casualty records.
+    #[must_use]
+    pub const fn is_emergency(self) -> bool {
+        matches!(self, Self::Sos | Self::SosAck | Self::Triage)
+    }
+
     /// Proposal values from the message-classes design document.
     #[must_use]
     pub const fn rules(self) -> ClassRules {
@@ -349,6 +356,85 @@ impl CarrierClass {
     }
 }
 
+/// Whose message this is, as far as amateur radio is concerned: the originator's signed
+/// label. It is the sender's own declaration, never verified. The recipient is not
+/// labelled, because the sender often cannot know whether they hold a licence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum OriginLabel {
+    /// Neither of the below, or the originator did not say. On an amateur link this is a
+    /// message carried on behalf of someone without a licence.
+    #[default]
+    Unlabelled,
+    /// Written by a person who declared an amateur callsign.
+    Amateur,
+    /// Emergency traffic: written at a node in emergency mode (a distress call needs no
+    /// label, see [`MessageClass::is_emergency`]).
+    Emergency,
+    /// The mesh's own service records (person directory), not a message from a person.
+    /// Recognised from the content, not sent as a label.
+    Service,
+}
+
+impl OriginLabel {
+    /// The code on the wire; `None` when nothing is sent.
+    #[must_use]
+    pub const fn code(self) -> Option<u8> {
+        match self {
+            Self::Unlabelled | Self::Service => None,
+            Self::Amateur => Some(1),
+            Self::Emergency => Some(2),
+        }
+    }
+
+    /// The label for a wire code. A code from a later version counts as unlabelled.
+    #[must_use]
+    pub const fn from_code(c: u8) -> Self {
+        match c {
+            1 => Self::Amateur,
+            2 => Self::Emergency,
+            _ => Self::Unlabelled,
+        }
+    }
+}
+
+/// The operator's choice: whether this station's amateur links carry messages for people
+/// without a licence (third-party traffic). Each relay applies its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum ThirdPartyTraffic {
+    /// Only emergency traffic, and everything while this node is in emergency mode. The
+    /// ITU Radio Regulations (25.3) allow third-party traffic between countries only in
+    /// emergencies, and some countries apply the same rule at home.
+    #[default]
+    Emergency,
+    /// Always, as for example US rules allow within the country (47 CFR 97.115).
+    Always,
+    /// Never, not even in an emergency.
+    Never,
+}
+
+impl ThirdPartyTraffic {
+    /// Whether an amateur link may carry a message with this label. `emergency`: this
+    /// node is in emergency mode.
+    #[must_use]
+    pub const fn carries(self, label: OriginLabel, emergency: bool) -> bool {
+        match label {
+            OriginLabel::Amateur | OriginLabel::Service => true,
+            OriginLabel::Emergency => !matches!(self, Self::Never),
+            OriginLabel::Unlabelled => match self {
+                Self::Always => true,
+                Self::Emergency => emergency,
+                Self::Never => false,
+            },
+        }
+    }
+}
+
 /// Mesh operating mode for message handling (not the radio licensing override).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -365,6 +451,34 @@ pub enum MeshMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn third_party_choices() {
+        use OriginLabel::{Amateur, Emergency, Service, Unlabelled};
+        use ThirdPartyTraffic as T;
+        for (choice, label, normal, emergency) in [
+            (T::Emergency, Amateur, true, true),
+            (T::Emergency, Service, true, true),
+            (T::Emergency, Emergency, true, true),
+            (T::Emergency, Unlabelled, false, true),
+            (T::Always, Unlabelled, true, true),
+            (T::Never, Amateur, true, true),
+            (T::Never, Service, true, true),
+            (T::Never, Emergency, false, false),
+            (T::Never, Unlabelled, false, false),
+        ] {
+            assert_eq!(choice.carries(label, false), normal, "{choice:?} {label:?}");
+            assert_eq!(
+                choice.carries(label, true),
+                emergency,
+                "{choice:?} {label:?} in an emergency"
+            );
+        }
+        for l in [Unlabelled, Amateur, Emergency] {
+            assert_eq!(OriginLabel::from_code(l.code().unwrap_or(0)), l);
+        }
+        assert_eq!(OriginLabel::from_code(9), Unlabelled);
+    }
 
     #[test]
     fn clamp_lowers_overclaimed_tier() {

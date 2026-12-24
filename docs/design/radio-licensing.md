@@ -62,6 +62,8 @@ On amateur links:
   address field can't hold the full callsign, the node sends it as plain text before the
   first transmission, at least every 10 minutes while transmitting, and after 30 seconds
   of quiet.
+- **Messages for people without a licence** go only when the operator's setting allows it.
+  See the next section.
 - **Attended or unattended is the operator's choice,** made with two buttons on the **Radio
   Policy** page. Nothing changes it by itself. In unattended operation, each amateur link is
   off, answers only stations that call it, or stays fully on. The default is off; the
@@ -70,6 +72,39 @@ On amateur links:
   `rigctld` or FLRig. The frame is held if the radio is outside the ranges in use. This is
   optional. Without this read-back, the node trusts the frequency you configured and can't
   tell where the radio really is.
+
+## Messages for people without a license
+
+Amateur rules call a message carried for someone else *third-party traffic*. The ITU Radio
+Regulations (No. 25.3) allow it between countries only in emergencies and disaster relief.
+Within a country it varies: the US allows it (47 CFR 97.115), others only in emergencies.
+
+**The node where a message is written labels it.** The label is signed with the message, and
+costs two bytes. A message is one of:
+
+| Label | When |
+| --- | --- |
+| Amateur | The person has entered a callsign on their **My identity** page, or in the phone app. |
+| Emergency | It was written at a node in emergency mode, or on a phone connected to one. |
+| None | Neither, or it comes from an older version. |
+
+A distress call, its answer and a casualty record count as emergency traffic without a label.
+Posts to a channel are labelled in the same way. The recipient isn't labelled, because the
+sender often can't know whether they hold a license. A callsign is the person's own
+declaration, and nobody checks it.
+
+**Each node applies its own operator's setting** to its amateur links, under **Carry messages
+for people without a licence** on the **Radio Policy** page:
+
+| Setting | Amateur links carry |
+| --- | --- |
+| Only in an emergency (default) | Messages labelled amateur or emergency. While this node is in emergency mode, everything. |
+| Always | Everything. |
+| Never | Only messages labelled amateur, even in an emergency. |
+
+A message that can't use an amateur link isn't dropped. It waits for another kind of link
+until it expires. The setting doesn't affect what nodes send to run the network, such as
+identification, greetings, and directory and gateway records.
 
 ## Frequency tables
 
@@ -145,6 +180,7 @@ transmitting time in any hour, following the sub-bands of CEPT ERC Recommendatio
 - **Duty cycle or dwell time outside 863 to 870 MHz,** for example in the US 902 to 928 MHz
   band, unless the driver's configuration sets a limit.
 - **Your license class** and the bands, modes and power that it allows.
+- **Whether a person who enters a callsign holds a license.**
 - **What a message says.** For example, amateur bands may not carry business traffic.
 - **The settings of the radio itself.** If you change its frequency or power by hand, the
   node may not know.

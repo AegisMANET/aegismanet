@@ -413,6 +413,9 @@ pub struct OperatorOnAir {
     pub callsign: Option<String>,
     /// Attended operation, as the operator chose; otherwise unattended.
     pub attended: bool,
+    /// The node is in emergency mode. The BLE driver tells phones, so that they can label
+    /// their messages.
+    pub emergency: bool,
     /// The frequency ranges in use in the active mode profile, for drivers that read
     /// their radio's frequency back.
     pub ranges: Arc<crate::frequencies::AllowedRanges>,

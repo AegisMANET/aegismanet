@@ -39,6 +39,8 @@ pub struct ForwarderCtx<'a> {
     pub links: &'a [LinkView],
     /// Active mode profile (its `routing` table is for the forwarder).
     pub profile: &'a ModeProfile,
+    /// Whether amateur links carry messages for people without a licence.
+    pub third_party: am_types::ThirdPartyTraffic,
     /// Now, ms since the Unix epoch.
     pub now_ms: u64,
     /// What this node's backbone driver and router share about its gateway role.
@@ -306,6 +308,7 @@ impl FloodTest {
             owner: None,
             sender_name: b.sender_name.clone(),
             message: b.message.clone(),
+            label: Default::default(),
             created_ms: b.created_ms,
             updated_ms: b.created_ms,
             state,
