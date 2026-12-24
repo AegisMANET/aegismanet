@@ -13,7 +13,8 @@
 # that operators agree on and choose by hand.
 # `dial_hz`: what the radio shows, where that is not the center (sideband).
 # `radio_mode`: what the radio is set to; left out for modems that have none.
-# `unconfirmed = true`: still to be checked, or a setting is still to be chosen.
+# `unconfirmed`: only where a setting is still to be chosen, or a country is known not to
+# allow the channel. Says which, in a few words; the operator sees it.
 
 # Raise the version when a channel changes. Ids are never reused.
 version = 2
@@ -32,7 +33,6 @@ bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
 role = "calling"
-unconfirmed = true
 note = "VarAC calls on 3.595 MHz."
 
 [[channel]]
@@ -46,7 +46,6 @@ modulation = "OFDM"
 bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
-unconfirmed = true
 
 [[channel]]
 id = "am-80m-3"
@@ -59,7 +58,6 @@ modulation = "OFDM"
 bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
-unconfirmed = true
 
 [[channel]]
 id = "am-60m-1"
@@ -73,7 +71,7 @@ bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
 role = "calling"
-unconfirmed = true
+unconfirmed = "Not legal in every country. The UK, for example, does not allow it."
 note = "FT8 is on 5.357 MHz."
 
 [[channel]]
@@ -88,7 +86,6 @@ bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
 role = "calling"
-unconfirmed = true
 
 [[channel]]
 id = "am-40m-2"
@@ -101,7 +98,6 @@ modulation = "OFDM"
 bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
-unconfirmed = true
 
 [[channel]]
 id = "am-40m-3"
@@ -114,7 +110,6 @@ modulation = "OFDM"
 bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
-unconfirmed = true
 
 [[channel]]
 id = "am-30m-1"
@@ -128,7 +123,6 @@ bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
 role = "calling"
-unconfirmed = true
 
 [[channel]]
 id = "am-30m-2"
@@ -141,7 +135,6 @@ modulation = "OFDM"
 bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
-unconfirmed = true
 
 [[channel]]
 id = "am-20m-1"
@@ -155,7 +148,6 @@ bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
 role = "calling"
-unconfirmed = true
 note = "VarAC calls on 14.105 MHz."
 
 [[channel]]
@@ -169,7 +161,6 @@ modulation = "OFDM"
 bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
-unconfirmed = true
 
 [[channel]]
 id = "am-20m-3"
@@ -182,7 +173,6 @@ modulation = "OFDM"
 bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
-unconfirmed = true
 
 [[channel]]
 id = "am-15m-1"
@@ -196,7 +186,6 @@ bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
 role = "calling"
-unconfirmed = true
 
 [[channel]]
 id = "am-15m-2"
@@ -209,7 +198,6 @@ modulation = "OFDM"
 bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
-unconfirmed = true
 
 [[channel]]
 id = "am-15m-3"
@@ -222,7 +210,6 @@ modulation = "OFDM"
 bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
-unconfirmed = true
 
 [[channel]]
 id = "am-12m-1"
@@ -236,7 +223,6 @@ bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
 role = "calling"
-unconfirmed = true
 note = "A tight fit between WSPR and VarAC."
 
 [[channel]]
@@ -251,7 +237,6 @@ bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
 role = "calling"
-unconfirmed = true
 
 [[channel]]
 id = "am-10m-2"
@@ -264,7 +249,6 @@ modulation = "OFDM"
 bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
-unconfirmed = true
 
 [[channel]]
 id = "am-10m-3"
@@ -277,7 +261,6 @@ modulation = "OFDM"
 bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
-unconfirmed = true
 
 # ---- amateur, VHF and UHF ----
 
@@ -292,7 +275,7 @@ bandwidth_hz = 12_000
 bitrate_bps = 1_200
 coding = "AX.25"
 role = "calling"
-unconfirmed = true
+unconfirmed = "Not legal in every country. Russia, for example, allows only 50.08-50.28 MHz."
 
 [[channel]]
 id = "am-2m-afsk"
@@ -305,7 +288,6 @@ bandwidth_hz = 12_000
 bitrate_bps = 1_200
 coding = "AX.25"
 role = "calling"
-unconfirmed = true
 note = "Any radio with narrow FM can send it."
 
 [[channel]]
@@ -318,7 +300,7 @@ bandwidth_hz = 12_000
 bitrate_bps = 4_800
 coding = "IL2P"
 role = "calling"
-unconfirmed = true
+unconfirmed = "The deviation is still to be chosen."
 note = "The software cannot send this yet."
 
 [[channel]]
@@ -332,7 +314,6 @@ bandwidth_hz = 20_000
 bitrate_bps = 9_600
 coding = "AX.25"
 role = "calling"
-unconfirmed = true
 note = "Needs a radio with a data (flat audio) port. In the US, ask the local coordinator: this is a link segment."
 
 [[channel]]
@@ -344,8 +325,8 @@ modulation = "LoRa"
 bandwidth_hz = 125_000
 coding = "SF10, CR 4/5"
 role = "calling"
-unconfirmed = true
-note = "The software cannot send this yet. Sync word and preamble are still to be chosen."
+unconfirmed = "Sync word and preamble are still to be chosen."
+note = "The software cannot send this yet."
 
 # ---- licence-free ----
 
@@ -358,8 +339,8 @@ modulation = "LoRa"
 bandwidth_hz = 125_000
 coding = "SF10, CR 4/5"
 role = "calling"
-unconfirmed = true
-note = "The software cannot send this yet. Sync word and preamble are still to be chosen."
+unconfirmed = "Sync word and preamble are still to be chosen."
+note = "The software cannot send this yet."
 
 [[channel]]
 id = "lf-us-915-1"
@@ -370,8 +351,8 @@ modulation = "LoRa"
 bandwidth_hz = 500_000
 coding = "SF9, CR 4/5"
 role = "calling"
-unconfirmed = true
-note = "The software cannot send this yet. Sync word and preamble are still to be chosen."
+unconfirmed = "Not legal in every country. Argentina, Chile, Colombia and Peru, for example, allow only 915-928 MHz. Sync word and preamble are still to be chosen."
+note = "The software cannot send this yet."
 
 [[channel]]
 id = "lf-2g4-mesh"
@@ -381,5 +362,5 @@ center_hz = 2_423_500_000
 modulation = "LoRa"
 bandwidth_hz = 812_000
 role = "calling"
-unconfirmed = true
-note = "The software cannot send this yet. Spreading factor, sync word and preamble are still to be chosen."
+unconfirmed = "Spreading factor, sync word and preamble are still to be chosen."
+note = "The software cannot send this yet."

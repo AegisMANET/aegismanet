@@ -1181,7 +1181,7 @@ const views = {
       cells.splice(3, 0, cell(b));
       return [el("tr", { class: on ? "" : "off" }, cells), r.open ? el("tr", {}, el("td", { colspan: String(cells.length), class: "channels" }, channels(p, r, n))) : ""];
     };
-    const toCheck = (c) => (c.unconfirmed ? el("span", { class: "warn" }, " to be confirmed") : "");
+    const toCheck = (c) => (c.unconfirmed ? el("span", { class: "warn" }, " to be confirmed: " + c.unconfirmed) : "");
     const channels = (p, r, n) => {
       const mine = r.source !== "aegis";
       const add = () => {

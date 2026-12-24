@@ -386,7 +386,7 @@ struct PlanChannel {
     id: String,
     range: String,
     #[serde(default)]
-    unconfirmed: bool,
+    unconfirmed: String,
     #[serde(default)]
     note: String,
     #[serde(flatten)]
@@ -499,8 +499,10 @@ pub struct ChannelRow {
     /// The plan's remark.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
-    /// The plan still has something to check or choose here.
-    pub unconfirmed: bool,
+    /// What the plan still has to choose here, or why the channel may not be allowed
+    /// everywhere; empty: nothing.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unconfirmed: String,
     /// Aegis channels: how the plan has it, before the operator's choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_enabled: Option<bool>,
@@ -571,7 +573,7 @@ pub fn table(
                     ..c.channel.clone()
                 },
                 note: c.note.clone(),
-                unconfirmed: c.unconfirmed,
+                unconfirmed: c.unconfirmed.clone(),
                 plan_enabled: Some(c.channel.enabled),
             })
             .collect(),
@@ -594,7 +596,7 @@ pub fn table(
                 id: None,
                 channel: c.clone(),
                 note: String::new(),
-                unconfirmed: false,
+                unconfirmed: String::new(),
                 plan_enabled: None,
             })
             .collect(),
@@ -817,6 +819,9 @@ mod tests {
             .find(|r| r.id.as_deref() == Some("am-2m"))
             .unwrap();
         assert!(two.band.enabled && !two.channel_rows[0].channel.enabled);
+        // Only a channel with something open carries a remark about it.
+        assert!(two.channel_rows[0].unconfirmed.is_empty());
+        assert!(!two.channel_rows[1].unconfirmed.is_empty());
         assert_eq!(
             rows.last().unwrap().channel_rows[0].channel.name,
             "mine",
