@@ -12,7 +12,10 @@ A frame leaves on a link only if all of these allow it:
    and whether the radio is type-approved.
 2. **The mode profile.** The rules for each type of carrier in the current mode.
 3. **The license.** Amateur links need a callsign and a license declaration.
-4. **The operator.** Amateur links also depend on whether somebody is present.
+4. **The operator.** In unattended operation, each amateur link does what the operator
+   chose for it.
+5. **The frequency table.** An attached radio's configured frequency must be in a range
+   that is switched on for the current mode.
 
 If any of them says no, the frame isn't sent, and the node shows the reason on its page.
 Where something is unknown, the stricter reading applies. The code is in
@@ -42,8 +45,8 @@ A changed profile can also be wrong, so have someone who knows the local rules c
 
 ## Amateur mode
 
-Amateur mode is off until the operator turns it on, under **Node setup**, **Mode and
-licence**. The operator enters a callsign and accepts this declaration:
+Amateur mode is off until the operator turns it on, under **Radio**, **Radio
+Policy**. The operator enters a callsign and accepts this declaration:
 
 > I hold a valid amateur radio licence for this callsign. I will operate this station only
 > within the privileges of that licence and the rules of the country where it transmits,
@@ -59,14 +62,39 @@ On amateur links:
   address field can't hold the full callsign, the node sends it as plain text before the
   first transmission, at least every 10 minutes while transmitting, and after 30 seconds
   of quiet.
-- **Somebody must be present.** Presence lapses four hours after the operator last did
-  something at the node (you can change the time). After that, the link stops transmitting.
-  Two other settings exist, for operators whose rules allow automatic stations:
-  `respond-only`, which only answers stations that call, and `full`.
+- **Attended or unattended is the operator's choice,** made with two buttons on the **Radio
+  Policy** page. Nothing changes it by itself. In unattended operation, each amateur link is
+  off, answers only stations that call it, or stays fully on. The default is off; the
+  operator chooses what stays on, link by link.
 - **The frequency can be read back from the radio** before each frame, through Hamlib
-  `rigctld` or FLRig. The frame is held if the radio is outside the allowed segments. This
-  is optional. On HF, the operator must list the allowed segments. Without this read-back,
-  the node trusts the frequency you configured and can't tell where the radio really is.
+  `rigctld` or FLRig. The frame is held if the radio is outside the ranges in use. This is
+  optional. Without this read-back, the node trusts the frequency you configured and can't
+  tell where the radio really is.
+
+## Frequency tables
+
+Each mode profile has a table of the ranges that attached radios may use, on the
+**Frequencies** page under **Radio**. It covers amateur and license-free radios; Wi-Fi and
+Bluetooth manage their own channels.
+
+- **Aegis rows** come from the project's frequency plan, in
+  [`crates/am-host/frequency-plan.toml`](../../crates/am-host/frequency-plan.toml). You can
+  only switch them on or off.
+- **User rows** are yours to add, change and remove, and any range is accepted. To change an
+  Aegis row, switch it off and add your own.
+- **Unattended** marks the ranges that amateur links may use in unattended operation.
+- **Power limits are for your reference.** The node can't read or set a radio's power. An
+  empty limit means that the plan gives none, not that there is none.
+
+A radio whose driver settings list their own `allowed` or `allowed_unattended` segments uses
+those instead of the table. If a radio has no configured frequency, the node can't check it
+against the table.
+
+**The region** at the top of the page decides which license-free Aegis rows start switched on:
+the European or the American ones. Until you choose a region, only the worldwide 2.4 GHz band
+is on, so an attached radio on another license-free band doesn't transmit. Changing the region
+doesn't touch user rows or the rows that you switched yourself. Countries within a region can
+differ, so check the rows against your national rules.
 
 ## License-free bands
 

@@ -53,6 +53,8 @@ pub struct PolicyContext<'a> {
     pub licence_declared: bool,
     /// What this link does in unattended operation (issue 73).
     pub unattended: crate::config::UnattendedMode,
+    /// The frequency ranges in use in the active profile.
+    pub ranges: &'a crate::frequencies::AllowedRanges,
 }
 
 /// Computes envelopes and admits messages to links.
@@ -130,8 +132,7 @@ impl PolicyProvider for BaselinePolicy {
         let mut respond_only = false;
         if tx && amateur && !ctx.attended {
             // Unattended operation: the link's unattended mode decides (issue 73).
-            // Automatic operation is limited to certain segments (US 47 CFR 97.221);
-            // the rig guard keeps an unattended link inside `allowed_unattended`.
+            // Which ranges it may then use is checked below.
             match ctx.unattended {
                 crate::config::UnattendedMode::Off => {
                     tx = false;
@@ -145,6 +146,25 @@ impl PolicyProvider for BaselinePolicy {
                 }
                 crate::config::UnattendedMode::Full => {}
             }
+        }
+        if tx && ctx.ranges.covers(caps, ctx.attended) == Some(false) {
+            tx = false;
+            let hz = caps.frequencies.first().map_or(0, |f| f.low_hz);
+            #[allow(clippy::cast_precision_loss)] // for display
+            let mhz = hz as f64 / 1e6;
+            reasons.push(format!(
+                "{mhz} MHz is not in a range switched on for {} (Radio > Frequencies){}",
+                if amateur && !ctx.attended {
+                    "unattended operation"
+                } else {
+                    "this mode"
+                },
+                if !amateur && ctx.ranges.region.is_none() {
+                    "; no region is chosen there"
+                } else {
+                    ""
+                }
+            ));
         }
         if tx && amateur && !caps.station_id {
             tx = false;
@@ -211,11 +231,16 @@ mod tests {
             leaf: false,
             slots: 0,
             duty_cycle_permille: None,
+            segments: Default::default(),
         }
     }
 
     fn ctx<'a>(p: &'a ModeProfile, call: Option<&'a str>, build: bool) -> PolicyContext<'a> {
+        let ranges = Box::leak(Box::new(crate::frequencies::AllowedRanges::new(
+            p, None, None,
+        )));
         PolicyContext {
+            ranges,
             profile: p,
             callsign: call,
             attended: true,
@@ -251,6 +276,38 @@ mod tests {
         away.unattended = crate::config::UnattendedMode::Full;
         let env = p.envelope(&away, &handheld());
         assert!(env.may_transmit && !env.respond_only, "{env:?}");
+    }
+
+    #[test]
+    fn the_frequency_table_decides_where_a_radio_transmits() {
+        let set = ProfileSet::builtin();
+        let ham = set.get("licensed").unwrap();
+        let on = |hz: u64| {
+            let mut c = handheld();
+            c.frequencies = vec![crate::caps::FrequencyRange {
+                low_hz: hz,
+                high_hz: hz,
+            }];
+            c
+        };
+        let mut x = ctx(ham, Some("EA4XX"), true);
+        x.unattended = crate::config::UnattendedMode::Full;
+        let p = BaselinePolicy;
+        assert!(p.envelope(&x, &on(144_937_500)).may_transmit);
+        assert!(p.envelope(&x, &on(7_050_000)).may_transmit);
+        let env = p.envelope(&x, &on(146_520_000));
+        assert!(!env.may_transmit && env.reasons[0].contains("146.52 MHz"));
+        // Unattended: only ranges marked for it, HF included.
+        x.attended = false;
+        assert!(p.envelope(&x, &on(14_105_000)).may_transmit);
+        assert!(!p.envelope(&x, &on(7_050_000)).may_transmit);
+        // The driver's own segments replace the table.
+        let mut own = on(146_520_000);
+        own.segments.allowed = vec![crate::caps::FrequencyRange {
+            low_hz: 144_000_000,
+            high_hz: 148_000_000,
+        }];
+        assert!(p.envelope(&x, &own).may_transmit);
     }
 
     #[test]

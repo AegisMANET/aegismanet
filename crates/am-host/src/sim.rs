@@ -130,6 +130,7 @@ impl Driver for SimDriver {
             leaf: false,
             slots: 0,
             duty_cycle_permille: None,
+            segments: Default::default(),
         };
         tokio::spawn(async move {
             let (tx, mut out) = mpsc::channel::<Vec<u8>>(256);

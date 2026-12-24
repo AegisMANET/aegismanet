@@ -61,6 +61,7 @@ async fn node(tnc_port: u16, rig_port: u16) -> Node {
 
 async fn node_with(tnc_port: u16, rig_port: u16, slots: [u64; 2]) -> Node {
     let mut cfg = NodeConfig::default();
+    cfg.mode.region = Some(am_host::frequencies::Region::Cept);
     cfg.node.state_dir = std::env::temp_dir().join(format!(
         "am-slots-{}",
         am_host::util::hex(&am_host::util::random_bytes::<8>())

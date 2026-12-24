@@ -16,19 +16,19 @@
 //! tune = true                   # set the dial to frequency_hz on start
 //! ```
 //!
-//! **Without `allowed`** (issue 76): on an amateur link the signal must stay inside the
-//! amateur band (common to all ITU regions, `am_rig::bands`) that holds the link's
-//! frequency, and a frequency in no such band is refused at start-up. On HF (below
-//! 30 MHz) `allowed` is required, because automatic and data segments differ too much
-//! between countries to guess.
+//! **Without `allowed`** the signal must stay inside the ranges switched on in the active
+//! mode profile's frequency table (`am_host::frequencies`, the Frequencies page), on HF
+//! as on any other band. A radio with its own `allowed` uses that instead of the table.
 //!
 //! **Read-back:** by default the dial is read before every frame (`recheck_s = 0`);
 //! the driver hands the TNC one frame at a time, so a dial change cannot affect a
 //! backlog.
 //!
-//! **Unattended** (issue 73): in unattended operation, `allowed_unattended`
-//! replaces `allowed` (for example the automatic-control segments of US 47 CFR
-//! 97.221); an HF amateur link without it does not transmit unattended.
+//! **Unattended** (issue 73): in unattended operation, `allowed_unattended` replaces
+//! `allowed` (for example the automatic-control segments of US 47 CFR 97.221). Without
+//! it, `allowed` applies to both; with neither, the ranges the frequency table marks for
+//! unattended operation. Whether the link transmits unattended at all is the operator's
+//! choice for each link (`[operator] unattended`, the Radio Policy page).
 //!
 //! **Transmit watchdog** (issue 76): while the link runs, the driver reads the PTT once
 //! a second. A transmitter keyed well past the end of what the TNC was given (10 s), or
@@ -59,6 +59,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use am_host::caps::FrequencyRange;
+use am_host::frequencies::{AllowedRanges, RadioSegments};
 use am_rig::{check_dial, DialPlan, Flrig, Rig, Rigctld, Segment};
 use serde::Deserialize;
 
@@ -89,15 +90,13 @@ pub struct RigConfig {
     /// Occupied signal as offsets from the dial, Hz.
     #[serde(default)]
     pub signal_hz: [i64; 2],
-    /// Segments the signal must stay inside. Empty: on an amateur link, the amateur band
-    /// that holds the link's frequency (required on HF); otherwise only the dial and
-    /// mode are checked.
+    /// Segments the signal must stay inside, instead of the active mode profile's
+    /// frequency table. Empty: the table applies.
     #[serde(default)]
     pub allowed: Vec<FrequencyRange>,
-    /// Segments for unattended (automatic) operation, used instead of `allowed` in
-    /// unattended operation (issue 73), for example the automatic-control sub-bands of
-    /// US 47 CFR 97.221. Empty: `allowed` applies, except on HF amateur links, which do
-    /// not transmit unattended without them.
+    /// Segments for unattended (automatic) operation, used instead of `allowed` then
+    /// (issue 73), for example the automatic-control sub-bands of US 47 CFR 97.221.
+    /// Empty: `allowed` applies, or the frequency table without that.
     #[serde(default)]
     pub allowed_unattended: Vec<FrequencyRange>,
     /// A good read-back is trusted this long before the next one, seconds (0: read the
@@ -153,30 +152,24 @@ pub const MAX_SLOTS: usize = 15;
 pub const PTT_UNKNOWN_MARGIN: Duration = Duration::from_millis(1500);
 
 impl RigConfig {
+    /// The radio's own segments, for the link's capabilities.
+    #[must_use]
+    pub fn segments(&self) -> RadioSegments {
+        RadioSegments {
+            allowed: self.allowed.clone(),
+            allowed_unattended: self.allowed_unattended.clone(),
+            signal_hz: self.signal_hz,
+        }
+    }
+
     /// Check the configuration: at most [`MAX_SLOTS`] slots, none equal to the calling
-    /// channel, each inside `allowed` when that is given; on an `amateur` link without
-    /// `allowed`, the calling channel and every slot inside a common amateur band, and
-    /// `allowed` required on HF.
+    /// channel, each inside `allowed` when that is given.
     ///
     /// # Errors
     /// What is wrong, for the operator.
-    pub fn check_slots(&self, calling_hz: u64, amateur: bool) -> Result<(), String> {
+    pub fn check_slots(&self, calling_hz: u64) -> Result<(), String> {
         if self.slots_hz.len() > MAX_SLOTS {
             return Err(format!("at most {MAX_SLOTS} slots_hz"));
-        }
-        if amateur && self.allowed.is_empty() {
-            if calling_hz < am_rig::bands::HF_TOP_HZ {
-                return Err(
-                    "an HF amateur link needs `allowed`: the segments this station may use".into(),
-                );
-            }
-            for hz in std::iter::once(calling_hz).chain(self.slots_hz.iter().copied()) {
-                if am_rig::bands::amateur_band(hz).is_none() {
-                    return Err(format!(
-                        "{hz} Hz is not in an amateur band common to all regions; give `allowed`"
-                    ));
-                }
-            }
         }
         let [lo, hi] = self.signal_hz;
         for &hz in &self.slots_hz {
@@ -201,6 +194,8 @@ pub struct RigGuard {
     cfg: RigConfig,
     amateur: bool,
     attended: bool,
+    segments: RadioSegments,
+    ranges: Arc<AllowedRanges>,
     dial_hz: u64,
     rig: Shared,
     good_until: Option<Instant>,
@@ -217,69 +212,47 @@ impl std::fmt::Debug for RigGuard {
 
 impl RigGuard {
     /// A guard for a link tuned to `dial_hz`; `amateur` for a link on amateur bands.
+    /// Until [`RigGuard::set_operation`] gives the frequency table, only the radio's own
+    /// segments are allowed.
     #[must_use]
     pub fn new(cfg: RigConfig, dial_hz: u64, amateur: bool) -> Self {
         Self {
+            segments: cfg.segments(),
             cfg,
             amateur,
             attended: true,
+            ranges: Arc::default(),
             dial_hz,
             rig: Arc::new(Mutex::new(None)),
             good_until: None,
         }
     }
 
-    /// Attended or unattended operation; unattended, `allowed_unattended` applies.
-    pub fn set_attended(&mut self, attended: bool) {
-        if attended != self.attended {
+    /// Attended or unattended operation, and the frequency ranges in use.
+    pub fn set_operation(&mut self, attended: bool, ranges: &Arc<AllowedRanges>) {
+        if attended != self.attended || *ranges != self.ranges {
             self.attended = attended;
+            self.ranges = ranges.clone();
             self.good_until = None;
         }
     }
 
-    fn plan(&self, read_hz: u64) -> DialPlan {
+    fn plan(&self) -> DialPlan {
         let [lo, hi] = self.cfg.signal_hz;
-        let unattended = !self.attended && self.amateur;
-        let allowed = if unattended && !self.cfg.allowed_unattended.is_empty() {
-            self.cfg
-                .allowed_unattended
-                .iter()
-                .map(|r| Segment {
-                    low_hz: r.low_hz,
-                    high_hz: r.high_hz,
-                })
-                .collect()
-        } else if unattended && self.dial_hz < am_rig::bands::HF_TOP_HZ {
-            // Unattended HF without automatic-operation segments: nothing.
-            Vec::new()
-        } else if self.cfg.allowed.is_empty() && self.amateur {
-            // No segments given: the amateur band of the frequency the link is meant to
-            // be on (none: nothing is allowed).
-            am_rig::bands::amateur_band(self.dial_hz)
-                .into_iter()
-                .collect()
-        } else if self.cfg.allowed.is_empty() {
-            // No band plan given: accept wherever the signal falls around the dial.
-            vec![Segment {
-                low_hz: read_hz.saturating_add_signed(lo),
-                high_hz: read_hz.saturating_add_signed(hi),
-            }]
-        } else {
-            self.cfg
-                .allowed
-                .iter()
-                .map(|r| Segment {
-                    low_hz: r.low_hz,
-                    high_hz: r.high_hz,
-                })
-                .collect()
-        };
         DialPlan {
             dial_hz: self.dial_hz,
             tolerance_hz: self.cfg.tolerance_hz,
             signal_hz: (lo, hi),
             modes: self.cfg.modes.clone(),
-            allowed,
+            allowed: self
+                .ranges
+                .for_radio(&self.segments, self.amateur, self.attended)
+                .iter()
+                .map(|r| Segment {
+                    low_hz: r.low_hz,
+                    high_hz: r.high_hz,
+                })
+                .collect(),
         }
     }
 
@@ -411,11 +384,7 @@ impl RigGuard {
             return Ok(());
         }
         self.good_until = None;
-        let read = self
-            .with_rig(|r| r.frequency().map_err(|e| e.to_string()))
-            .await
-            .map_err(|e| format!("rig could not be read back: {e}"))?;
-        let plan = self.plan(read);
+        let plan = self.plan();
         self.with_rig(move |r| check_dial(r, &plan).map_err(|e| e.to_string()))
             .await?;
         self.good_until = Some(Instant::now() + Duration::from_secs(self.cfg.recheck_s));
@@ -426,6 +395,7 @@ impl RigGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use am_host::frequencies::Region;
 
     #[test]
     fn config_defaults() {
@@ -435,38 +405,48 @@ mod tests {
         assert_eq!((c.tolerance_hz, c.recheck_s, c.tune), (100, 0, false));
         assert!(c.watchdog);
         assert_eq!(c.max_keyed_s, 60);
-        let g = RigGuard::new(c.clone(), 144_800_000, false);
-        let p = g.plan(144_800_050);
-        assert_eq!(p.allowed[0].low_hz, 144_800_050);
-        // On an amateur link without `allowed`, the band is the limit.
-        let g = RigGuard::new(c.clone(), 144_800_000, true);
-        let p = g.plan(147_000_000);
-        assert_eq!(
-            (p.allowed[0].low_hz, p.allowed[0].high_hz),
-            (144_000_000, 146_000_000)
-        );
-        assert!(RigGuard::new(c.clone(), 146_520_000, true)
-            .plan(0)
-            .allowed
-            .is_empty());
-        // Unattended (issue 73): the unattended segments where given; none on HF
-        // without them.
+        // Without segments of its own, the profile's frequency table applies.
+        let set = am_host::ProfileSet::builtin();
+        let ranges = Arc::new(AllowedRanges::new(
+            set.get("licensed").unwrap(),
+            Some(Region::Cept),
+            None,
+        ));
+        let on = |g: &RigGuard, hz: u64| {
+            g.plan()
+                .allowed
+                .iter()
+                .any(|s| s.low_hz <= hz && hz <= s.high_hz)
+        };
+        let mut g = RigGuard::new(c.clone(), 144_800_000, true);
+        assert!(g.plan().allowed.is_empty(), "no table yet");
+        g.set_operation(true, &ranges);
+        assert!(on(&g, 144_800_000) && on(&g, 7_050_000) && !on(&g, 146_520_000));
+        // Unattended (issue 73): the ranges marked for it, on HF too.
+        g.set_operation(false, &ranges);
+        assert!(on(&g, 14_105_000) && !on(&g, 7_050_000));
+        let mut g = RigGuard::new(c.clone(), 869_525_000, false);
+        g.set_operation(false, &ranges);
+        assert!(on(&g, 869_525_000) && !on(&g, 144_800_000));
+        // Its own segments replace the table; `allowed` alone covers unattended HF.
         let mut u = c;
         u.allowed = vec![FrequencyRange {
             low_hz: 14_000_000,
             high_hz: 14_350_000,
         }];
         let mut g = RigGuard::new(u.clone(), 14_105_000, true);
-        assert_eq!(g.plan(14_105_000).allowed.len(), 1);
-        g.set_attended(false);
-        assert!(g.plan(14_105_000).allowed.is_empty());
+        g.set_operation(false, &ranges);
+        assert_eq!(g.plan().allowed.len(), 1);
+        assert!(on(&g, 14_200_000));
         u.allowed_unattended = vec![FrequencyRange {
             low_hz: 14_101_000,
             high_hz: 14_112_000,
         }];
         let mut g = RigGuard::new(u, 14_105_000, true);
-        g.set_attended(false);
-        assert_eq!(g.plan(14_105_000).allowed[0].low_hz, 14_101_000);
+        g.set_operation(true, &ranges);
+        assert!(on(&g, 14_200_000));
+        g.set_operation(false, &ranges);
+        assert!(on(&g, 14_105_000) && !on(&g, 14_200_000));
         assert!(toml::from_str::<RigConfig>("kind = \"omnirig\"\naddress = \"x\"\n").is_err());
     }
 
@@ -478,26 +458,15 @@ mod tests {
              slots_hz = [14_107_000, 14_109_000]\n",
         )
         .unwrap();
-        assert!(c.check_slots(14_105_000, true).is_ok());
-        assert!(c.check_slots(14_107_000, true).is_err());
+        assert!(c.check_slots(14_105_000).is_ok());
+        assert!(c.check_slots(14_107_000).is_err());
         let mut out = c.clone();
         out.slots_hz.push(14_110_000);
-        assert!(out
-            .check_slots(14_105_000, true)
-            .unwrap_err()
-            .contains("outside"));
-        // Without `allowed`: HF amateur links are refused, VHF needs an amateur band.
+        assert!(out.check_slots(14_105_000).unwrap_err().contains("outside"));
+        // Without `allowed`, the frequency table decides when the link transmits.
         let mut open = c.clone();
         open.allowed.clear();
-        assert!(open
-            .check_slots(14_105_000, true)
-            .unwrap_err()
-            .contains("HF"));
-        assert!(open.check_slots(14_105_000, false).is_ok());
-        open.slots_hz = vec![144_900_000];
-        assert!(open.check_slots(144_800_000, true).is_ok());
-        open.slots_hz = vec![147_000_000];
-        assert!(open.check_slots(144_800_000, true).is_err());
+        assert!(open.check_slots(14_105_000).is_ok());
         let g = RigGuard::new(c, 14_105_000, true);
         assert_eq!(g.slot_hz(14_105_000, 0), Some(14_105_000));
         assert_eq!(g.slot_hz(14_105_000, 2), Some(14_109_000));

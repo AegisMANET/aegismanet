@@ -72,6 +72,7 @@ impl Driver for Confirming {
                 leaf: false,
                 slots: 0,
                 duty_cycle_permille: None,
+                segments: Default::default(),
             };
             let (tx, mut out) = mpsc::channel::<Vec<u8>>(1);
             let id = ctx.sink.up_confirming("radio", caps, tx, None).await;
@@ -102,6 +103,7 @@ impl Driver for Confirming {
 
 async fn node(medium: &str, me: usize, drop: bool) -> Node {
     let mut cfg = NodeConfig::default();
+    cfg.mode.region = Some(am_host::frequencies::Region::Cept);
     cfg.node.state_dir = std::env::temp_dir().join(format!(
         "am-tx-report-{}",
         am_host::util::hex(&am_host::util::random_bytes::<8>())

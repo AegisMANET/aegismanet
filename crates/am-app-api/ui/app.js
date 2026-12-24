@@ -415,7 +415,12 @@ async function saveFile() {
 }
 async function applyPending(save) {
   if (!isDirty()) return;
-  try { await pending.apply(); } catch (e) { if (e && e.message) showErr(e.message); show(current, true); refreshSaved(); return; }
+  try { await pending.apply(); } catch (e) {
+    if (e && e.message) showErr(e.message);
+    // `keep`: nothing was lost on the node's side, so leave the edits to be corrected.
+    if (!(e && e.keep)) show(current, true);
+    refreshSaved(); return;
+  }
   if (save) await saveFile(); else { showOk("Applied"); refreshSaved(); }
   show(current, true);
 }
@@ -833,17 +838,19 @@ function neighbours(r) {
     el("p", { class: "muted" }, "Names come from each node's admin, at discovery on LAN, Wi-Fi, BLE and backbone links. A node met only over long-range radio shows its id."));
 }
 
+let freqProfile = null; // the profile the Frequencies page shows, kept across reloads of it
+
 const views = {
   async status(v) {
     const [s, r] = await Promise.all([api("GET", "/status"), api("GET", "/router").catch(() => null)]);
     learnNames(r); showNodeName(s.name);
     v.replaceChildren(table(["", ""], [
       ["Node", nodeName(s)], ["Node id", el("code", {}, s.node_id)], ["Version", s.version], ["Up", dur(s.uptime_s)],
-      ["Profile", [s.profile + " / " + s.mesh_mode, " ", pageLink("mode", "change")]],
+      ["Profile", [s.profile + " / " + s.mesh_mode, " ", pageLink("policy", "change")]],
       ["Links up", [String(s.links), " ", pageLink("links", "details")]],
-      ["Policy", s.components.policy], ["Forwarder", s.components.forwarder], ["Store", s.components.store],
+      ["Policy", [s.components.policy, " ", pageLink("router", "change")]], ["Forwarder", [s.components.forwarder, " ", pageLink("router", "change")]], ["Store", s.components.store],
       ["Amateur mode", s.amateur_mode ? "on, " + s.callsign + " (declared " + new Date(s.licence_declared_ms).toLocaleString() + ")" : "off"],
-      ["Operation", [s.attended ? "attended" : "unattended", " ", pageLink("mode", "change")]],
+      ["Operation", [s.attended ? "attended" : "unattended", " ", pageLink("policy", "change")]],
       ["Radio silence", s.radio_silence ? el("span", { class: "bad" }, "ordered: no radio link transmits") : "no"],
     ].concat(r && r.gateways ? [["Internet gateways", [gatewaySummary(r), " ", pageLink("gateways", "details and map")]]] : [])));
     if (r) v.append(el("h3", {}, "Nodes in contact"), neighbours(r));
@@ -853,7 +860,7 @@ const views = {
   async gateways(v) {
     const [s, r] = await Promise.all([api("GET", "/status"), api("GET", "/router").catch(() => null)]);
     learnNames(r);
-    if (!r) { v.replaceChildren(el("p", {}, "The active forwarder has no status to show. Choose the 'dtn' forwarder on the ", pageLink("mode", "Mode page"), ".")); return; }
+    if (!r) { v.replaceChildren(el("p", {}, "The active forwarder has no status to show. Choose the 'dtn' forwarder on the ", pageLink("router", "Router page"), ".")); return; }
     v.replaceChildren(el("h3", {}, "Gateways heard nearby"), gatewayTable(r));
     if (r.backbone && r.backbone.map) v.append(el("h3", {}, "Gateway map"), gatewayMap(r.backbone.map));
     if (r.backbone && r.backbone.driver) v.append(thisGateway(s, r));
@@ -975,8 +982,9 @@ const views = {
       peers.refresh(x.instances);
     }));
   },
-  async mode(v, ctx) {
-    const [p, c, s, am] = await Promise.all([api("GET", "/profiles"), api("GET", "/components"), api("GET", "/status"), api("GET", "/amateur")]);
+  // Radio Policy: the mode profile, emergencies, amateur mode and unattended operation.
+  async policy(v, ctx) {
+    const [p, op, s, am] = await Promise.all([api("GET", "/profiles"), api("GET", "/operator"), api("GET", "/status"), api("GET", "/amateur")]);
     if (ctx.stale()) return;
     // Everyone sees the settings; only an admin can change them.
     const ro = !me.admin;
@@ -987,7 +995,7 @@ const views = {
     const actNow = async (method, path, body) => {
       if (isDirty() && !confirm("The other changes on this page are not applied yet and will be lost. Go on?")) return;
       try { await api(method, path, body); } catch { return; }
-      show("mode", true); refreshSaved();
+      show("policy", true); refreshSaved();
     };
     const amateurAct = (method, body) => actNow(method, "/amateur", body);
     // Attended or unattended operation: the operator's choice, changed only here.
@@ -997,10 +1005,24 @@ const views = {
       b.disabled = ro;
       return b;
     };
+    const unattended = []; // { link, sel, was }
+    const unattendedPick = (link, mode, label) => {
+      const x = el("select", { "aria-label": label }, [["off", "Off: does not transmit"], ["respond-only", "Answer only: answers stations that call"], ["full", "Fully on: as when attended"]]
+        .map(([k, t]) => { const o = el("option", { value: k }, t); if (k === mode) o.selected = true; return o; }));
+      x.disabled = ro;
+      const u = { link, sel: x, was: mode };
+      x.addEventListener("change", () => { x.classList.toggle("changed", x.value !== u.was); updateBar(); });
+      unattended.push(u);
+      return x;
+    };
     const operation = el("fieldset", {}, el("legend", {}, "Operation"),
       el("div", { class: "choice", role: "group", "aria-label": "Operation" },
         opButton("Attended Operation", true), opButton("Unattended Operation", false)),
-      el("p", { class: "muted" }, "In unattended operation, each amateur link follows its unattended setting in the node's configuration file: off (does not transmit, the default), respond-only or full. Other links are not affected."));
+      el("p", { class: "muted" }, "In unattended operation, each amateur link does what you choose here, in the ranges marked for it on the ",
+        pageLink("frequencies", "Frequencies page"), ". Other links are not affected."),
+      table(["Amateur link", "In unattended operation"], [
+        ...op.links.map((l) => [l.link + (l.up ? "" : " (not up)"), unattendedPick(l.link, l.mode, "Unattended operation of " + l.link)]),
+        [op.links.length ? "Any other amateur link" : "Every amateur link", unattendedPick(null, op.unattended, "Unattended operation of other amateur links")]]));
     const amateur = am.enabled
       ? el("fieldset", {}, el("legend", {}, "Amateur mode"),
           el("p", {}, "On for " + am.callsign + ", declared " + new Date(am.declared_ms).toLocaleString() + "."),
@@ -1024,29 +1046,18 @@ const views = {
         if (!inEmergency && !confirm("Declare an emergency on this node?")) return;
         if (isDirty() && !confirm("The other changes on this page are not applied yet and will be lost. Go on?")) return;
         await api("PUT", "/mesh-mode", { mode: inEmergency ? "normal" : "emergency" });
-        show("mode", true); refreshSaved();
+        show("policy", true); refreshSaved();
       } } }, inEmergency ? "End emergency" : "Declare emergency"));
-    // Staged settings: profile, policy, forwarder. Amateur mode and operation have
-    // their own buttons.
-    const pick = (which) => el("select", { "aria-label": which }, c.available[which].map((k) => { const o = el("option", { value: k }, k); if (k === c.active[which].kind) o.selected = true; return o; }));
-    const pol = pick("policy"), fwd = pick("forwarder");
-    for (const x of [sel, pol, fwd]) x.disabled = ro;
-    const was = { profile: sel.value, policy: pol.value, forwarder: fwd.value };
-    const now = () => ({ profile: sel.value, policy: pol.value, forwarder: fwd.value });
-    const mark = () => {
-      const n = now();
-      sel.classList.toggle("changed", n.profile !== was.profile);
-      pol.classList.toggle("changed", n.policy !== was.policy); fwd.classList.toggle("changed", n.forwarder !== was.forwarder);
-      updateBar();
-    };
-    for (const x of [sel, pol, fwd]) x.addEventListener("change", mark);
+    // Staged settings: the profile and the unattended choices. Amateur mode, emergency and
+    // operation have their own buttons.
+    sel.disabled = ro;
+    sel.addEventListener("change", () => { sel.classList.toggle("changed", sel.value !== p.active); updateBar(); });
+    const changed = () => unattended.filter((u) => u.sel.value !== u.was);
     setPending({
-      dirty: () => JSON.stringify(now()) !== JSON.stringify(was),
+      dirty: () => sel.value !== p.active || changed().length > 0,
       apply: async () => {
-        const n = now();
-        if (n.policy !== was.policy) await api("PUT", "/components/policy", { kind: n.policy, config: {} });
-        if (n.forwarder !== was.forwarder) await api("PUT", "/components/forwarder", { kind: n.forwarder, config: {} });
-        if (n.profile !== was.profile) await api("PUT", "/profile", { id: n.profile });
+        for (const u of changed()) await api("PUT", "/operator/unattended", { link: u.link, mode: u.sel.value });
+        if (sel.value !== p.active) await api("PUT", "/profile", { id: sel.value });
       },
     });
     v.replaceChildren(
@@ -1055,8 +1066,171 @@ const views = {
         table(["Id", "Description", "Mesh mode", "Licence"], p.profiles.map((x) => [x.id, x.description, x.mesh_mode, x.requires_licence ? "required" : "none"]))),
       meshMode,
       amateur,
-      operation,
-      el("fieldset", {}, el("legend", {}, "Components"), el("div", {}, el("label", {}, "Policy ", pol)), el("div", {}, el("label", {}, "Forwarder ", fwd))));
+      operation);
+  },
+  // Each mode profile's frequency table: rows of the Aegis frequency plan, which can only
+  // be switched on or off, and the operator's own. Edits to several profiles can be
+  // staged together.
+  async frequencies(v, ctx) {
+    const f = await api("GET", "/frequencies");
+    if (ctx.stale()) return;
+    const ro = !me.admin;
+    const CARRIER = { amateur: "Amateur", "licence-free": "Licence-free" };
+    const BASIS = { conducted: "conducted", erp: "ERP", eirp: "EIRP" };
+    const mhz = (hz) => (hz == null ? "" : String(hz / 1e6));
+    const watts = (mw) => (mw == null ? "" : String(mw / 1000));
+    // The staged copy of each profile's table; user rows hold the text as typed.
+    const draft = new Map(f.profiles.map((p) => [p.id, { ...p,
+      aegis: p.rows.filter((r) => r.source === "aegis").map((r) => ({ ...r, choice: r.choice ?? null, was: r.choice ?? null })),
+      user: p.rows.filter((r) => r.source === "user").map((r) => ({ name: r.name, carrier: r.carrier, low: mhz(r.low_hz), high: mhz(r.high_hz),
+        enabled: r.enabled, unattended: r.unattended, power: watts(r.power_mw), unattendedPower: watts(r.unattended_power_mw), basis: r.power_basis || "conducted" })) }]));
+    const userKey = (p) => JSON.stringify(p.user);
+    const loaded = new Map([...draft].map(([id, p]) => [id, userKey(p)]));
+    // The region decides which plan rows start on; a row the operator switched stays so.
+    let region = f.region || "", regionWas = region;
+    const starts = (r) => r.plan_enabled && (!r.regions || r.regions.includes(region));
+    const isOn = (r) => r.choice ?? starts(r);
+    const isChanged = (p) => p.aegis.some((r) => r.choice !== r.was) || userKey(p) !== loaded.get(p.id);
+    if (!draft.has(freqProfile)) freqProfile = f.active;
+    const shown = () => draft.get(freqProfile);
+
+    const bad = (p, r, what) => { const e = new Error(p.title + ", '" + (r.name.trim() || "unnamed range") + "': " + what); e.keep = true; return e; };
+    const body = (p) => {
+      const hz = (r, t, what) => { const n = Math.round(Number(t) * 1e6); if (!t || !(n > 0)) throw bad(p, r, "enter the " + what + " frequency in MHz."); return n; };
+      const mw = (r, t) => { if (t === "") return null; const n = Math.round(Number(t) * 1000); if (!(n > 0)) throw bad(p, r, "a power limit is at least 0.001 W; leave it empty if there is none."); return n; };
+      return {
+        aegis: Object.fromEntries(p.aegis.filter((r) => r.choice !== null).map((r) => [r.id, r.choice])),
+        user: p.user.map((r) => {
+          if (!r.name.trim()) throw bad(p, r, "give it a name.");
+          const low_hz = hz(r, r.low, "lowest"), high_hz = hz(r, r.high, "highest");
+          if (low_hz >= high_hz) throw bad(p, r, "the lowest frequency must be below the highest.");
+          const ham = r.carrier === "amateur";
+          return { name: r.name, carrier: r.carrier, low_hz, high_hz, enabled: r.enabled, unattended: ham && r.unattended,
+            power_mw: mw(r, r.power), unattended_power_mw: ham && r.unattended ? mw(r, r.unattendedPower) : null, power_basis: r.basis };
+        }),
+      };
+    };
+    setPending({
+      dirty: () => region !== regionWas || [...draft.values()].some(isChanged),
+      apply: async () => {
+        const todo = [...draft.values()].filter(isChanged).map((p) => [p, body(p)]);
+        if (region !== regionWas) { await api("PUT", "/region", { region: region || null }); regionWas = region; }
+        for (const [p, b] of todo) {
+          try { await api("PUT", "/frequencies/" + encodeURIComponent(p.id), b); } catch (e) { e.keep = true; throw e; }
+          for (const r of p.aegis) r.was = r.choice;
+          loaded.set(p.id, userKey(p));
+        }
+      },
+    });
+
+    const none = () => el("span", { class: "muted" }, "not set");
+    const box = (r, key, label, after) => {
+      const c = el("input", { type: "checkbox", "aria-label": label });
+      c.checked = r[key]; c.disabled = ro;
+      c.addEventListener("change", () => { r[key] = c.checked; updateBar(); if (after) after(); });
+      return c;
+    };
+    const field = (r, key, label, attrs) => {
+      const i = el("input", { "aria-label": label, ...attrs });
+      i.value = r[key]; i.disabled = ro;
+      i.addEventListener("input", () => { r[key] = i.value; updateBar(); });
+      return i;
+    };
+    const pick = (r, key, label, choices, after) => {
+      const x = el("select", { "aria-label": label }, choices.map(([k, t]) => { const o = el("option", { value: k }, t); if (k === r[key]) o.selected = true; return o; }));
+      x.disabled = ro;
+      x.addEventListener("change", () => { r[key] = x.value; updateBar(); if (after) after(); });
+      return x;
+    };
+    const num = { type: "number", step: "any", min: "0" };
+    const cell = (c) => el("td", {}, c);
+    const row = (on, cells) => el("tr", { class: on ? "" : "off" }, cells);
+    const aegisRow = (r) => {
+      const ham = r.carrier === "amateur";
+      const power = (mw) => (mw == null ? none() : watts(mw) + " W " + BASIS[r.power_basis || "conducted"]);
+      const c = el("input", { type: "checkbox", "aria-label": "Use " + r.name });
+      c.checked = isOn(r); c.disabled = ro;
+      c.addEventListener("change", () => { r.choice = c.checked; updateBar(); draw(); });
+      c.classList.toggle("changed", r.choice !== r.was);
+      const reset = () => { r.choice = null; updateBar(); draw(); };
+      return row(isOn(r), [cell(c), cell("Aegis"), cell([r.name, r.note ? el("div", { class: "note muted" }, r.note) : null]), cell(CARRIER[r.carrier]), cell(mhz(r.low_hz)), cell(mhz(r.high_hz)), cell(ham ? (r.unattended ? "yes" : "no") : "\u2013"),
+        cell(power(r.power_mw)), cell(ham && r.unattended ? (r.unattended_power_mw == null ? none() : power(r.unattended_power_mw)) : "\u2013"),
+        cell(r.choice === null ? "" : ro ? el("span", { class: "muted" }, "set by the operator")
+          : el("button", { class: "act", type: "button", title: "You switched this row yourself, so the region does not change it. Reset follows the plan and region again.", "aria-label": "Reset " + r.name, on: { click: reset } }, "Reset"))]);
+    };
+    const userRow = (p, r) => {
+      const n = r.name || "new range", ham = r.carrier === "amateur";
+      return row(r.enabled, [cell(box(r, "enabled", "Use " + n, draw)), cell("User"), cell(field(r, "name", "Name", { size: 16, maxlength: 40, placeholder: "name" })),
+        cell(pick(r, "carrier", "Carrier of " + n, p.carriers.map((c) => [c, CARRIER[c]]), draw)),
+        cell(field(r, "low", "Lowest frequency of " + n + ", MHz", num)), cell(field(r, "high", "Highest frequency of " + n + ", MHz", num)),
+        cell(ham ? box(r, "unattended", "Use " + n + " in unattended operation", draw) : "\u2013"),
+        cell([field(r, "power", "Power limit of " + n + ", W", { ...num, class: "power" }), " W ", pick(r, "basis", "Power basis of " + n, Object.entries(BASIS))]),
+        cell(ham && r.unattended ? [field(r, "unattendedPower", "Unattended power limit of " + n + ", W", { ...num, class: "power" }), " W"] : "\u2013"),
+        cell(ro ? "" : el("button", { class: "act", type: "button", on: { click: () => { p.user.splice(p.user.indexOf(r), 1); updateBar(); draw(); } } }, "Remove"))]);
+    };
+    const profile = el("select", { "aria-label": "Mode profile" }, f.profiles.map((p) => {
+      const o = el("option", { value: p.id }, p.title + (p.id === f.active ? " (in use)" : "")); if (p.id === freqProfile) o.selected = true; return o; }));
+    profile.addEventListener("change", () => { freqProfile = profile.value; draw(); });
+    const regionSel = el("select", { "aria-label": "Region" }, [{ id: "", title: "Not set" }, ...f.regions].map((x) => {
+      const o = el("option", { value: x.id }, x.title); if (x.id === region) o.selected = true; return o; }));
+    regionSel.disabled = ro;
+    regionSel.addEventListener("change", () => { region = regionSel.value; regionSel.classList.toggle("changed", region !== regionWas); updateBar(); draw(); });
+    const regionNote = el("p", { role: "status" });
+    const from = el("select", { "aria-label": "Profile to copy from" });
+    const copy = () => {
+      const p = shown(), src = draft.get(from.value);
+      if (!src) return;
+      const have = new Set(p.user.map((r) => JSON.stringify(r)));
+      const fits = src.user.filter((r) => p.carriers.includes(r.carrier));
+      const fresh = fits.filter((r) => !have.has(JSON.stringify(r)));
+      p.user.push(...fresh.map((r) => ({ ...r })));
+      const why = [];
+      if (fits.length > fresh.length) why.push((fits.length - fresh.length) + " already here");
+      if (src.user.length > fits.length) why.push((src.user.length - fits.length) + " for links this profile does not use");
+      showOk((fresh.length ? "Copied " + fresh.length + " user range" + (fresh.length === 1 ? "" : "s") : "Nothing to copy: " + src.title + " has " + (src.user.length ? "no new user ranges" : "no user ranges"))
+        + (why.length ? " (" + why.join(", ") + ")" : ""));
+      updateBar(); draw();
+    };
+    const add = () => {
+      const p = shown();
+      p.user.push({ name: "", carrier: p.carriers.includes("amateur") ? "amateur" : p.carriers[0], low: "", high: "", enabled: true, unattended: false, power: "", unattendedPower: "", basis: "conducted" });
+      updateBar(); draw();
+      const names = tbl.querySelectorAll("input[aria-label=Name]"); names[names.length - 1].focus();
+    };
+    const tbl = el("div");
+    const draw = () => {
+      const p = shown();
+      const kept = from.value;
+      regionNote.className = region ? "muted" : "warn";
+      regionNote.textContent = region
+        ? "The region decides which licence-free Aegis rows start switched on, in every mode profile. Your own ranges and the rows you switched yourself stay as they are. Countries differ, so check the rows against your national rules."
+        : "Choose the region this node operates in. Until then, 2.4 GHz is the only licence-free Aegis row that starts switched on.";
+      from.replaceChildren(...f.profiles.filter((x) => x.id !== p.id).map((x) => { const o = el("option", { value: x.id }, x.title); if (x.id === kept) o.selected = true; return o; }));
+      // A redraw replaces the control that caused it: put the focus back on its successor.
+      const label = tbl.contains(document.activeElement) ? document.activeElement.getAttribute("aria-label") : null;
+      tbl.replaceChildren(el("table", { class: "freq" },
+        el("tr", {}, ["Use", "Source", "Band", "Type", "From (MHz)", "To (MHz)", "Unattended", "Power limit", "Unattended power limit", ""].map((h) => el("th", {}, h))),
+        p.aegis.map(aegisRow), p.user.map((r) => userRow(p, r))));
+      if (label) [...tbl.querySelectorAll("[aria-label]")].find((x) => x.getAttribute("aria-label") === label)?.focus();
+    };
+    draw();
+    const own = (r) => r.own.allowed.length || r.own.allowed_unattended.length;
+    v.replaceChildren(
+      ro ? el("p", { class: "muted" }, "Only an administrator of this node can change these settings.") : "",
+      el("p", {}, "Attached radios transmit only in the ranges switched on here. Each mode profile has its own table. In unattended operation, amateur links keep to the ranges marked Unattended."),
+      el("p", { class: "muted" }, "Aegis rows come from the project's frequency plan and can only be switched on or off. To change one, switch it off and add your own."),
+      el("p", { class: "muted" }, "Power limits are for your reference: the node cannot read or set a radio's power. Set it on the radio."),
+      el("div", { class: "toolbar" }, el("label", {}, "Region ", regionSel)), regionNote,
+      el("div", { class: "toolbar" }, el("label", {}, "Mode profile ", profile),
+        ro ? "" : el("span", {}, el("button", { class: "act", type: "button", on: { click: copy } }, "Copy from"), " ", from, el("span", { class: "muted" }, " user ranges only")),
+        ro ? "" : el("button", { class: "act", type: "button", on: { click: add } }, "Add a range")),
+      tbl,
+      el("h3", {}, "Attached radios"),
+      f.radios.length ? table(["Link", "Type", "Frequency", "Ranges from", "May transmit now"], f.radios.map((r) => [r.link, CARRIER[r.carrier],
+        r.frequency_hz ? mhz(r.frequency_hz) + " MHz" : el("span", { class: "warn" }, "not configured, so not checked"),
+        own(r) ? ["its own driver settings ", el("span", { class: "muted" }, "(allowed, allowed_unattended), not this page")] : "this page",
+        r.may_transmit ? el("span", { class: "ok" }, "yes") : [el("span", { class: "bad" }, "no"), ": " + r.reasons.join("; ")]]))
+        : el("p", { class: "muted" }, "No attached radio is up."));
   },
   async messages(v, ctx) {
     if (!formDefs) formDefs = await api("GET", "/forms").catch(() => []);
@@ -1186,15 +1360,34 @@ const views = {
       lists);
   },
   async router(v, ctx) {
+    // The policy and forwarder, staged; below them the status, redrawn on a timer.
+    const c = await api("GET", "/components");
+    if (ctx.stale()) return;
+    const pick = (which) => {
+      const x = el("select", { "aria-label": which }, c.available[which].map((k) => { const o = el("option", { value: k }, k); if (k === c.active[which].kind) o.selected = true; return o; }));
+      x.disabled = !me.admin;
+      x.addEventListener("change", () => { x.classList.toggle("changed", x.value !== c.active[which].kind); updateBar(); });
+      return x;
+    };
+    const picks = { policy: pick("policy"), forwarder: pick("forwarder") };
+    const changed = () => Object.keys(picks).filter((w) => picks[w].value !== c.active[w].kind);
+    setPending({
+      dirty: () => changed().length > 0,
+      apply: async () => { for (const w of changed()) await api("PUT", "/components/" + w, { kind: picks[w].value, config: {} }); },
+    });
+    const live = el("div");
+    v.replaceChildren(el("fieldset", {}, el("legend", {}, "Components"),
+      el("div", { class: "toolbar" }, el("label", {}, "Policy ", picks.policy), el("label", {}, "Forwarder ", picks.forwarder)),
+      me.admin ? "" : el("p", { class: "muted" }, "Only an administrator of this node can change these settings.")), live);
     const draw = async () => {
       const r = await api("GET", "/router");
       learnNames(r);
       if (ctx.stale()) return;
-      if (!r) { v.replaceChildren(el("p", {}, "The active forwarder has no status to show. Choose the 'dtn' forwarder on the ", pageLink("mode", "Mode page"), ".")); return; }
+      if (!r) { live.replaceChildren(el("p", {}, "The active forwarder has no status to show. Choose the 'dtn' forwarder above.")); return; }
       const c = r.counters;
       const tiers = Object.entries(r.store.by_tier).map(([k, n]) => k + " " + n).join(", ");
       const kv = (pairs) => table(["", ""], pairs);
-      redraw(v,
+      redraw(live,
         el("p", { class: "muted" }, "Refreshes every 2 s. Node " + (r.name ? r.name + " (" + r.node_id + ")" : r.node_id) + ", " + r.policy + " routing, " + r.mode + " mode, up " + dur(r.uptime_s) + "."),
         el("h3", {}, "Contacts"),
         r.contacts.length ? table(["Peer", "Carrier", "Link", "State", "Open for", "Last heard", "Sent", "Received", "In flight", "Retries"],
@@ -1246,7 +1439,7 @@ const views = {
     const draw = async () => {
       const r = await api("GET", "/radio-log?limit=500");
       if (ctx.stale()) return;
-      if (!r) { v.replaceChildren(el("p", {}, "The active forwarder keeps no radio log. Choose the 'dtn' forwarder on the ", pageLink("mode", "Mode page"), ".")); return; }
+      if (!r) { v.replaceChildren(el("p", {}, "The active forwarder keeps no radio log. Choose the 'dtn' forwarder on the ", pageLink("router", "Router page"), ".")); return; }
       for (const x of r.stations) if (x.name) nodeNames[x.peer] = x.name;
       const tl = only ? r.timeline.filter((e) => e.peer === only) : r.timeline;
       const st = (x) => { const [t, c, why] = status[x.status] || [x.status, "", ""]; return el("span", { class: c, title: why }, t); };
@@ -1338,18 +1531,22 @@ const MENU = [
   { id: "me", label: "My identity", pages: [["me", "My identity"]], when: () => !!me.person },
   { id: "messages", label: "Messages", pages: [["messages", "Inbox and send"], ["directory", "Find people"]] },
   { id: "network", label: "Network", pages: [["status", "Overview"], ["gateways", "Gateways"], ["router", "Router"], ["radio", "Radio log", () => hasRadio], ["links", "Links"]] },
-  { id: "setup", label: "Node setup", pages: [["drivers", "Drivers"], ["mode", "Mode and licence"], ["users", "People", () => me.admin], ["events", "Event log", () => me.admin]],
+  { id: "setup", label: "Radio", pages: [["policy", "Radio Policy"], ["frequencies", "Frequencies"], ["drivers", "Drivers"], ["events", "Event log", () => me.admin]],
     // In emergency mode the screen is kept to what most people need.
     when: () => !emergency || me.admin },
+  { id: "people", label: "People", pages: [["users", "People"]], when: () => me.admin },
 ];
 // The sections and pages this person sees now, in order: messages first in an emergency.
 function menu() {
-  const order = emergency ? ["messages", "me", "network", "setup"] : ["me", "messages", "network", "setup"];
+  const order = emergency ? ["messages", "me", "network", "setup", "people"] : ["me", "messages", "network", "setup", "people"];
   return order.map((id) => MENU.find((g) => g.id === id))
     .filter((g) => !g.when || g.when())
     .map((g) => ({ ...g, pages: g.pages.filter(([, , ok]) => !ok || ok()) }))
     .filter((g) => g.pages.length);
 }
+// Pages that were renamed, so that old links and bookmarks still work.
+const RENAMED = { mode: "policy" };
+const pageInUrl = () => { const p = location.hash.replace(/^#\/?/, ""); return RENAMED[p] || p; };
 const pageAllowed = (name) => menu().some((g) => g.pages.some(([p]) => p === name));
 function defaultPage() { return emergency ? "messages" : me.person ? "me" : "status"; }
 const lastInSection = {};
@@ -1374,7 +1571,7 @@ function drawTabs() {
 function pageLink(page, text) { return el("a", { href: "#/" + page }, text); }
 window.addEventListener("hashchange", () => {
   if (!me) return;
-  const p = location.hash.replace(/^#\/?/, "");
+  const p = pageInUrl();
   if (p === current) return;
   if (!pageAllowed(p) || !show(p)) history.replaceState(null, "", "#/" + current);
 });
@@ -1568,7 +1765,7 @@ async function start() {
   setEmergency(pref === null ? emergencyByNode : pref === "1");
   $("#emergency-toggle").classList.remove("hidden");
   $("#sign-out").classList.remove("hidden");
-  const asked = location.hash.replace(/^#\/?/, "");
+  const asked = pageInUrl();
   show(asked && pageAllowed(asked) ? asked : defaultPage(), true);
   if (st.name) showNodeName(st.name);
   refreshSaved();

@@ -154,16 +154,23 @@ fn fake_rigctld(dial: std::sync::Arc<std::sync::atomic::AtomicU64>) -> u16 {
 #[tokio::test]
 async fn rig_read_back_holds_frames_while_off_frequency() {
     use std::sync::atomic::{AtomicU64, Ordering};
-    let dial = std::sync::Arc::new(AtomicU64::new(145_500_000));
+    let dial = std::sync::Arc::new(AtomicU64::new(868_300_000));
     let rig_port = fake_rigctld(dial.clone());
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     let extra = format!(
-        "frequency_hz = 144800000\n[rig]\nkind = 'rigctld'\naddress = '127.0.0.1:{rig_port}'\nmodes = ['FM']\nsignal_hz = [-8000, 8000]\n"
+        "frequency_hz = 869525000\n[rig]\nkind = 'rigctld'\naddress = '127.0.0.1:{rig_port}'\nmodes = ['FM']\nsignal_hz = [-8000, 8000]\n"
     );
     let n = node_with(port, "reference-node", None, &extra).await;
     let (mut tnc, _) = l.accept().await.unwrap();
     wait_link(&n).await;
+    let env = n.links()[0].envelope.clone();
+    assert!(
+        !env.may_transmit && env.reasons[0].contains("no region"),
+        "{env:?}"
+    );
+    n.set_region(Some(am_host::frequencies::Region::Cept));
+    assert!(n.links()[0].envelope.may_transmit);
     let send = |body: &str| {
         let sub: am_host::Submission = serde_json::from_str(&format!(
             r#"{{"class":"chat","destination":{{"kind":"channel","name":"x"}},"body":"{body}"}}"#
@@ -188,7 +195,7 @@ async fn rig_read_back_holds_frames_while_off_frequency() {
         n.drivers()
     );
     // Back on frequency: the next frame goes out.
-    dial.store(144_800_050, Ordering::SeqCst);
+    dial.store(869_525_050, Ordering::SeqCst);
     send("two");
     let got = tokio::time::timeout(Duration::from_secs(2), tnc.read(&mut buf))
         .await
@@ -272,24 +279,11 @@ async fn the_watchdog_unkeys_a_stuck_transmitter() {
     n.shutdown();
 }
 
-/// Issue 76: an HF amateur link needs its segments; without rig control the operator
-/// is told the frequency is not verified.
+/// Issue 76: without rig control the operator is told the frequency is not verified.
 #[tokio::test]
-async fn hf_without_segments_is_refused_and_no_rig_is_flagged() {
+async fn no_rig_is_flagged() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
-    let n = node_with(
-        port,
-        "amateur-tnc",
-        Some("EA4XX"),
-        "frequency_hz = 14_105_000\n[rig]\nkind = 'rigctld'\naddress = '127.0.0.1:1'\n",
-    )
-    .await;
-    let d = &n.drivers()[0].status;
-    assert_eq!(d.state, am_host::driver::DriverState::Failed, "{d:?}");
-    assert!(d.detail.contains("HF"), "{d:?}");
-    n.shutdown();
-
     let n = node_with(
         port,
         "amateur-tnc",
@@ -415,5 +409,81 @@ async fn a_portable_callsign_is_sent_in_an_id_frame() {
         1,
         "one ID frame, not one per frame"
     );
+    n.shutdown();
+}
+
+/// A fake rigctld with its dial on 14.105 MHz.
+fn hf_rigctld() -> u16 {
+    use std::io::{BufRead, BufReader, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(s) = s else { break };
+            std::thread::spawn(move || {
+                let mut w = s.try_clone().unwrap();
+                for line in BufReader::new(s).lines() {
+                    let Ok(line) = line else { break };
+                    let out = match line.trim() {
+                        "f" => "14105000\n",
+                        "m" => "PKTUSB\n3000\n",
+                        "t" => "0\n",
+                        _ => "RPRT 0\n",
+                    };
+                    if w.write_all(out.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// An HF radio without segments of its own follows the profile's frequency table: with
+/// the operator's choice of full unattended operation it transmits there unattended, and
+/// stops when the operator switches the range off.
+#[tokio::test(flavor = "multi_thread")]
+async fn hf_follows_the_frequency_table_unattended() {
+    use am_host::frequencies::ProfileFrequencies;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let n = node_with(
+        port,
+        "amateur-tnc",
+        None,
+        &format!(
+            "frequency_hz = 14_105_000\n[rig]\nkind = 'rigctld'\naddress = '127.0.0.1:{}'\nsignal_hz = [300, 2700]\n",
+            hf_rigctld()
+        ),
+    )
+    .await;
+    n.enable_amateur("EA4XX", true, "licensed").unwrap();
+    let (mut tnc, _) = l.accept().await.unwrap();
+    wait_link(&n).await;
+    assert!(!n.links()[0].envelope.may_transmit, "off by default");
+    let link = n.links()[0].id.clone();
+    n.set_unattended(Some(&link), am_host::config::UnattendedMode::Full)
+        .unwrap();
+    let env = n.links()[0].envelope.clone();
+    assert!(env.may_transmit, "{env:?}");
+    n.submit(&am_host::Principal::user("u"), chat(), None)
+        .unwrap();
+    assert!(!tnc_frames(&mut tnc, 1500).await.is_empty());
+
+    let off = ProfileFrequencies {
+        aegis: [("am-20m".to_string(), false)].into(),
+        ..Default::default()
+    };
+    n.set_frequencies("licensed", off).unwrap();
+    let env = n.links()[0].envelope.clone();
+    assert!(
+        !env.may_transmit && env.reasons[0].contains("14.105 MHz"),
+        "{env:?}"
+    );
+    n.set_frequencies("licensed", ProfileFrequencies::default())
+        .unwrap();
+    assert!(n.links()[0].envelope.may_transmit);
+    assert!(n.config().mode.frequencies.is_empty());
     n.shutdown();
 }

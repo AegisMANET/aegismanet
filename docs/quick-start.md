@@ -287,7 +287,7 @@ To start the node whenever you log in, turn on **AegisMANET Node** in **Settings
 Then, on each computer:
 
 1. Open <http://127.0.0.1:8470/> on that computer and sign in as `admin`.
-2. Open **Node setup**, then **Drivers**. All drivers are off at first.
+2. Open **Radio**, then **Drivers**. All drivers are off at first.
 3. Tick **Enabled** for `lan` and press **Apply and Save**. The state changes to
    `running`, and the detail ends in `discovering`.
 
@@ -322,7 +322,7 @@ The web page has no encryption (TLS) yet, so leave it on `127.0.0.1`.
 - **The network keeps its devices apart.** Hotel, office and guest Wi-Fi often do. Try a
   home router or a phone hotspot.
 - **They are on different networks,** or connected by a VPN. Discovery doesn't cross
-  routers. Under **Node setup**, **Drivers**, add the other computer by IP address under
+  routers. Under **Radio**, **Drivers**, add the other computer by IP address under
   **Peers by address**.
 
 For more detail in the log, set the environment variable `RUST_LOG` to `debug` and start

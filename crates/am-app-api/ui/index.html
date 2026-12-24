@@ -54,6 +54,11 @@
   .pre { white-space: pre-wrap; }
   body.emergency header { border-top: 6px solid #dc2626; }
   #emergency-toggle.on { background: #dc2626; color: #fff; border-color: #dc2626; }
+  table.freq td { white-space: nowrap; } table.freq .note { white-space: normal; min-width: 14rem; max-width: 24rem; }
+  main:has(> #v-frequencies:not(.hidden)) { max-width: 1400px; }
+  table.freq input[type=number] { width: 6.5rem; } table.freq input.power { width: 5rem; }
+  table.freq tr.off td { opacity: .55; } table.freq tr.off td:first-child, table.freq tr.off td:last-child { opacity: 1; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: .4rem 1.5rem; align-items: center; margin: .5rem 0; }
   .formgrid { display: grid; grid-template-columns: max-content 1fr; gap: .3rem .6rem; align-items: start; margin: .5rem 0; }
 </style>
 </head>
@@ -124,7 +129,8 @@
   <section id="v-radio" class="view hidden"></section>
   <section id="v-links" class="view hidden"></section>
   <section id="v-drivers" class="view hidden"></section>
-  <section id="v-mode" class="view hidden"></section>
+  <section id="v-policy" class="view hidden"></section>
+  <section id="v-frequencies" class="view hidden"></section>
   <section id="v-messages" class="view hidden"></section>
   <section id="v-users" class="view hidden"></section>
   <section id="v-events" class="view hidden"><p class="muted">Node events since you signed in, newest first: messages, links, drivers and configuration changes.</p><div id="log"></div></section>

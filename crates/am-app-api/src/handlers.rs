@@ -7,7 +7,7 @@ use am_host::config::{ComponentRef, DriverConfig};
 use am_host::message::{Flow, MessageId};
 use am_host::node::NodeEvent;
 use am_host::store::Query;
-use am_host::{ModeProfile, Submission};
+use am_host::{CarrierClass, InterfaceKind, ModeProfile, Submission};
 use axum::extract::{Path, Query as Q, State};
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -608,6 +608,140 @@ pub async fn set_operator(
 ) -> R {
     admin(&st, &h)?;
     st.node.set_attended(b.attended);
+    ok()
+}
+
+/// Attended or unattended operation, and what each amateur link does unattended: the
+/// links that are up, and choices kept for links or drivers that are not.
+pub async fn operator(State(st): State<AppState>, h: HeaderMap) -> R {
+    principal(&st, &h)?;
+    let op = st.node.config().operator;
+    let mut links: Vec<Value> = Vec::new();
+    let up: Vec<String> = st
+        .node
+        .links()
+        .into_iter()
+        .filter(|l| l.caps.carrier == CarrierClass::Amateur)
+        .map(|l| l.id)
+        .collect();
+    for id in &up {
+        links.push(json!({ "link": id, "mode": op.unattended_for(id), "up": true }));
+    }
+    for (id, mode) in &op.unattended_links {
+        // A driver's entry is what its links show, unless they have their own.
+        let shown = up
+            .iter()
+            .any(|l| l == id || l.split_once('/').is_some_and(|(i, _)| i == id));
+        if !shown {
+            links.push(json!({ "link": id, "mode": mode, "up": false }));
+        }
+    }
+    Ok(Json(json!({
+        "attended": op.attended,
+        "unattended": op.unattended,
+        "links": links,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct UnattendedBody {
+    /// Link id or driver name; without one, every amateur link with no choice of its own.
+    #[serde(default)]
+    link: Option<String>,
+    mode: am_host::config::UnattendedMode,
+}
+
+/// Choose what amateur links do in unattended operation (admin).
+pub async fn set_unattended(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<UnattendedBody>,
+) -> R {
+    admin(&st, &h)?;
+    st.node.set_unattended(b.link.as_deref(), b.mode)?;
+    ok()
+}
+
+/// Every profile's frequency table, and the attached radios with the segments their own
+/// driver settings give them.
+pub async fn frequencies(State(st): State<AppState>, h: HeaderMap) -> R {
+    principal(&st, &h)?;
+    let mode = st.node.config().mode;
+    let (region, changes) = (mode.region, mode.frequencies);
+    let profiles: Vec<_> = st
+        .node
+        .profiles()
+        .iter()
+        .map(|p| {
+            let carriers: Vec<_> = [CarrierClass::LicenceFree, CarrierClass::Amateur]
+                .into_iter()
+                .filter(|&c| p.legal_rule(c).permitted)
+                .collect();
+            json!({
+                "id": p.id,
+                "title": p.title,
+                "carriers": carriers,
+                "rows": am_host::frequencies::table(p, region, changes.get(&p.id)),
+            })
+        })
+        .collect();
+    let radios: Vec<_> = st
+        .node
+        .links()
+        .into_iter()
+        .filter(|l| {
+            l.caps.interface == InterfaceKind::AttachedRadio
+                && matches!(
+                    l.caps.carrier,
+                    CarrierClass::Amateur | CarrierClass::LicenceFree
+                )
+        })
+        .map(|l| {
+            json!({
+                "link": l.id,
+                "carrier": l.caps.carrier,
+                "frequency_hz": l.caps.frequencies.first().map(|f| f.low_hz),
+                "own": l.caps.segments,
+                "may_transmit": l.envelope.may_transmit,
+                "reasons": l.envelope.reasons,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "active": st.node.active_profile().id,
+        "region": region,
+        "regions": am_host::frequencies::Region::ALL
+            .iter()
+            .map(|(id, title)| json!({ "id": id, "title": title }))
+            .collect::<Vec<_>>(),
+        "profiles": profiles,
+        "radios": radios,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct RegionBody {
+    /// Null: not set.
+    region: Option<am_host::frequencies::Region>,
+}
+
+/// Choose the region, or clear it (admin): which plan rows start switched on.
+pub async fn set_region(State(st): State<AppState>, h: HeaderMap, Json(b): Json<RegionBody>) -> R {
+    admin(&st, &h)?;
+    st.node.set_region(b.region);
+    ok()
+}
+
+/// Replace the operator's part of a profile's frequency table (admin): which Aegis plan
+/// rows are switched on or off, and the operator's own rows.
+pub async fn set_frequencies(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Path(profile): Path<String>,
+    Json(b): Json<am_host::frequencies::ProfileFrequencies>,
+) -> R {
+    admin(&st, &h)?;
+    st.node.set_frequencies(&profile, b)?;
     ok()
 }
 

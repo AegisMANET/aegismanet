@@ -95,8 +95,8 @@ pub struct KissConfig {
     /// Declared largest payload per frame (defaults: 240 amateur, 255 reference node).
     #[serde(default)]
     pub mtu: Option<usize>,
-    /// Declared frequency in Hz (operator-set radios: shown to the operator, used by the
-    /// policy once regional tables exist).
+    /// Declared frequency in Hz. The link transmits only if it is in a range that the
+    /// mode profile's frequency table has switched on, or in the rig's own `allowed`.
     #[serde(default)]
     pub frequency_hz: Option<u64>,
     /// The most of any hour this station may transmit, in permille, where the operator
@@ -130,7 +130,7 @@ impl KissDriver {
             ));
         }
         if let (Some(r), Some(hz)) = (&cfg.rig, cfg.frequency_hz) {
-            r.check_slots(hz, cfg.profile == RadioProfile::AmateurTnc)
+            r.check_slots(hz)
                 .map_err(|e| HostError::Config(format!("rig: {e}")))?;
         }
         if cfg.ssid.is_some_and(|s| s > 15) {
@@ -174,6 +174,12 @@ impl KissDriver {
                     .collect()
             })
             .unwrap_or_default();
+        let segments = self
+            .cfg
+            .rig
+            .as_ref()
+            .map(crate::rig::RigConfig::segments)
+            .unwrap_or_default();
         match self.cfg.profile {
             RadioProfile::AmateurTnc => LinkCapabilities {
                 interface: InterfaceKind::AttachedRadio,
@@ -195,6 +201,7 @@ impl KissDriver {
                 leaf: false,
                 slots: self.slot_count(),
                 duty_cycle_permille: self.cfg.duty_cycle_permille,
+                segments,
             },
             RadioProfile::ReferenceNode => LinkCapabilities {
                 interface: InterfaceKind::AttachedRadio,
@@ -220,6 +227,7 @@ impl KissDriver {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 },
+                segments,
             },
         }
     }
@@ -514,8 +522,12 @@ impl KissDriver {
                         continue;
                     }
                     if let Some(g) = guard.as_mut() {
-                        // Unattended operation: the unattended segments apply (issue 73).
-                        g.set_attended(op_call.borrow().attended);
+                        // Attended or unattended operation, each with its own ranges
+                        // (issue 73), as they are now.
+                        {
+                            let op = op_call.borrow();
+                            g.set_operation(op.attended, &op.ranges);
+                        }
                         match g.clear_to_send().await {
                             Ok(()) if refused => {
                                 refused = false;
