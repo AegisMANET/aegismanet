@@ -4,25 +4,22 @@
 
 .DESCRIPTION
   Builds am-node in release mode, stages it with AppxManifest.xml and the logo
-  assets, packs it with makeappx.exe and, when a certificate is given, signs it with
-  signtool.exe. Both tools come with the Windows 10/11 SDK. The package lands in
-  target\packages\.
+  assets and packs it with makeappx.exe. The tools come with the Windows 10/11 SDK.
+  The package lands in target\packages\.
 
   Windows only installs signed MSIX packages, and the certificate subject must equal
-  -Publisher. For local testing, -DevCert creates a self-signed certificate in your
-  user store, signs with it and exports the .cer; import that .cer into
-  "Trusted People" (Local Machine) once before installing.
+  -Publisher. Releases are signed in CI, after this script. For local testing, -DevCert
+  creates a self-signed certificate in your user store, signs with it and exports the
+  .cer; import that .cer into "Trusted People" (Local Machine) once before installing.
 
 .EXAMPLE
   .\build-msix.ps1                                   # unsigned, x64
   .\build-msix.ps1 -DevCert                          # self-signed, for local testing
-  .\build-msix.ps1 -Target aarch64-pc-windows-msvc -CertPath ci.pfx -CertPassword $env:PFX_PASS -Publisher "CN=…"
+  .\build-msix.ps1 -Target aarch64-pc-windows-msvc -Publisher "CN=…"   # to sign afterwards
 #>
 param(
   [string]$Target = "x86_64-pc-windows-msvc",
   [string]$Publisher = "CN=AegisMANET Development",
-  [string]$CertPath,
-  [string]$CertPassword,
   [switch]$DevCert
 )
 $ErrorActionPreference = "Stop"
@@ -87,10 +84,6 @@ if ($DevCert) {
   if ($LASTEXITCODE) { throw "signtool failed" }
   Write-Host "Signed with a self-signed certificate. Once, as administrator:"
   Write-Host "  Import-Certificate -FilePath `"$cer`" -CertStoreLocation Cert:\LocalMachine\TrustedPeople"
-} elseif ($CertPath) {
-  & (Find-SdkTool "signtool.exe") sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 `
-    /f $CertPath /p $CertPassword $msix
-  if ($LASTEXITCODE) { throw "signtool failed" }
 } else {
   Write-Warning "Package is unsigned; Windows will not install it until it is signed."
 }

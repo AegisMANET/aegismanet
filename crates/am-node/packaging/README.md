@@ -76,11 +76,31 @@ Signing:
   the certificate is public: it is in the signature, and macOS can show it for the
   background item. `install.command` is a script, which Apple can't notarize, so
   macOS may still ask for "Open Anyway" when it is double-clicked.
-- **Windows.** Windows installs only signed MSIX packages, and the certificate subject
-  must match `-Publisher`. Pass `-CertPath` and `-CertPassword` for a real
-  certificate, or `-DevCert` for a self-signed one for local testing. In CI, set the
-  `MSIX_PFX_BASE64` and `MSIX_PFX_PASSWORD` secrets and the `MSIX_PUBLISHER` variable.
-  Without them, CI signs with a throwaway self-signed certificate.
+- **Windows.** Windows installs only signed MSIX packages. For a local test, build with
+  `-DevCert`, which signs with a self-signed certificate. Publicly trusted signing keys
+  must be kept in hardware or a cloud service, so a new certificate does not come as a
+  `.pfx` file. CI signs with [Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/),
+  and only on `main` and `v*` tags. Set these six repository variables, all or none;
+  without them CI uses a throwaway self-signed certificate and warns. None is a secret:
+
+  | Variable | Value |
+  | --- | --- |
+  | `MSIX_PUBLISHER` | The complete subject of the certificate, exactly as the certificate profile shows it (`CN=…, O=…, …`) |
+  | `AZURE_TENANT_ID` | Directory (tenant) ID of the Microsoft Entra app registration that CI signs in as |
+  | `AZURE_CLIENT_ID` | Application (client) ID of that app registration |
+  | `ARTIFACT_SIGNING_ENDPOINT` | The endpoint for the account's region, such as `https://weu.codesigning.azure.net` |
+  | `ARTIFACT_SIGNING_ACCOUNT` | Name of the Artifact Signing account |
+  | `ARTIFACT_SIGNING_PROFILE` | Name of its Public Trust certificate profile |
+
+  The app registration needs the role "Artifact Signing Certificate Profile Signer" on
+  that profile, and a federated credential for this repository's `windows-signing`
+  environment. It needs no client secret. In the repository's settings, let only `main`
+  and `v*` tags use that environment.
+
+  Don't change `MSIX_PUBLISHER` once a release is out. Windows derives the package's
+  identity from it, so a new value makes a different app: it does not update the old
+  one or see its data. The name on the certificate is public, and Windows shows it.
+  SmartScreen can still warn about new downloads until they have built up a reputation.
 - **Debian.** The package is not signed. Sign it if it goes into an apt repository.
 
 Packaged behaviour to know about:
