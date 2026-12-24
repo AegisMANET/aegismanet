@@ -46,14 +46,19 @@ A changed profile can also be wrong, so have someone who knows the local rules c
 ## Amateur mode
 
 Amateur mode is off until the operator turns it on, under **Radio**, **Radio
-Policy**. The operator enters a callsign and accepts this declaration:
+Policy**, and accepts this declaration:
 
 > I hold a valid amateur radio licence for this callsign. I will operate this station only
 > within the privileges of that licence and the rules of the country where it transmits,
 > and I am responsible for its transmissions.
 
 The software can't check a license. It records that the declaration was made, and when.
-Changing the callsign clears it.
+
+**The callsign is entered in one place,** each person's **My identity** page. It labels that
+person's messages. The administrator who turns amateur mode on is the station's operator,
+and the station sends their callsign on air. When they change it, it changes on air too. If
+they remove it, amateur mode turns off, because the station can't identify itself. Another
+administrator can put their own callsign on air from the **Radio Policy** page.
 
 On amateur links:
 

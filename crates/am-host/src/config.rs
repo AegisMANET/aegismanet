@@ -212,8 +212,12 @@ pub struct OperatorSection {
     /// Amateur callsign, if the operator holds a licence.
     #[serde(default)]
     pub callsign: Option<String>,
+    /// Identity id of the person whose callsign the station uses. `callsign` then follows
+    /// what they enter on their My identity page. Without it, `callsign` stands alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
     /// When the operator declared that they hold a licence for `callsign` (ms since the
-    /// Unix epoch). Amateur mode needs both; changing the callsign clears it.
+    /// Unix epoch). Amateur mode needs both.
     #[serde(default)]
     pub licence_declared_ms: Option<u64>,
     /// Attended operation (`true`) or unattended operation (`false`), as the operator
@@ -258,6 +262,7 @@ impl Default for OperatorSection {
     fn default() -> Self {
         Self {
             callsign: None,
+            person: None,
             licence_declared_ms: None,
             attended: false,
             obsolete_attended_for_s: serde::de::IgnoredAny,
@@ -294,13 +299,14 @@ impl OperatorSection {
 /// The statement an operator accepts to enable amateur mode.
 pub const LICENCE_DECLARATION: &str = "I hold a valid amateur radio licence for this callsign. I will operate this station only within the privileges of that licence and the rules of the country where it transmits, and I am responsible for its transmissions.";
 
-/// Normalise and check a callsign: 3-10 characters of A-Z, 0-9 and '/', with a digit.
+/// Normalise and check a callsign: 3-16 characters of A-Z, 0-9 and '/', with a digit.
+/// The length leaves room for a prefix and a suffix (`EA8/W1ABC/P`).
 ///
 /// # Errors
 /// [`HostError::Refused`] for anything that cannot be a callsign.
 pub fn normalise_callsign(c: &str) -> Result<String, HostError> {
     let c = c.trim().to_ascii_uppercase();
-    let ok = (3..=10).contains(&c.len())
+    let ok = (3..=16).contains(&c.len())
         && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '/')
         && c.chars().any(|ch| ch.is_ascii_digit());
     if ok {

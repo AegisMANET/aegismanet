@@ -3,8 +3,11 @@
 //! A person's callsign is their own declaration that they hold an amateur licence; the
 //! node does not check it. It labels the messages they write here (see
 //! [`crate::message::MessageRecord::label`]), so that relays know they are not carried
-//! for someone without a licence. It is separate from the operator's callsign, which the
-//! station sends on air. It stays at this node.
+//! for someone without a licence. It stays at this node.
+//!
+//! This is the only place a callsign is entered. The station sends its operator's
+//! callsign on air: `[operator] person` in the configuration says whose that is, and
+//! `[operator] callsign` follows it (see [`crate::Node::set_person_callsign`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
