@@ -1267,6 +1267,18 @@ async fn frequencies_and_unattended_choice() {
         .iter()
         .all(|r| r["source"] == "aegis"));
 
+    let eu = |rows: Vec<serde_json::Value>| {
+        rows.iter().find(|r| r["id"] == "lf-eu-869p").unwrap()["enabled"] == true
+    };
+    assert!(!eu(table("unlicensed").await), "no region chosen");
+    let path = "/api/v1/region";
+    assert_eq!(put(path, &t.user, r#"{"region":"cept"}"#).await, 403);
+    assert_eq!(put(path, &t.admin, r#"{"region":"cept"}"#).await, 200);
+    assert!(eu(table("unlicensed").await) && eu(table("licensed").await));
+    assert_ne!(put(path, &t.admin, r#"{"region":"mars"}"#).await, 200);
+    assert_eq!(put(path, &t.admin, r#"{"region":null}"#).await, 200);
+    assert!(!eu(table("unlicensed").await));
+
     let path = "/api/v1/operator/unattended";
     assert_eq!(put(path, &t.user, r#"{"mode":"full"}"#).await, 403);
     assert_eq!(put(path, &t.admin, r#"{"mode":"full"}"#).await, 200);

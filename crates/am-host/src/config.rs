@@ -381,6 +381,10 @@ pub struct ModeSection {
     /// Extra or overriding profiles (`*.toml`).
     #[serde(default)]
     pub profiles_dir: Option<PathBuf>,
+    /// Where the node operates (`cept` or `americas`): decides which licence-free ranges
+    /// of the Aegis frequency plan start switched on. Without it, only 2.4 GHz does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<crate::frequencies::Region>,
     /// The operator's changes to each profile's frequency table, by profile id
     /// (`[mode.frequencies.licensed]`). Without any, the Aegis frequency plan applies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -392,6 +396,7 @@ impl Default for ModeSection {
         Self {
             profile: default_profile(),
             profiles_dir: None,
+            region: None,
             frequencies: BTreeMap::new(),
         }
     }
@@ -603,7 +608,7 @@ mod tests {
         assert!(c.mode.frequencies.is_empty());
         assert!(!toml::to_string_pretty(&c).unwrap().contains("frequencies"));
         let c: NodeConfig = toml::from_str(
-            "[mode.frequencies.licensed]\naegis = { am-20m = false }\n\
+            "[mode]\nregion = 'cept'\n[mode.frequencies.licensed]\naegis = { am-20m = false }\n\
              [[mode.frequencies.licensed.user]]\nname = '2 m, US'\ncarrier = 'amateur'\n\
              low_hz = 146_000_000\nhigh_hz = 148_000_000\nunattended = true\n\
              power_mw = 50_000\nunattended_power_mw = 10_000\npower_basis = 'eirp'\n",

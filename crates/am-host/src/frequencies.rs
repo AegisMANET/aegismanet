@@ -5,6 +5,9 @@
 //! project's band plan). The operator cannot edit a plan row, but can switch it on or
 //! off, and can add rows of their own; both are kept per profile under
 //! `[mode.frequencies.<profile>]` in the configuration file ([`ProfileFrequencies`]).
+//! The region the operator chose (`[mode] region`, [`Region`]) decides only which plan
+//! rows start switched on. Until there is one, the only licence-free row that does is
+//! the worldwide 2.4 GHz band.
 //! A profile's table lists only the carrier classes the profile permits.
 //!
 //! The table is a set of defaults the operator can change, not a limit of its own: any
@@ -40,6 +43,22 @@ pub enum PowerBasis {
     Erp,
     /// Radiated, relative to an isotropic antenna.
     Eirp,
+}
+
+/// Where the node operates, as the operator chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Region {
+    /// Europe: the countries that follow the CEPT recommendations.
+    Cept,
+    /// The Americas.
+    Americas,
+}
+
+impl Region {
+    /// Every region, with its name for people.
+    pub const ALL: [(Self, &'static str); 2] =
+        [(Self::Cept, "Europe (CEPT)"), (Self::Americas, "Americas")];
 }
 
 /// Who wrote a row.
@@ -128,6 +147,8 @@ impl Band {
 struct PlanBand {
     id: String,
     #[serde(default)]
+    regions: Vec<Region>,
+    #[serde(default)]
     note: String,
     name: String,
     carrier: CarrierClass,
@@ -162,8 +183,9 @@ fn plan() -> &'static [PlanBand] {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileFrequencies {
-    /// Aegis plan rows switched on or off, by row id. A row not listed keeps the plan's
-    /// own setting; ids this version does not know are ignored.
+    /// Aegis plan rows the operator switched on or off, by row id. A row not listed
+    /// follows the plan and the region; a row listed stays as it is when the region
+    /// changes. Ids this version does not know are ignored.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub aegis: BTreeMap<String, bool>,
     /// The operator's own rows.
@@ -189,8 +211,7 @@ impl ProfileFrequencies {
         self.user.iter().try_for_each(Band::validate)
     }
 
-    /// Checked and tidied for storing: names trimmed, and plan rows that are set as the
-    /// plan has them left out.
+    /// Checked and tidied for storing: names trimmed.
     ///
     /// # Errors
     /// A bad row, or a plan row id that does not exist.
@@ -206,8 +227,6 @@ impl ProfileFrequencies {
                 )));
             }
         }
-        self.aegis
-            .retain(|id, on| plan().iter().any(|p| p.id == *id && p.enabled != *on));
         Ok(self)
     }
 }
@@ -225,11 +244,27 @@ pub struct Row {
     pub band: Band,
     /// The plan's remark.
     pub note: String,
+    /// Plan rows: how the plan has it, before the region and the operator's choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_enabled: Option<bool>,
+    /// Plan rows: the regions it starts switched on in; empty: any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<Region>,
+    /// Plan rows: the operator's own choice, if they made one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<bool>,
 }
 
 /// The whole table of `profile`: the plan's rows, then the operator's.
 #[must_use]
-pub fn table(profile: &ModeProfile, changes: Option<&ProfileFrequencies>) -> Vec<Row> {
+pub fn table(
+    profile: &ModeProfile,
+    region: Option<Region>,
+    changes: Option<&ProfileFrequencies>,
+) -> Vec<Row> {
+    let choice = |id: &str| changes.and_then(|c| c.aegis.get(id).copied());
+    let here =
+        |p: &PlanBand| p.regions.is_empty() || region.is_some_and(|r| p.regions.contains(&r));
     let aegis = plan().iter().map(|p| Row {
         source: Source::Aegis,
         id: Some(p.id.clone()),
@@ -238,21 +273,25 @@ pub fn table(profile: &ModeProfile, changes: Option<&ProfileFrequencies>) -> Vec
             carrier: p.carrier,
             low_hz: p.low_hz,
             high_hz: p.high_hz,
-            enabled: changes
-                .and_then(|c| c.aegis.get(&p.id).copied())
-                .unwrap_or(p.enabled),
+            enabled: choice(&p.id).unwrap_or(p.enabled && here(p)),
             unattended: p.unattended,
             power_mw: p.power_mw,
             unattended_power_mw: p.unattended_power_mw,
             power_basis: p.power_basis,
         },
         note: p.note.clone(),
+        plan_enabled: Some(p.enabled),
+        regions: p.regions.clone(),
+        choice: choice(&p.id),
     });
     let user = changes.into_iter().flat_map(|c| &c.user).map(|b| Row {
         source: Source::User,
         id: None,
         band: b.clone(),
         note: String::new(),
+        plan_enabled: None,
+        regions: Vec::new(),
+        choice: None,
     });
     aegis
         .chain(user)
@@ -264,6 +303,8 @@ pub fn table(profile: &ModeProfile, changes: Option<&ProfileFrequencies>) -> Vec
 /// a signal across the edge of two rows is inside.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AllowedRanges {
+    /// The region the operator chose.
+    pub region: Option<Region>,
     /// Amateur links, attended operation.
     pub amateur: Vec<FrequencyRange>,
     /// Amateur links, unattended operation.
@@ -293,14 +334,19 @@ fn joined<'a>(bands: impl Iterator<Item = &'a Band>) -> Vec<FrequencyRange> {
 impl AllowedRanges {
     /// The ranges of `profile`'s table that are switched on.
     #[must_use]
-    pub fn new(profile: &ModeProfile, changes: Option<&ProfileFrequencies>) -> Self {
-        let rows = table(profile, changes);
+    pub fn new(
+        profile: &ModeProfile,
+        region: Option<Region>,
+        changes: Option<&ProfileFrequencies>,
+    ) -> Self {
+        let rows = table(profile, region, changes);
         let on = |carrier| {
             rows.iter()
                 .map(|r| &r.band)
                 .filter(move |b| b.enabled && b.carrier == carrier)
         };
         Self {
+            region,
             amateur: joined(on(CarrierClass::Amateur)),
             amateur_unattended: joined(on(CarrierClass::Amateur).filter(|b| b.unattended)),
             licence_free: joined(on(CarrierClass::LicenceFree)),
@@ -402,7 +448,7 @@ mod tests {
             assert!(ids.insert(&p.id), "{} twice", p.id);
         }
         let set = ProfileSet::builtin();
-        for r in table(set.get("licensed").unwrap(), None) {
+        for r in table(set.get("licensed").unwrap(), None, None) {
             r.band.validate().unwrap();
             assert!(r.band.carrier == CarrierClass::Amateur || !r.band.unattended);
         }
@@ -411,12 +457,56 @@ mod tests {
     #[test]
     fn a_profile_lists_only_carriers_it_permits() {
         let set = ProfileSet::builtin();
-        let free = AllowedRanges::new(set.get("unlicensed").unwrap(), None);
+        let free = AllowedRanges::new(set.get("unlicensed").unwrap(), Some(Region::Cept), None);
         assert!(free.amateur.is_empty() && inside(&free.licence_free, 869_525_000));
-        let ham = AllowedRanges::new(set.get("licensed").unwrap(), None);
+        let ham = AllowedRanges::new(set.get("licensed").unwrap(), None, None);
         assert!(inside(&ham.amateur, 7_050_000) && !inside(&ham.amateur_unattended, 7_050_000));
         assert!(inside(&ham.amateur_unattended, 14_105_000));
         assert!(!inside(&ham.amateur, 437_000_000), "off by default");
+    }
+
+    #[test]
+    fn the_region_decides_which_plan_rows_start_on() {
+        let set = ProfileSet::builtin();
+        let free = set.get("unlicensed").unwrap();
+        let on = |region, c: Option<&ProfileFrequencies>| -> Vec<String> {
+            table(free, region, c)
+                .into_iter()
+                .filter(|r| r.band.enabled)
+                .filter_map(|r| r.id)
+                .collect()
+        };
+        assert_eq!(on(None, None), ["lf-2g4"], "worldwide only");
+        assert_eq!(
+            on(Some(Region::Cept), None),
+            ["lf-2g4", "lf-eu-869p", "lf-eu-868", "lf-eu-433"]
+        );
+        assert_eq!(on(Some(Region::Americas), None), ["lf-2g4", "lf-us-915"]);
+        // The operator's own choices stay when the region changes, also one that is the
+        // same as a region's starting point.
+        let c = ProfileFrequencies {
+            aegis: [
+                ("lf-eu-868".to_string(), false),
+                ("lf-us-915".to_string(), true),
+            ]
+            .into(),
+            user: vec![],
+        }
+        .normalised()
+        .unwrap();
+        assert_eq!(on(None, Some(&c)), ["lf-2g4", "lf-us-915"]);
+        assert_eq!(
+            on(Some(Region::Americas), Some(&c)),
+            ["lf-2g4", "lf-us-915"]
+        );
+        assert_eq!(
+            on(Some(Region::Cept), Some(&c)),
+            ["lf-2g4", "lf-eu-869p", "lf-eu-433", "lf-us-915"]
+        );
+        // Amateur rows do not depend on the region.
+        let ham = set.get("licensed").unwrap();
+        let ranges = |r| AllowedRanges::new(ham, r, None).amateur;
+        assert_eq!(ranges(None), ranges(Some(Region::Americas)));
     }
 
     #[test]
@@ -424,13 +514,12 @@ mod tests {
         let set = ProfileSet::builtin();
         let ham = set.get("licensed").unwrap();
         let c = ProfileFrequencies {
-            aegis: [("am-20m".to_string(), false), ("am-2m".to_string(), true)].into(),
+            aegis: [("am-20m".to_string(), false)].into(),
             user: vec![user(146_000_000, 148_000_000, false)],
         }
         .normalised()
         .unwrap();
-        assert_eq!(c.aegis.len(), 1, "am-2m is on in the plan already");
-        let a = AllowedRanges::new(ham, Some(&c));
+        let a = AllowedRanges::new(ham, None, Some(&c));
         assert!(!inside(&a.amateur, 14_105_000));
         // The plan's 144-146 and the user's 146-148 are one range.
         assert!(a
@@ -438,7 +527,10 @@ mod tests {
             .iter()
             .any(|r| (r.low_hz, r.high_hz) == (144_000_000, 148_000_000)));
         assert!(!inside(&a.amateur_unattended, 147_000_000));
-        assert_eq!(table(ham, Some(&c)).last().unwrap().source, Source::User);
+        assert_eq!(
+            table(ham, None, Some(&c)).last().unwrap().source,
+            Source::User
+        );
     }
 
     #[test]
@@ -468,7 +560,7 @@ mod tests {
     #[test]
     fn a_radio_with_its_own_segments_uses_them() {
         let set = ProfileSet::builtin();
-        let a = AllowedRanges::new(set.get("licensed").unwrap(), None);
+        let a = AllowedRanges::new(set.get("licensed").unwrap(), None, None);
         let r = |low_hz, high_hz| FrequencyRange { low_hz, high_hz };
         let none = RadioSegments::default();
         assert_eq!(a.for_radio(&none, true, true), a.amateur);

@@ -153,11 +153,16 @@ impl PolicyProvider for BaselinePolicy {
             #[allow(clippy::cast_precision_loss)] // for display
             let mhz = hz as f64 / 1e6;
             reasons.push(format!(
-                "{mhz} MHz is not in a range switched on for {} (Radio > Frequencies)",
+                "{mhz} MHz is not in a range switched on for {} (Radio > Frequencies){}",
                 if amateur && !ctx.attended {
                     "unattended operation"
                 } else {
                     "this mode"
+                },
+                if !amateur && ctx.ranges.region.is_none() {
+                    "; no region is chosen there"
+                } else {
+                    ""
                 }
             ));
         }
@@ -231,7 +236,9 @@ mod tests {
     }
 
     fn ctx<'a>(p: &'a ModeProfile, call: Option<&'a str>, build: bool) -> PolicyContext<'a> {
-        let ranges = Box::leak(Box::new(crate::frequencies::AllowedRanges::new(p, None)));
+        let ranges = Box::leak(Box::new(crate::frequencies::AllowedRanges::new(
+            p, None, None,
+        )));
         PolicyContext {
             ranges,
             profile: p,

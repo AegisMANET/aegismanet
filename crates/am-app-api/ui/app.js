@@ -1081,12 +1081,16 @@ const views = {
     const watts = (mw) => (mw == null ? "" : String(mw / 1000));
     // The staged copy of each profile's table; user rows hold the text as typed.
     const draft = new Map(f.profiles.map((p) => [p.id, { ...p,
-      aegis: p.rows.filter((r) => r.source === "aegis").map((r) => ({ ...r, was: r.enabled })),
+      aegis: p.rows.filter((r) => r.source === "aegis").map((r) => ({ ...r, choice: r.choice ?? null, was: r.choice ?? null })),
       user: p.rows.filter((r) => r.source === "user").map((r) => ({ name: r.name, carrier: r.carrier, low: mhz(r.low_hz), high: mhz(r.high_hz),
         enabled: r.enabled, unattended: r.unattended, power: watts(r.power_mw), unattendedPower: watts(r.unattended_power_mw), basis: r.power_basis || "conducted" })) }]));
     const userKey = (p) => JSON.stringify(p.user);
     const loaded = new Map([...draft].map(([id, p]) => [id, userKey(p)]));
-    const isChanged = (p) => p.aegis.some((r) => r.enabled !== r.was) || userKey(p) !== loaded.get(p.id);
+    // The region decides which plan rows start on; a row the operator switched stays so.
+    let region = f.region || "", regionWas = region;
+    const starts = (r) => r.plan_enabled && (!r.regions || r.regions.includes(region));
+    const isOn = (r) => r.choice ?? starts(r);
+    const isChanged = (p) => p.aegis.some((r) => r.choice !== r.was) || userKey(p) !== loaded.get(p.id);
     if (!draft.has(freqProfile)) freqProfile = f.active;
     const shown = () => draft.get(freqProfile);
 
@@ -1095,7 +1099,7 @@ const views = {
       const hz = (r, t, what) => { const n = Math.round(Number(t) * 1e6); if (!t || !(n > 0)) throw bad(p, r, "enter the " + what + " frequency in MHz."); return n; };
       const mw = (r, t) => { if (t === "") return null; const n = Math.round(Number(t) * 1000); if (!(n > 0)) throw bad(p, r, "a power limit is at least 0.001 W; leave it empty if there is none."); return n; };
       return {
-        aegis: Object.fromEntries(p.aegis.map((r) => [r.id, r.enabled])),
+        aegis: Object.fromEntries(p.aegis.filter((r) => r.choice !== null).map((r) => [r.id, r.choice])),
         user: p.user.map((r) => {
           if (!r.name.trim()) throw bad(p, r, "give it a name.");
           const low_hz = hz(r, r.low, "lowest"), high_hz = hz(r, r.high, "highest");
@@ -1107,12 +1111,13 @@ const views = {
       };
     };
     setPending({
-      dirty: () => [...draft.values()].some(isChanged),
+      dirty: () => region !== regionWas || [...draft.values()].some(isChanged),
       apply: async () => {
         const todo = [...draft.values()].filter(isChanged).map((p) => [p, body(p)]);
+        if (region !== regionWas) { await api("PUT", "/region", { region: region || null }); regionWas = region; }
         for (const [p, b] of todo) {
           try { await api("PUT", "/frequencies/" + encodeURIComponent(p.id), b); } catch (e) { e.keep = true; throw e; }
-          for (const r of p.aegis) r.was = r.enabled;
+          for (const r of p.aegis) r.was = r.choice;
           loaded.set(p.id, userKey(p));
         }
       },
@@ -1139,19 +1144,23 @@ const views = {
     };
     const num = { type: "number", step: "any", min: "0" };
     const cell = (c) => el("td", {}, c);
-    const row = (r, cells) => el("tr", { class: r.enabled ? "" : "off" }, cells);
+    const row = (on, cells) => el("tr", { class: on ? "" : "off" }, cells);
     const aegisRow = (r) => {
       const ham = r.carrier === "amateur";
       const power = (mw) => (mw == null ? none() : watts(mw) + " W " + BASIS[r.power_basis || "conducted"]);
-      const c = box(r, "enabled", "Use " + r.name, () => { draw(); });
-      c.classList.toggle("changed", r.enabled !== r.was);
-      return row(r, [cell(c), cell("Aegis"), cell([r.name, r.note ? el("div", { class: "note muted" }, r.note) : null]), cell(CARRIER[r.carrier]), cell(mhz(r.low_hz)), cell(mhz(r.high_hz)), cell(ham ? (r.unattended ? "yes" : "no") : "\u2013"),
+      const c = el("input", { type: "checkbox", "aria-label": "Use " + r.name });
+      c.checked = isOn(r); c.disabled = ro;
+      c.addEventListener("change", () => { r.choice = c.checked; updateBar(); draw(); });
+      c.classList.toggle("changed", r.choice !== r.was);
+      const reset = () => { r.choice = null; updateBar(); draw(); };
+      return row(isOn(r), [cell(c), cell("Aegis"), cell([r.name, r.note ? el("div", { class: "note muted" }, r.note) : null]), cell(CARRIER[r.carrier]), cell(mhz(r.low_hz)), cell(mhz(r.high_hz)), cell(ham ? (r.unattended ? "yes" : "no") : "\u2013"),
         cell(power(r.power_mw)), cell(ham && r.unattended ? (r.unattended_power_mw == null ? none() : power(r.unattended_power_mw)) : "\u2013"),
-        cell("")]);
+        cell(r.choice === null ? "" : ro ? el("span", { class: "muted" }, "set by the operator")
+          : el("button", { class: "act", type: "button", title: "You switched this row yourself, so the region does not change it. Reset follows the plan and region again.", "aria-label": "Reset " + r.name, on: { click: reset } }, "Reset"))]);
     };
     const userRow = (p, r) => {
       const n = r.name || "new range", ham = r.carrier === "amateur";
-      return row(r, [cell(box(r, "enabled", "Use " + n, draw)), cell("User"), cell(field(r, "name", "Name", { size: 16, maxlength: 40, placeholder: "name" })),
+      return row(r.enabled, [cell(box(r, "enabled", "Use " + n, draw)), cell("User"), cell(field(r, "name", "Name", { size: 16, maxlength: 40, placeholder: "name" })),
         cell(pick(r, "carrier", "Carrier of " + n, p.carriers.map((c) => [c, CARRIER[c]]), draw)),
         cell(field(r, "low", "Lowest frequency of " + n + ", MHz", num)), cell(field(r, "high", "Highest frequency of " + n + ", MHz", num)),
         cell(ham ? box(r, "unattended", "Use " + n + " in unattended operation", draw) : "\u2013"),
@@ -1162,6 +1171,11 @@ const views = {
     const profile = el("select", { "aria-label": "Mode profile" }, f.profiles.map((p) => {
       const o = el("option", { value: p.id }, p.title + (p.id === f.active ? " (in use)" : "")); if (p.id === freqProfile) o.selected = true; return o; }));
     profile.addEventListener("change", () => { freqProfile = profile.value; draw(); });
+    const regionSel = el("select", { "aria-label": "Region" }, [{ id: "", title: "Not set" }, ...f.regions].map((x) => {
+      const o = el("option", { value: x.id }, x.title); if (x.id === region) o.selected = true; return o; }));
+    regionSel.disabled = ro;
+    regionSel.addEventListener("change", () => { region = regionSel.value; regionSel.classList.toggle("changed", region !== regionWas); updateBar(); draw(); });
+    const regionNote = el("p", { role: "status" });
     const from = el("select", { "aria-label": "Profile to copy from" });
     const copy = () => {
       const p = shown(), src = draft.get(from.value);
@@ -1187,6 +1201,10 @@ const views = {
     const draw = () => {
       const p = shown();
       const kept = from.value;
+      regionNote.className = region ? "muted" : "warn";
+      regionNote.textContent = region
+        ? "The region decides which licence-free Aegis rows start switched on, in every mode profile. Your own ranges and the rows you switched yourself stay as they are. Countries differ, so check the rows against your national rules."
+        : "Choose the region this node operates in. Until then, 2.4 GHz is the only licence-free Aegis row that starts switched on.";
       from.replaceChildren(...f.profiles.filter((x) => x.id !== p.id).map((x) => { const o = el("option", { value: x.id }, x.title); if (x.id === kept) o.selected = true; return o; }));
       // A redraw replaces the control that caused it: put the focus back on its successor.
       const label = tbl.contains(document.activeElement) ? document.activeElement.getAttribute("aria-label") : null;
@@ -1200,8 +1218,9 @@ const views = {
     v.replaceChildren(
       ro ? el("p", { class: "muted" }, "Only an administrator of this node can change these settings.") : "",
       el("p", {}, "Attached radios transmit only in the ranges switched on here. Each mode profile has its own table. In unattended operation, amateur links keep to the ranges marked Unattended."),
-      el("p", { class: "muted" }, "Aegis rows come from the project's frequency plan and can only be switched on or off. To change one, switch it off and add your own. The node does not know which country it is in, so check the rows against your national rules."),
+      el("p", { class: "muted" }, "Aegis rows come from the project's frequency plan and can only be switched on or off. To change one, switch it off and add your own."),
       el("p", { class: "muted" }, "Power limits are for your reference: the node cannot read or set a radio's power. Set it on the radio."),
+      el("div", { class: "toolbar" }, el("label", {}, "Region ", regionSel)), regionNote,
       el("div", { class: "toolbar" }, el("label", {}, "Mode profile ", profile),
         ro ? "" : el("span", {}, el("button", { class: "act", type: "button", on: { click: copy } }, "Copy from"), " ", from, el("span", { class: "muted" }, " user ranges only")),
         ro ? "" : el("button", { class: "act", type: "button", on: { click: add } }, "Add a range")),

@@ -103,6 +103,7 @@ impl Driver for Confirming {
 
 async fn node(medium: &str, me: usize, drop: bool) -> Node {
     let mut cfg = NodeConfig::default();
+    cfg.mode.region = Some(am_host::frequencies::Region::Cept);
     cfg.node.state_dir = std::env::temp_dir().join(format!(
         "am-tx-report-{}",
         am_host::util::hex(&am_host::util::random_bytes::<8>())

@@ -164,6 +164,13 @@ async fn rig_read_back_holds_frames_while_off_frequency() {
     let n = node_with(port, "reference-node", None, &extra).await;
     let (mut tnc, _) = l.accept().await.unwrap();
     wait_link(&n).await;
+    let env = n.links()[0].envelope.clone();
+    assert!(
+        !env.may_transmit && env.reasons[0].contains("no region"),
+        "{env:?}"
+    );
+    n.set_region(Some(am_host::frequencies::Region::Cept));
+    assert!(n.links()[0].envelope.may_transmit);
     let send = |body: &str| {
         let sub: am_host::Submission = serde_json::from_str(&format!(
             r#"{{"class":"chat","destination":{{"kind":"channel","name":"x"}},"body":"{body}"}}"#

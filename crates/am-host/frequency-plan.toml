@@ -5,6 +5,8 @@
 #
 # `unattended = true`: an amateur range that unattended operation may use too.
 # `enabled = false`: off until the operator switches it on.
+# `regions`: starts switched on only where the operator has chosen one of these regions.
+# Without it, a row starts the same in every region, and when none is chosen.
 # `power_mw` is left out where the plan gives no limit. Do not fill in a guess: the
 # operator sees an empty field and knows to check.
 
@@ -22,6 +24,7 @@ note = "Worldwide. The common limit; the EU allows up to 100 mW EIRP and the US 
 
 [[range]]
 id = "lf-eu-869p"
+regions = ["cept"]
 name = "EU 869 MHz, high power"
 carrier = "licence-free"
 low_hz = 869_400_000
@@ -32,6 +35,7 @@ note = "CEPT countries. 10 % duty cycle."
 
 [[range]]
 id = "lf-eu-868"
+regions = ["cept"]
 name = "EU 868 MHz"
 carrier = "licence-free"
 low_hz = 868_000_000
@@ -42,6 +46,7 @@ note = "CEPT countries. 1 % duty cycle."
 
 [[range]]
 id = "lf-eu-865n"
+regions = ["cept"]
 name = "EU 865 MHz, networks"
 carrier = "licence-free"
 low_hz = 865_600_000
@@ -53,6 +58,7 @@ note = "Only in countries that implement it. Needs power control; 10 % duty cycl
 
 [[range]]
 id = "lf-eu-917a"
+regions = ["cept"]
 name = "EU 917 MHz, networks"
 carrier = "licence-free"
 low_hz = 917_300_000
@@ -64,6 +70,7 @@ note = "Only in countries that implement it. Needs power control; 10 % duty cycl
 
 [[range]]
 id = "lf-eu-917b"
+regions = ["cept"]
 name = "EU 918 MHz, networks"
 carrier = "licence-free"
 low_hz = 918_500_000
@@ -75,6 +82,7 @@ note = "Only in countries that implement it. Needs power control; 10 % duty cycl
 
 [[range]]
 id = "lf-eu-433"
+regions = ["cept"]
 name = "433 MHz ISM"
 carrier = "licence-free"
 low_hz = 433_050_000
@@ -85,6 +93,7 @@ note = "ITU Region 1. 10 % duty cycle."
 
 [[range]]
 id = "lf-us-915"
+regions = ["americas"]
 name = "Americas 902-928 MHz"
 carrier = "licence-free"
 low_hz = 902_000_000

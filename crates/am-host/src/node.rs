@@ -385,7 +385,11 @@ fn check_licence(p: &ModeProfile, cfg: &NodeConfig) -> Result<(), HostError> {
 }
 
 fn allowed_ranges(cfg: &NodeConfig, profile: &ModeProfile) -> crate::frequencies::AllowedRanges {
-    crate::frequencies::AllowedRanges::new(profile, cfg.mode.frequencies.get(&profile.id))
+    crate::frequencies::AllowedRanges::new(
+        profile,
+        cfg.mode.region,
+        cfg.mode.frequencies.get(&profile.id),
+    )
 }
 
 /// What the drivers are told about the operator.
@@ -2498,6 +2502,15 @@ impl Node {
         Ok(())
     }
 
+    /// Choose the region, which decides the plan rows that start switched on in every
+    /// profile's frequency table. Rows the operator switched or added stay as they are.
+    pub fn set_region(&self, region: Option<crate::frequencies::Region>) {
+        self.inner.cfg.write().expect("lock").mode.region = region;
+        tracing::info!(?region, "region changed");
+        self.recompute_envelopes();
+        self.emit(NodeEvent::Config);
+    }
+
     /// Replace the operator's changes to a profile's frequency table (see
     /// [`crate::frequencies`]). Takes effect at once if the profile is active.
     ///
@@ -2651,7 +2664,7 @@ impl Node {
     ///
     /// - drivers are added, removed, or restarted with their new settings;
     /// - the policy and forwarder are swapped; the operator section, node name, mode
-    ///   profile and frequency tables take effect at once;
+    ///   profile, region and frequency tables take effect at once;
     /// - the API and mail listeners, the store, the authenticator, the state folder and
     ///   the profiles folder are recorded but need a restart.
     ///
@@ -2728,6 +2741,10 @@ impl Node {
                 format!("mode.profile = {}", new.mode.profile),
                 &mut r,
             );
+        }
+        if old.mode.region != new.mode.region {
+            self.set_region(new.mode.region);
+            r.applied.push("mode.region".into());
         }
         if old.mode.frequencies != new.mode.frequencies {
             self.inner.cfg.write().expect("lock").mode.frequencies = new.mode.frequencies.clone();

@@ -395,6 +395,7 @@ impl RigGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use am_host::frequencies::Region;
 
     #[test]
     fn config_defaults() {
@@ -406,7 +407,11 @@ mod tests {
         assert_eq!(c.max_keyed_s, 60);
         // Without segments of its own, the profile's frequency table applies.
         let set = am_host::ProfileSet::builtin();
-        let ranges = Arc::new(AllowedRanges::new(set.get("licensed").unwrap(), None));
+        let ranges = Arc::new(AllowedRanges::new(
+            set.get("licensed").unwrap(),
+            Some(Region::Cept),
+            None,
+        ));
         let on = |g: &RigGuard, hz: u64| {
             g.plan()
                 .allowed

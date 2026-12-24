@@ -666,7 +666,8 @@ pub async fn set_unattended(
 /// driver settings give them.
 pub async fn frequencies(State(st): State<AppState>, h: HeaderMap) -> R {
     principal(&st, &h)?;
-    let changes = st.node.config().mode.frequencies;
+    let mode = st.node.config().mode;
+    let (region, changes) = (mode.region, mode.frequencies);
     let profiles: Vec<_> = st
         .node
         .profiles()
@@ -680,7 +681,7 @@ pub async fn frequencies(State(st): State<AppState>, h: HeaderMap) -> R {
                 "id": p.id,
                 "title": p.title,
                 "carriers": carriers,
-                "rows": am_host::frequencies::table(p, changes.get(&p.id)),
+                "rows": am_host::frequencies::table(p, region, changes.get(&p.id)),
             })
         })
         .collect();
@@ -708,9 +709,27 @@ pub async fn frequencies(State(st): State<AppState>, h: HeaderMap) -> R {
         .collect();
     Ok(Json(json!({
         "active": st.node.active_profile().id,
+        "region": region,
+        "regions": am_host::frequencies::Region::ALL
+            .iter()
+            .map(|(id, title)| json!({ "id": id, "title": title }))
+            .collect::<Vec<_>>(),
         "profiles": profiles,
         "radios": radios,
     })))
+}
+
+#[derive(Deserialize)]
+pub struct RegionBody {
+    /// Null: not set.
+    region: Option<am_host::frequencies::Region>,
+}
+
+/// Choose the region, or clear it (admin): which plan rows start switched on.
+pub async fn set_region(State(st): State<AppState>, h: HeaderMap, Json(b): Json<RegionBody>) -> R {
+    admin(&st, &h)?;
+    st.node.set_region(b.region);
+    ok()
 }
 
 /// Replace the operator's part of a profile's frequency table (admin): which Aegis plan

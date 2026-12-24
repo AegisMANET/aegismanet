@@ -90,8 +90,11 @@ A radio whose driver settings list their own `allowed` or `allowed_unattended` s
 those instead of the table. If a radio has no configured frequency, the node can't check it
 against the table.
 
-The table doesn't know your country. For example, the European and American license-free bands
-are both switched on at first. Switch off what doesn't apply to you.
+**The region** at the top of the page decides which license-free Aegis rows start switched on:
+the European or the American ones. Until you choose a region, only the worldwide 2.4 GHz band
+is on, so an attached radio on another license-free band doesn't transmit. Changing the region
+doesn't touch user rows or the rows that you switched yourself. Countries within a region can
+differ, so check the rows against your national rules.
 
 ## License-free bands
 
