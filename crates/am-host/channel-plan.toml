@@ -22,21 +22,21 @@ id = "am-2m-afsk"
 range = "am-2m"
 name = "2 m mesh, AFSK"
 center_hz = 144_937_500
-radio_mode = "FM"
+radio_mode = "FM narrow"
 modulation = "AFSK"
-bandwidth_hz = 16_000
+bandwidth_hz = 12_000
 bitrate_bps = 1_200
 coding = "AX.25"
 role = "calling"
 unconfirmed = true
-note = "To be checked against national band plans. Any FM radio can send it."
+note = "To be checked against national band plans. Any radio with narrow FM can send it."
 
 [[channel]]
 id = "am-2m-gfsk"
 range = "am-2m"
 name = "2 m mesh, GFSK"
 center_hz = 144_937_500
-radio_mode = "FM"
+radio_mode = "FM narrow"
 modulation = "GFSK"
 bandwidth_hz = 12_500
 bitrate_bps = 4_800

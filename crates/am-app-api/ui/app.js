@@ -1291,7 +1291,7 @@ const views = {
         && (speed == null || c.speed == null || c.speed === speed));
     };
     // The control program's name for a mode. FLRig uses the radio's own names.
-    const rigMode = (c, kind) => (!c || !c.mode ? "" : /^FM/i.test(c.mode) ? "FM" : kind === "rigctld" && /^USB data/i.test(c.mode) ? "PKTUSB" : /data/i.test(c.mode) ? "" : c.mode.toUpperCase());
+    const rigMode = (c, kind) => (!c || !c.mode ? "" : /^FM narrow/i.test(c.mode) ? (kind === "rigctld" ? "FMN" : "") : /^FM/i.test(c.mode) ? "FM" : kind === "rigctld" && /^USB data/i.test(c.mode) ? "PKTUSB" : /data/i.test(c.mode) ? "" : c.mode.toUpperCase());
     const radios = drv.instances.filter((i) => i.kind === "kiss").map((i) => {
       const rig = i.config.rig;
       const x = { name: i.name, enabled: i.enabled, config: i.config, carrier: i.config.profile === "amateur-tnc" ? "amateur" : "licence-free", type: i.config.radio_type || "",
