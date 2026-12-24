@@ -215,16 +215,15 @@ pub struct OperatorSection {
     /// Unix epoch). Amateur mode needs both; changing the callsign clears it.
     #[serde(default)]
     pub licence_declared_ms: Option<u64>,
-    /// An operator is present. It is a statement that lapses: after `attended_for_s`
-    /// without operator activity (a request by an admin, or confirming again) the node
-    /// runs as unattended until the operator returns (issue 73).
+    /// Attended operation (`true`) or unattended operation (`false`), as the operator
+    /// chose. Only the operator changes it.
     #[serde(default)]
     pub attended: bool,
-    /// How long attendance lasts after the last operator activity, seconds (default four
-    /// hours; 0: it does not lapse).
-    #[serde(default = "default_attended_for")]
-    pub attended_for_s: u64,
-    /// What amateur links do with nobody present: `off` (default, no transmission),
+    /// Accepted from configuration files written by earlier versions, ignored, and not
+    /// written again.
+    #[serde(default, rename = "attended_for_s", skip_serializing)]
+    pub obsolete_attended_for_s: serde::de::IgnoredAny,
+    /// What amateur links do in unattended operation: `off` (default, no transmission),
     /// `respond-only` (no idents, beacons or unsolicited frames; answer stations that
     /// called this node) or `full`.
     #[serde(default)]
@@ -235,14 +234,7 @@ pub struct OperatorSection {
     pub unattended_links: BTreeMap<String, UnattendedMode>,
 }
 
-/// Default attendance period: four hours.
-pub const DEFAULT_ATTENDED_FOR_S: u64 = 4 * 3600;
-
-const fn default_attended_for() -> u64 {
-    DEFAULT_ATTENDED_FOR_S
-}
-
-/// What an amateur link does while no operator is present (issue 73).
+/// What an amateur link does in unattended operation (issue 73).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UnattendedMode {
@@ -262,7 +254,7 @@ impl Default for OperatorSection {
             callsign: None,
             licence_declared_ms: None,
             attended: false,
-            attended_for_s: DEFAULT_ATTENDED_FOR_S,
+            obsolete_attended_for_s: serde::de::IgnoredAny,
             unattended: UnattendedMode::Off,
             unattended_links: BTreeMap::new(),
         }
@@ -584,6 +576,17 @@ impl NodeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_with_the_removed_attendance_period_loads_and_loses_it_when_saved() {
+        let c: NodeConfig =
+            toml::from_str("[operator]\nattended = true\nattended_for_s = 14400\n").unwrap();
+        assert!(c.operator.attended);
+        let saved = toml::to_string_pretty(&c).unwrap();
+        assert!(!saved.contains("attended_for_s"), "{saved}");
+        let again: NodeConfig = toml::from_str(&saved).unwrap();
+        assert!(again == c && again.operator.attended);
+    }
 
     #[test]
     fn trust_roots() {

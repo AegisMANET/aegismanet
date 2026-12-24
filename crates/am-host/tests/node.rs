@@ -373,7 +373,7 @@ async fn declaring_emergency_keeps_amateur_links() {
 }
 
 #[tokio::test]
-async fn attendance_lapses_and_unattended_mode_decides() {
+async fn operation_changes_only_by_choice_and_unattended_mode_decides() {
     use am_host::config::UnattendedMode;
     let mut cfg = NodeConfig::default();
     cfg.node.state_dir = temp_dir();
@@ -385,7 +385,6 @@ async fn attendance_lapses_and_unattended_mode_decides() {
         kind: "memory".into(),
         config: toml::Table::new(),
     };
-    cfg.operator.attended_for_s = 1;
     cfg.operator.unattended_links = [("ham".to_string(), UnattendedMode::RespondOnly)].into();
     cfg.drivers.push(sim(
         "air",
@@ -410,26 +409,18 @@ async fn attendance_lapses_and_unattended_mode_decides() {
             .unwrap()
             .envelope
     };
-    assert!(a.attended_now());
-    assert!(a.status().attended_until_ms.is_some());
+    assert!(a.status().attended);
     assert!(env(&a, "air/").may_transmit && !env(&a, "air/").respond_only);
 
-    // Nobody acts for the period: attendance lapses.
-    tokio::time::sleep(Duration::from_millis(2_300)).await;
-    assert!(!a.attended_now());
+    // Unattended operation: each link's own setting decides.
+    a.set_attended(false);
     assert!(!a.status().attended);
     assert!(!env(&a, "air/").may_transmit, "{:?}", env(&a, "air/"));
     let ham = env(&a, "ham/");
     assert!(ham.may_transmit && ham.respond_only, "{ham:?}");
 
-    // Operator activity brings it back.
-    a.operator_activity();
-    assert!(a.attended_now());
-    assert!(env(&a, "air/").may_transmit);
-    // Without a statement of presence, activity alone does not make anyone present.
-    a.set_attended(false);
-    a.operator_activity();
-    assert!(!a.attended_now());
+    a.set_attended(true);
+    assert!(env(&a, "air/").may_transmit && !env(&a, "ham/").respond_only);
     a.shutdown();
 }
 

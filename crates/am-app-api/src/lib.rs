@@ -133,17 +133,9 @@ async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response
     if !host_allowed(req.headers(), &st) {
         return (StatusCode::MISDIRECTED_REQUEST, "unexpected Host header").into_response();
     }
-    // A request that changes something and succeeds is someone at the node: an
-    // operator who said they are present stays so for another period (issue 73).
-    // Reads (the UI's polling) do not count.
-    let changes =
-        req.method() != axum::http::Method::GET && req.method() != axum::http::Method::HEAD;
     // API answers carry archives, recovery codes and messages: never keep them in a cache.
     let api = req.uri().path().starts_with("/api/");
     let mut r = next.run(req).await;
-    if changes && r.status().is_success() {
-        st.node.operator_activity();
-    }
     let h = r.headers_mut();
     if api {
         h.insert(

@@ -399,7 +399,7 @@ pub struct DriverContext {
     /// The configured `[trust]` roots (trust model level 2), for drivers that check
     /// credentials (the backbone driver's `gateway.operate` chains).
     pub trust: am_trust::TrustConfig,
-    /// The operator's callsign while amateur mode is on, and whether anyone is present,
+    /// The operator's callsign while amateur mode is on, and whether operation is attended,
     /// kept current as they change. Amateur drivers identify with the callsign (issue
     /// 75, see [`crate::station_id`]) and keep unattended transmissions inside their
     /// unattended segments (issue 73).
@@ -411,7 +411,7 @@ pub struct DriverContext {
 pub struct OperatorOnAir {
     /// The operator's callsign while amateur mode is on.
     pub callsign: Option<String>,
-    /// An operator is present (attendance confirmed and not lapsed).
+    /// Attended operation, as the operator chose; otherwise unattended.
     pub attended: bool,
 }
 
