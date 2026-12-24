@@ -537,7 +537,7 @@ function peerSection(d) {
           edits.set(n, gone ? [...cur, a] : cur.filter((x) => x !== a));
           draw(); updateBar();
         } } }, gone ? "Undo remove" : "Remove");
-        const tr = el("tr", {}, [label(n), a, state, node, btn].map((c) => el("td", {}, c)));
+        const tr = el("tr", {}, [label(n), a, state, node, el("div", { class: "rowacts" }, btn)].map((c) => el("td", {}, c)));
         if (gone) tr.classList.add("removed");
         if (added) tr.classList.add("changed");
         rows.push(tr);
@@ -926,7 +926,7 @@ const views = {
       const st = el("span"), det = el("span");
       const setStatus = (x) => { st.className = x.state === "running" ? "ok" : x.state === "failed" ? "bad" : "warn"; st.textContent = x.state; det.textContent = x.detail; };
       setStatus(i.status); statusCells.set(i.name, setStatus);
-      const tr = [i.name, i.kind, on, st, det, me.admin ? [el("button", { class: "act", on: { click: () => open(i.name, JSON.stringify(body(i), null, 2), true) } }, "Edit"), " ", rm] : ""];
+      const tr = [i.name, i.kind, on, st, det, me.admin ? el("div", { class: "rowacts" }, el("button", { class: "act", on: { click: () => open(i.name, JSON.stringify(body(i), null, 2), true) } }, "Edit"), rm) : ""];
       rm.addEventListener("click", () => {
         if (removed.has(i.name)) removed.delete(i.name); else removed.add(i.name);
         rm.textContent = removed.has(i.name) ? "Undo remove" : "Remove";
