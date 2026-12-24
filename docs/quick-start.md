@@ -242,11 +242,8 @@ Now the part that ordinary chat programs don't do:
 5. Send Bob another message from Alice's page. It shows as `queued`: Alice is holding it.
 6. Start Bob again with the same command as before. With Docker, run
    `docker compose start bob`.
-7. The message arrives in Bob's Inbox, and Alice's list changes to `delivered`.
-
-**Step 7 can take up to about a minute and a half.** If Bob was off for less time than
-that, Alice first has to notice that the old contact is gone. If Bob was off for longer,
-the message arrives within a few seconds.
+7. Within a few seconds, the message arrives in Bob's Inbox, and Alice's list changes to
+   `delivered`.
 
 A chat message waits for up to 24 hours, then it expires.
 
