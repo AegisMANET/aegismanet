@@ -22,9 +22,12 @@ Written in Rust; the core runs `no_std` on microcontrollers. See
 ## Try it
 
 You can run two nodes on one computer and send messages between them, with no radio and no
-license. The [quick start](docs/quick-start.md) takes about 20 minutes, most of it
-compiling. If a step doesn't work for you, please
+license. The [quick start](docs/quick-start.md) uses the
+[latest release](https://github.com/AegisMANET/aegismanet/releases/latest) for macOS,
+Windows and Linux, or the Docker image. If a step doesn't work for you, please
 [tell us](https://github.com/AegisMANET/aegismanet/issues/new).
+
+To change the code, see [building from source](docs/building.md).
 
 ## Status
 
