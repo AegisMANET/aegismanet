@@ -94,7 +94,14 @@ jobs:
   dmg:
     if: github.event_name != 'pull_request'
     runs-on: macos-latest
-    timeout-minutes: 45
+    # Apple's notary service usually answers within minutes, but the build script gives
+    # it an hour.
+    timeout-minutes: 120
+    env:
+      HAS_SIGNING: >-
+        ${{ secrets.MACOS_P12_BASE64 != '' || secrets.MACOS_P12_PASSWORD != ''
+        || secrets.MACOS_NOTARY_KEY != '' || secrets.MACOS_NOTARY_KEY_ID != ''
+        || secrets.MACOS_NOTARY_ISSUER_ID != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -102,7 +109,63 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - run: crates/am-node/packaging/macos/build-dmg.sh
+      - name: Compile
+        run: crates/am-node/packaging/macos/build-dmg.sh --compile-only
+      # Runs after compiling, so that no dependency's build script can reach the key.
+      # The identity comes from the certificate itself: replacing the secrets is enough
+      # to sign as someone else.
+      - name: Set up signing
+        if: env.HAS_SIGNING == 'true'
+        shell: bash
+        env:
+          MACOS_P12_BASE64: ${{ secrets.MACOS_P12_BASE64 }}
+          MACOS_P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: |
+          for name in MACOS_P12_BASE64 MACOS_P12_PASSWORD MACOS_NOTARY_KEY MACOS_NOTARY_KEY_ID MACOS_NOTARY_ISSUER_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::The secret $name is not set. Signing needs all five MACOS_ secrets; remove them all to build unsigned."
+              exit 1
+            fi
+          done
+          umask 077
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          p12="$RUNNER_TEMP/signing.p12"
+          p8="$RUNNER_TEMP/notary.p8"
+          trap 'rm -f "$p12" "$p8"' EXIT
+          keychain_password="$(openssl rand -hex 24)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          base64 --decode <<< "$MACOS_P12_BASE64" > "$p12"
+          security import "$p12" -f pkcs12 -k "$keychain" -P "$MACOS_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application: / && !seen[$2]++ { print $2 }')"
+          if [ "$(grep -c . <<< "$identity")" != 1 ]; then
+            echo "::error::MACOS_P12_BASE64 must hold exactly one valid Developer ID Application certificate with its private key."
+            security find-identity -p codesigning "$keychain"
+            exit 1
+          fi
+          printf '%s\n' "$MACOS_NOTARY_KEY" > "$p8"
+          xcrun notarytool store-credentials am-notary --keychain "$keychain" \
+            --key "$p8" --key-id "$MACOS_NOTARY_KEY_ID" --issuer "$MACOS_NOTARY_ISSUER_ID"
+          {
+            echo "AM_CODESIGN_IDENTITY=$identity"
+            echo "AM_NOTARY_PROFILE=am-notary"
+            echo "AM_NOTARY_KEYCHAIN=$keychain"
+          } >> "$GITHUB_ENV"
+      - name: Build the disk image (signed and notarized if configured)
+        run: |
+          if [ "$HAS_SIGNING" != true ]; then
+            echo "::warning::The MACOS_ signing secrets are not set. macOS will block this disk image on other Macs."
+          fi
+          crates/am-node/packaging/macos/build-dmg.sh
+      - name: Remove the signing key
+        if: always() && env.HAS_SIGNING == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: am-node-dmg
