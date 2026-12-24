@@ -680,6 +680,7 @@ pub async fn frequencies(State(st): State<AppState>, h: HeaderMap) -> R {
             json!({
                 "id": p.id,
                 "title": p.title,
+                "description": p.description,
                 "carriers": carriers,
                 "rows": am_host::frequencies::table(p, region, changes.get(&p.id)),
             })

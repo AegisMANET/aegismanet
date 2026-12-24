@@ -27,12 +27,12 @@ transmit only on amateur links.
 
 ## Mode profiles
 
-| Profile | Amateur links | Other links |
-| --- | --- | --- |
-| `unlicensed` (default) | Off | Allowed |
-| `licensed` | Allowed, unencrypted, no public bulletins | Allowed |
-| `emergency` | Off | Allowed |
-| `licensed-emergency` | Allowed, unencrypted, public bulletins allowed | Allowed |
+| Profile | Name in the web UI | Amateur links | Other links |
+| --- | --- | --- | --- |
+| `unlicensed` (default) | Licence-free | Off | Allowed |
+| `licensed` | Amateur | Allowed, unencrypted, no public bulletins | Allowed |
+| `emergency` | Licence-free emergency | Off | Allowed |
+| `licensed-emergency` | Amateur emergency | Allowed, unencrypted, public bulletins allowed | Allowed |
 
 Declaring an emergency changes which messages go first. It does **not** unlock more power,
 other bands or encryption on amateur links. The one legal rule it changes is that amateur

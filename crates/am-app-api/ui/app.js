@@ -988,7 +988,7 @@ const views = {
     if (ctx.stale()) return;
     // Everyone sees the settings; only an admin can change them.
     const ro = !me.admin;
-    const sel = el("select", { "aria-label": "Mode profile" }, p.profiles.map((x) => { const o = el("option", { value: x.id }, x.title + " (" + x.id + ")"); if (x.id === p.active) o.selected = true; return o; }));
+    const sel = el("select", { "aria-label": "Mode profile" }, p.profiles.map((x) => { const o = el("option", { value: x.id }, x.title); if (x.id === p.active) o.selected = true; return o; }));
     const call = el("input", { value: am.callsign || "", placeholder: "callsign", size: 10, "aria-label": "Callsign", autocomplete: "off" });
     const decl = el("input", { type: "checkbox" });
     // Buttons apply at once, which would drop staged edits: ask first.
@@ -1040,7 +1040,7 @@ const views = {
     const inEmergency = s.mesh_mode === "emergency";
     const meshMode = el("fieldset", {}, el("legend", {}, "Emergency"),
       el("p", { class: "muted" }, inEmergency
-        ? "This node is in emergency mode (profile " + p.active + "). SOS and Responder traffic go first."
+        ? "This node is in emergency mode. SOS and Responder traffic go first."
         : "Declaring an emergency puts SOS and Responder traffic first. Amateur links stay on if amateur mode is on."),
       ro ? "" : el("button", { class: "act", on: { click: async () => {
         if (!inEmergency && !confirm("Declare an emergency on this node?")) return;
@@ -1051,7 +1051,10 @@ const views = {
     // Staged settings: the profile and the unattended choices. Amateur mode, emergency and
     // operation have their own buttons.
     sel.disabled = ro;
-    sel.addEventListener("change", () => { sel.classList.toggle("changed", sel.value !== p.active); updateBar(); });
+    const about = el("p", { class: "about", role: "status" });
+    const describe = () => { about.textContent = p.profiles.find((x) => x.id === sel.value)?.description || ""; };
+    describe();
+    sel.addEventListener("change", () => { sel.classList.toggle("changed", sel.value !== p.active); describe(); updateBar(); });
     const changed = () => unattended.filter((u) => u.sel.value !== u.was);
     setPending({
       dirty: () => sel.value !== p.active || changed().length > 0,
@@ -1062,8 +1065,7 @@ const views = {
     });
     v.replaceChildren(
       ro ? el("p", { class: "muted" }, "Only an administrator of this node can change these settings.") : "",
-      el("fieldset", {}, el("legend", {}, "Mode profile"), sel,
-        table(["Id", "Description", "Mesh mode", "Licence"], p.profiles.map((x) => [x.id, x.description, x.mesh_mode, x.requires_licence ? "required" : "none"]))),
+      el("fieldset", {}, el("legend", {}, "Mode profile"), el("div", { class: "toolbar" }, sel, about)),
       meshMode,
       amateur,
       operation);
@@ -1169,8 +1171,9 @@ const views = {
         cell(ro ? "" : el("button", { class: "act", type: "button", on: { click: () => { p.user.splice(p.user.indexOf(r), 1); updateBar(); draw(); } } }, "Remove"))]);
     };
     const profile = el("select", { "aria-label": "Mode profile" }, f.profiles.map((p) => {
-      const o = el("option", { value: p.id }, p.title + (p.id === f.active ? " (in use)" : "")); if (p.id === freqProfile) o.selected = true; return o; }));
+      const o = el("option", { value: p.id }, p.title); if (p.id === freqProfile) o.selected = true; return o; }));
     profile.addEventListener("change", () => { freqProfile = profile.value; draw(); });
+    const about = el("p", { class: "about", role: "status" });
     const regionSel = el("select", { "aria-label": "Region" }, [{ id: "", title: "Not set" }, ...f.regions].map((x) => {
       const o = el("option", { value: x.id }, x.title); if (x.id === region) o.selected = true; return o; }));
     regionSel.disabled = ro;
@@ -1201,6 +1204,7 @@ const views = {
     const draw = () => {
       const p = shown();
       const kept = from.value;
+      about.textContent = (p.id === f.active ? "In use now. " : "Not in use now. ") + p.description;
       regionNote.className = region ? "muted" : "warn";
       regionNote.textContent = region
         ? "The region decides which licence-free Aegis rows start switched on, in every mode profile. Your own ranges and the rows you switched yourself stay as they are. Countries differ, so check the rows against your national rules."
@@ -1221,7 +1225,8 @@ const views = {
       el("p", { class: "muted" }, "Aegis rows come from the project's frequency plan and can only be switched on or off. To change one, switch it off and add your own."),
       el("p", { class: "muted" }, "Power limits are for your reference: the node cannot read or set a radio's power. Set it on the radio."),
       el("div", { class: "toolbar" }, el("label", {}, "Region ", regionSel)), regionNote,
-      el("div", { class: "toolbar" }, el("label", {}, "Mode profile ", profile),
+      el("div", { class: "toolbar" }, el("label", {}, "Mode profile ", profile), about),
+      el("div", { class: "toolbar" },
         ro ? "" : el("span", {}, el("button", { class: "act", type: "button", on: { click: copy } }, "Copy from"), " ", from, el("span", { class: "muted" }, " user ranges only")),
         ro ? "" : el("button", { class: "act", type: "button", on: { click: add } }, "Add a range")),
       tbl,
