@@ -171,6 +171,9 @@ jobs:
           name: am-node-dmg
           path: target/packages/*.dmg
 
+  # Builds the Windows packages. The signing job below holds the right to sign, so no
+  # dependency's build script can reach it. Only main and version tags are signed with
+  # the project's certificate; other branches get a throwaway self-signed one.
   msix:
     strategy:
       fail-fast: false
@@ -179,48 +182,131 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 60
-    env:
-      HAS_CERT: ${{ secrets.MSIX_PFX_BASE64 != '' }}
+    outputs:
+      sign: ${{ steps.signing.outputs.sign }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Choose the signing certificate
+        id: signing
+        shell: bash
+        env:
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+        run: |
+          missing=()
+          names=(MSIX_PUBLISHER AZURE_TENANT_ID AZURE_CLIENT_ID ARTIFACT_SIGNING_ENDPOINT ARTIFACT_SIGNING_ACCOUNT ARTIFACT_SIGNING_PROFILE)
+          for name in "${names[@]}"; do
+            if [ -z "${!name}" ]; then missing+=("$name"); fi
+          done
+          sign=false
+          if [ "${#missing[@]}" = "${#names[@]}" ]; then
+            echo "::warning::The variables for signing the Windows packages are not set. Windows will refuse to install these packages on other PCs."
+          elif [ "${#missing[@]}" != 0 ]; then
+            echo "::error::These variables are not set: ${missing[*]}. Signing the Windows packages needs all of ${names[*]}; remove them all to build with a self-signed certificate."
+            exit 1
+          elif [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/tags/v* ]]; then
+            sign=true
+          else
+            echo "::notice::Only main and version tags are signed with the project's certificate. This build is self-signed."
+          fi
+          echo "sign=$sign" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - name: Build (release certificate if configured, else self-signed)
+      - name: Build (unsigned if it will be signed below, else self-signed)
         shell: pwsh
         env:
-          MSIX_PFX_BASE64: ${{ secrets.MSIX_PFX_BASE64 }}
-          MSIX_PFX_PASSWORD: ${{ secrets.MSIX_PFX_PASSWORD }}
+          SIGN: ${{ steps.signing.outputs.sign }}
           MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
         run: |
           $p = @{ Target = "${{ matrix.target }}" }
-          if ($env:MSIX_PFX_BASE64) {
-            $pfx = Join-Path $env:RUNNER_TEMP "msix.pfx"
-            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:MSIX_PFX_BASE64))
-            $p.CertPath = $pfx
-            $p.CertPassword = $env:MSIX_PFX_PASSWORD
-            $p.Publisher = $env:MSIX_PUBLISHER
-          } else {
-            $p.DevCert = $true
-          }
+          if ($env:SIGN -eq "true") { $p.Publisher = $env:MSIX_PUBLISHER } else { $p.DevCert = $true }
           crates/am-node/packaging/windows/build-msix.ps1 @p
-      - name: Install and smoke-test (x64, self-signed build)
-        if: matrix.target == 'x86_64-pc-windows-msvc' && env.HAS_CERT != 'true'
+          # Each build makes its own throwaway certificate, so name it after its package.
+          if ($env:SIGN -ne "true") {
+            Move-Item target\packages\am-node-dev.cer "target\packages\am-node-dev-${{ matrix.target }}.cer"
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built-msix-${{ matrix.target }}
+          path: |
+            target/packages/*.msix
+            target/packages/*.cer
+
+  # Signs the packages with Azure Artifact Signing, if it is set up, and tests them.
+  # GitHub proves to Azure which repository and environment this is, so there is no key
+  # or password to store. No code from the build runs here before the packages are signed.
+  msix-sign:
+    needs: msix
+    runs-on: windows-latest
+    timeout-minutes: 30
+    # Azure trusts this environment. Its settings allow only main and v* tags.
+    environment: ${{ needs.msix.outputs.sign == 'true' && 'windows-signing' || '' }}
+    permissions:
+      id-token: write
+    env:
+      SIGN: ${{ needs.msix.outputs.sign }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: packages
+          pattern: built-msix-*
+          merge-multiple: true
+      - name: Sign in to Azure
+        if: env.SIGN == 'true'
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          allow-no-subscriptions: true
+      - name: Sign
+        if: env.SIGN == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\packages
+          files-folder-filter: msix
+          cache-dependencies: false
+      - name: Sign out of Azure
+        if: always() && env.SIGN == 'true'
         shell: pwsh
         run: |
-          Import-Certificate -FilePath target\packages\am-node-dev.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
-          Add-AppxPackage -Path (Get-ChildItem target\packages\*.msix).FullName
-          Get-AppxPackage AegisMANET.Node | Format-List Name, Version, InstallLocation
+          az logout
+          az account clear
+          exit 0
+      # The certificates last three days; the timestamp keeps the signature valid after that.
+      - name: Check the signatures and timestamps
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" |
+            Sort-Object FullName | Select-Object -Last 1
+          foreach ($msix in Get-ChildItem packages\*.msix) {
+            & $signtool.FullName verify /pa /tw /v $msix.FullName
+            if ($LASTEXITCODE) { throw "$($msix.Name) has no trusted, timestamped signature" }
+          }
+      - name: Install and smoke-test (x64)
+        shell: pwsh
+        run: |
+          if ($env:SIGN -ne "true") {
+            Import-Certificate -FilePath packages\am-node-dev-x86_64-pc-windows-msvc.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          }
+          Add-AppxPackage -Path (Get-ChildItem packages\*-x64.msix).FullName
+          Get-AppxPackage AegisMANET.Node | Format-List Name, Publisher, Version, SignatureKind, InstallLocation
           & "$env:LOCALAPPDATA\Microsoft\WindowsApps\am-node.exe" --version
           if ($LASTEXITCODE) { throw "am-node --version failed" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: am-node-msix-${{ matrix.target }}
-          path: |
-            target/packages/*.msix
-            target/packages/*.cer
+          name: am-node-msix
+          path: packages/*
 
   # The container image, built and tested on a machine of each architecture. The arm64
   # image uses only the baseline Armv8-A instructions, whatever the runner's processor
@@ -263,7 +349,7 @@ jobs:
   # replaces the files.
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [deb, dmg, msix]
+    needs: [deb, dmg, msix-sign]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -296,7 +382,7 @@ jobs:
   # DOCKERHUB_IMAGE overrides the image name.
   publish-image:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [deb, dmg, msix, image]
+    needs: [deb, dmg, msix-sign, image]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
