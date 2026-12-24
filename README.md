@@ -19,6 +19,16 @@ How effective AegisMANET will be during a crisis depends heavily upon how widely
 Written in Rust; the core runs `no_std` on microcontrollers. See
 [docs/architecture.md](docs/architecture.md).
 
+## Try it
+
+You can run two nodes on one computer and send messages between them, with no radio and no
+license. The [quick start](docs/quick-start.md) uses the
+[latest release](https://github.com/AegisMANET/aegismanet/releases/latest) for macOS,
+Windows and Linux, or the Docker image. If a step doesn't work for you, please
+[tell us](https://github.com/AegisMANET/aegismanet/issues/new).
+
+To change the code, see [building from source](docs/building.md).
+
 ## Status
 
 AegisMANET is early, pre-release research software. Interfaces, the wire format and the
@@ -49,7 +59,7 @@ advice.
 ## Export control
 
 AegisMANET uses only standard, published cryptography and contains no anti-jamming or
-other export-controlled radio techniques. See [docs/EXPORT-CONTROL.md](docs/EXPORT-CONTROL.md).
+other export-controlled radio techniques. See [EXPORT-CONTROL.md](EXPORT-CONTROL.md).
 
 ## Contributing and security
 

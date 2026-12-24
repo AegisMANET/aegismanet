@@ -1,0 +1,93 @@
+# Architecture
+
+AegisMANET is a store-carry-forward mesh, also called a delay-tolerant network. A node
+keeps each message until it meets another node that can take it further, so two people can
+exchange messages even if there is never a complete path between them.
+
+This page describes what is in this repository today. To try it, see the
+[quick start](quick-start.md).
+
+## What runs where
+
+| Part | Code | State |
+| --- | --- | --- |
+| **Desktop node** for Linux, macOS and Windows: the `am-node` program with a web page, a REST API and local mail access | `crates/am-node` | Works |
+| **Simulator** that runs the same routing engine in disaster scenarios | `crates/disaster-sim` | Works |
+| **Phone apps**, which connect to a node over Bluetooth LE | `apps`, `crates/am-phone` | Early test apps |
+| **Firmware** for standalone relay nodes | not in this repository | The core crates are kept `no_std` for it |
+
+## Inside a node
+
+```mermaid
+flowchart TB
+    ui["Web page, REST API, mail"] --> host["Host runtime (am-host)"]
+    host <--> router["Router (am-router)"]
+    router <--> engine["Routing engine (dtn-core)"]
+    host --> policy["Legal check for every transmission"]
+    policy --> drivers["Drivers: Ethernet, Wi-Fi, Bluetooth LE, radio, internet backbone"]
+    drivers -- received frames --> host
+```
+
+- **Drivers** bring up links and report what each link can do: its carrier, bit rate,
+  frame size and frequency. They never decide what is legal.
+- **The host runtime** connects the parts, and stores messages, people and settings.
+  Drivers, policy and router can be changed while the node runs.
+- **The legal check** compares each transmission with the rules for that link before a
+  driver sees it, whatever the router asked for. See
+  [Radio licensing](design/radio-licensing.md).
+- **The router** speaks the mesh protocol with other nodes.
+- **The engine** decides which messages to keep, offer and drop. It does no input or
+  output of its own, so the simulator and the desktop node run the same code.
+
+## How a message travels
+
+1. A node announces itself on each link. Two nodes that hear each other open a *contact*.
+2. Each sends a compact summary (a Bloom filter) of the messages it holds.
+3. Each offers the other what it lacks, most urgent first.
+4. The receiver acknowledges every message, hop by hop.
+5. A message ends at its destination, when its lifetime runs out, or when its sender
+   cancels it.
+
+Messages that a node carries are kept on disk, so they survive a restart.
+
+By default, every node that lacks a message for a single node gets a copy ("epidemic"
+routing). Large meshes can limit the number of copies ("spray-and-wait").
+
+A message can go to one node, a channel, a role, or the nodes nearby. Addressing an area on
+the map is planned: the page offers it, but the router refuses it for now.
+
+### Priority
+
+There are three tiers. **SOS** goes before **Responder**, and Responder goes before
+**Civilian**, both for space in the store and for time on a link. The tier follows from the
+message class. Bulletins, responder operations and SOS acknowledgements need a credential.
+
+## Identity and protection
+
+- Every node has an Ed25519 key, and its node id is the start of the public key.
+- Every message is signed by the node that sent it. Relays can check the signature without
+  a directory, and drop messages that fail.
+- People have identities of their own, separate from nodes. Credentials for roles, such as
+  responder, must lead back to an authority that the node's operator trusts.
+- **Message contents are not encrypted yet.** A message can be marked as encrypted, and
+  such a message is kept off amateur bands, but its text is still readable by every node
+  that carries it.
+
+## Crates
+
+Dependencies point downwards, towards the core. Crates marked `no_std` also build for
+microcontrollers.
+
+| Group | Crates |
+| --- | --- |
+| Core (`no_std`) | `am-types` shared types; `dtn-core` routing engine; `am-crypto` keys and signatures; `am-geo` map cells |
+| Identity and content (`no_std`) | `am-identity` people; `am-trust` credentials; `am-forms` emergency forms; `am-catalog` directory of internet gateways; `am-leaf` phone-to-node protocol |
+| Desktop node | `am-node` the program; `am-host` runtime, legal check, store; `am-router` live router; `am-app-api` web page and REST API; `am-mail` SMTP and IMAP; `am-pass` printed boarding passes |
+| Links | `am-host-iface` Ethernet, Wi-Fi, Bluetooth LE and backbone drivers; `am-ble` Bluetooth LE per system; `am-backbone` QUIC between gateways; `am-transport-kiss` attached radios; `am-rig` transceiver control |
+| Phones | `am-phone` shared core of the iOS and Android apps |
+| Tools | `am-cli` command-line tool; `disaster-sim` simulator |
+| Placeholders | `am-wire`, `am-platform`, `am-storage-flash`, `am-transport-serial`, `am-transport-udp`, `am-conformance`, `am-scenarios` |
+
+The placeholder crates hold names and little else. In particular, the mesh-wide message
+format planned for `am-wire` doesn't exist yet: nodes use the router's own format, in
+`crates/am-router/src/wire.rs`, and it will change.

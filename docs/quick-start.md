@@ -1,0 +1,389 @@
+# Quick start
+
+Install AegisMANET, run two nodes on one computer, and watch a message wait for a node
+that is switched off. You need no radio, no license, no account and no development tools.
+
+After that, you can [join two computers](#4-join-two-computers) on your own network.
+
+> **Before you start.** This is early research software.
+>
+> - Don't rely on it for anyone's safety, and don't send test messages as `SOS`.
+> - **Messages are signed, but not encrypted yet.** Any node that carries a message can
+>   read it, so don't send anything private.
+
+## 1. Install
+
+Download the file for your computer from the
+[latest release](https://github.com/AegisMANET/aegismanet/releases/latest), or use Docker.
+
+| Computer | Use |
+| --- | --- |
+| Mac, Apple silicon or Intel | the file ending in `-macos-universal.dmg` |
+| Windows 10 (version 1809 or later) or 11, Intel or AMD | the file ending in `-windows-x64.msix` |
+| Windows on Arm | the file ending in `-windows-arm64.msix` |
+| Debian 12 or later, Ubuntu 24.04 or later, Intel or AMD | the file ending in `_amd64.deb` |
+| Raspberry Pi 3, 4 or 5 with 64-bit Raspberry Pi OS (Bookworm or later), and other 64-bit Arm computers | the file ending in `_arm64.deb` |
+| Raspberry Pi 2 or later, or Zero 2 W, with 32-bit Raspberry Pi OS (Bookworm or later) | the file ending in `_armhf.deb` |
+| Anything that runs Docker, Intel, AMD or 64-bit Arm | the image `aegismanet/am-node:latest` |
+
+For another system, or to change the code, [build it from source](building.md).
+
+### Mac
+
+Open the disk image and double-click `install.command`. It asks for your Mac password and
+for a name for this node, then starts the node in the background. At the end it prints
+how to sign in: keep the password.
+
+If macOS refuses to open `install.command`, open **System Settings**, **Privacy &
+Security**, and choose **Open Anyway**.
+
+### Windows
+
+Double-click the file and choose **Install**. This adds the command `am-node`, which you
+run in Terminal or PowerShell. The node doesn't start by itself.
+
+### Debian, Ubuntu and Raspberry Pi OS
+
+In the folder with the download, using the name of your file:
+
+```sh
+sudo apt install ./am-node_*_amd64.deb
+```
+
+This adds the command `am-node`. The node doesn't start by itself.
+
+### Check the installation
+
+Open a new terminal window:
+
+```sh
+am-node --version
+```
+
+To check a download first, compare its SHA-256 checksum with the one in the `SHA256SUMS`
+file of the release.
+
+## 2. Run two nodes on one computer
+
+This is a test with two extra nodes, called Alice and Bob. They are separate from the node
+that the Mac installer starts, and from any node you set up later.
+
+With Docker, go to [the Docker version](#with-docker) of this step.
+
+### With the installed program
+
+Make a folder called `aegis-try`, and open a terminal in it:
+
+```sh
+mkdir aegis-try
+cd aegis-try
+```
+
+Save this file there as `alice.toml`:
+
+```toml
+[node]
+name = "Alice"
+state_dir = "alice-state"
+
+[api]
+listen = "127.0.0.1:8471"
+
+[mail]
+enabled = false
+
+[components.forwarder]
+kind = "dtn"
+
+[[drivers]]
+name = "lan"
+kind = "lan-udp"
+enabled = true
+config = { bind = "127.0.0.1", port = 4801, discovery = false, ipv6 = false, peers = ["127.0.0.1:4802"] }
+```
+
+And this one as `bob.toml`:
+
+```toml
+[node]
+name = "Bob"
+state_dir = "bob-state"
+
+[api]
+listen = "127.0.0.1:8472"
+
+[mail]
+enabled = false
+
+[components.forwarder]
+kind = "dtn"
+
+[[drivers]]
+name = "lan"
+kind = "lan-udp"
+enabled = true
+config = { bind = "127.0.0.1", port = 4802, discovery = false, ipv6 = false, peers = ["127.0.0.1:4801"] }
+```
+
+Everything stays on your computer: both nodes listen only on `127.0.0.1`.
+
+Get the sign-in details of each node. They differ, so keep both passwords:
+
+```sh
+am-node -c alice.toml token
+am-node -c bob.toml token
+```
+
+Now start the nodes, each in its own terminal window, in the `aegis-try` folder:
+
+```sh
+am-node -c alice.toml
+```
+
+```sh
+am-node -c bob.toml
+```
+
+Within a few seconds, each one logs `contact open`. Go on with
+[the two pages](#open-the-two-pages).
+
+### With Docker
+
+You need Docker Compose 2.23.1 or later, which `docker compose version` shows. Make a folder
+called `aegis-try`, and save this file there as `compose.yaml`:
+
+```yaml
+services:
+  alice:
+    image: aegismanet/am-node:latest
+    ports: ["127.0.0.1:8471:8470"]
+    volumes: ["alice:/var/lib/aegismanet"]
+    configs:
+      - source: alice
+        target: /var/lib/aegismanet/am-node.toml
+  bob:
+    image: aegismanet/am-node:latest
+    ports: ["127.0.0.1:8472:8470"]
+    volumes: ["bob:/var/lib/aegismanet"]
+    configs:
+      - source: bob
+        target: /var/lib/aegismanet/am-node.toml
+
+volumes:
+  alice:
+  bob:
+
+configs:
+  alice:
+    content: |
+      [node]
+      name = "Alice"
+      [api]
+      listen = "0.0.0.0:8470"
+      allow_remote = true
+      [mail]
+      enabled = false
+      [components.forwarder]
+      kind = "dtn"
+      [[drivers]]
+      name = "lan"
+      kind = "lan-udp"
+      enabled = true
+  bob:
+    content: |
+      [node]
+      name = "Bob"
+      [api]
+      listen = "0.0.0.0:8470"
+      allow_remote = true
+      [mail]
+      enabled = false
+      [components.forwarder]
+      kind = "dtn"
+      [[drivers]]
+      name = "lan"
+      kind = "lan-udp"
+      enabled = true
+```
+
+The pages of both nodes can be opened only from your own computer.
+
+In that folder, start the nodes and get the sign-in details of each. They differ, so keep
+both passwords:
+
+```sh
+docker compose up -d
+docker compose exec alice am-node token
+docker compose exec bob am-node token
+```
+
+Within about 10 seconds, `docker compose logs` shows `contact open` for each node.
+
+### Open the two pages
+
+Open Alice's page at <http://127.0.0.1:8471/> and Bob's at <http://127.0.0.1:8472/>. Use
+two different browsers, or a private window for one of them. Sign in to each with the
+name `admin` and that node's password.
+
+On Alice's page, open **Network**. Under **Nodes in contact** you see Bob, with the state
+`open`.
+
+## 3. Send messages
+
+1. On **Bob's** page, open **Network** and copy the **Node id** (32 characters).
+2. On **Alice's** page, open **Messages**. Leave "To" at **a node**, paste Bob's node id,
+   leave the class at **Chat**, write a message and press **Send**.
+3. Alice's **Sent** list shows the message as `delivered`. Bob's **Inbox** shows it as
+   `received`.
+
+Now the part that ordinary chat programs don't do:
+
+4. Stop Bob: press Ctrl+C in Bob's terminal. With Docker, run `docker compose stop bob`.
+5. Send Bob another message from Alice's page. It shows as `queued`: Alice is holding it.
+6. Start Bob again with the same command as before. With Docker, run
+   `docker compose start bob`.
+7. The message arrives in Bob's Inbox, and Alice's list changes to `delivered`.
+
+**Step 7 can take up to about a minute and a half.** If Bob was off for less time than
+that, Alice first has to notice that the old contact is gone. If Bob was off for longer,
+the message arrives within a few seconds.
+
+A chat message waits for up to 24 hours, then it expires.
+
+With more nodes, the same thing works through others: a node keeps a message for someone
+it can't reach, and passes it on when it meets a node that can take it further.
+
+When you're done, stop both nodes and delete the `aegis-try` folder. With Docker, run
+`docker compose down -v` in the folder first: it removes the two nodes and their data.
+
+## 4. Join two computers
+
+Both computers must be on the same network and need the installed program from step 1.
+Docker isn't suited to this step: a container normally can't discover other computers on
+your network.
+
+First start a node on **each** computer:
+
+**Mac.** The installer has already started it. `am-node token` shows the password again.
+
+**Debian, Ubuntu and Raspberry Pi OS.** Use a different name on each computer:
+
+```sh
+am-node init "Kitchen laptop"
+am-node token
+systemctl --user enable --now am-node
+```
+
+The node now starts whenever you log in. `journalctl --user -u am-node` shows its log.
+
+**Windows.** Use a different name on each computer, and leave the last command running:
+
+```powershell
+am-node init "Kitchen laptop"
+am-node token
+am-node
+```
+
+To start the node whenever you log in, turn on **AegisMANET Node** in **Settings**,
+**Apps**, **Startup**.
+
+Then, on each computer:
+
+1. Open <http://127.0.0.1:8470/> on that computer and sign in as `admin`.
+2. Open **Node setup**, then **Drivers**. All drivers are off at first.
+3. Tick **Enabled** for `lan` and press **Apply and Save**. The state changes to
+   `running`, and the detail ends in `discovering`.
+
+When both computers are done, each lists the other under **Network**, **Nodes in
+contact**, within about 10 seconds. Send messages as in step 3.
+
+**On Wi-Fi,** open the configuration file, change `kind = "ethernet"` to `kind = "wifi"`,
+and set `enabled = true` for `lan`. A running node picks up the change by itself.
+
+The configuration file is `am-node.toml` in this folder. `am-node init` prints its path.
+
+| System | Folder |
+| --- | --- |
+| Linux | `~/.local/state/aegismanet` |
+| Mac | `~/Library/Application Support/AegisMANET` |
+| Windows | `LocalCache\Local\AegisMANET` in the folder of `%LOCALAPPDATA%\Packages` whose name starts with `AegisMANET.Node_` |
+
+**Apply and Save** rewrites this file without its comments. The commented original is
+[am-node.example.toml](../crates/am-host/am-node.example.toml).
+
+The web page has no encryption (TLS) yet, so leave it on `127.0.0.1`.
+
+### If the computers don't see each other
+
+- **The detail says "waiting: no Ethernet interface with an address".** The node found no
+  wired network card. Use `wifi`, or name the card yourself, which virtual machines often
+  need: `config = { port = 4717, interface = "eth0" }`. The command
+  `am-node interfaces` lists the names.
+- **A firewall blocks UDP port 4717.** On Ubuntu with ufw: `sudo ufw allow 4717/udp`. On
+  a Mac, allow the connection when the system asks. On Windows, the package opens the port
+  on private networks only, so set your network to **Private**.
+- **The network keeps its devices apart.** Hotel, office and guest Wi-Fi often do. Try a
+  home router or a phone hotspot.
+- **They are on different networks,** or connected by a VPN. Discovery doesn't cross
+  routers. Under **Node setup**, **Drivers**, add the other computer by IP address under
+  **Peers by address**.
+
+For more detail in the log, set the environment variable `RUST_LOG` to `debug` and start
+the node in a terminal.
+
+## 5. Add a radio
+
+> **To be written.** This guide doesn't yet name a radio that is known to work, or give a
+> tested setup or range. Don't read the driver names in the program as a list of tested
+> hardware.
+>
+> <!-- TODO(maintainers): radio model, how it connects, driver configuration, frequency
+> and mode, the distance reached and the date. -->
+
+Drivers for attached radios exist and are off by default. Before you connect a
+transmitter, read [Radio licensing](design/radio-licensing.md). You are responsible for
+operating legally where you are.
+
+## Run a relay on a server
+
+The Docker image is also meant for a relay on the internet, which connects groups of nodes
+that are far apart. See the
+[Compose file](../crates/am-node/packaging/docker/compose.yaml) and the
+[packaging notes](../crates/am-node/packaging/README.md).
+
+## Remove it
+
+- **Mac:** double-click `uninstall.command` in the disk image. Your data stays in the
+  folder listed in step 4.
+- **Windows:** uninstall **AegisMANET Node** in **Settings**, **Apps**. This also deletes
+  the node's data.
+- **Debian, Ubuntu and Raspberry Pi OS:** `systemctl --user disable --now am-node`, then
+  `sudo apt remove am-node`. Your data stays in the folder listed in step 4.
+
+## What has been checked
+
+| Part | State |
+| --- | --- |
+| Steps 2 and 3 with the installed program | Run on Ubuntu 24.04 (Intel/AMD) with a `.deb` built from this repository, sending through the REST API |
+| Steps 2 and 3 with Docker | Run on the same computer, with a locally made image that holds the same program, sending through the REST API |
+| Step 4 | Run between two virtual computers on Linux with a program built from source, over IPv4 only. Not yet run for this guide on two real computers, over Wi-Fi or over IPv6 |
+| Installing on a Mac or on Windows | Written from the installers' own scripts. Not yet tried for this guide |
+| Any radio (step 5) | **Not covered yet** |
+
+If you try something that this table doesn't list, please
+[tell us how it went](#tell-us-how-it-went).
+
+## Tell us how it went
+
+First-time reports are among the most useful things you can contribute, above all when a
+step failed. [Open an issue](https://github.com/AegisMANET/aegismanet/issues/new) with:
+
+- your operating system and computer, and the file you installed;
+- the step you reached;
+- what you expected and what happened, with the last lines of the log.
+
+Remove passwords from anything you paste. Report security problems privately, as described
+in [SECURITY.md](../SECURITY.md).
+
+Next: [Architecture](architecture.md), [Building from source](building.md) and
+[Contributing](../CONTRIBUTING.md).

@@ -35,7 +35,7 @@ only works if the code itself contains nothing controlled. Please do **not** sub
 We use audited crates that implement standard, published algorithms (Ed25519, X25519,
 ChaCha20-Poly1305, and TLS 1.3 via `rustls`). Contributions outside these limits will be
 closed without review. Please also don't paste code or text from proprietary,
-classified or export-controlled sources. See [docs/EXPORT-CONTROL.md](docs/EXPORT-CONTROL.md).
+classified or export-controlled sources. See [EXPORT-CONTROL.md](EXPORT-CONTROL.md).
 None of this is legal advice; you are responsible for your own compliance.
 
 ## Radio law
