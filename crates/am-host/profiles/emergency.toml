@@ -3,8 +3,8 @@
 # With amateur mode on, declaring an emergency selects `licensed-emergency` instead,
 # which keeps amateur links (see `counterpart` in each profile).
 id = "emergency"
-title = "Emergency (licence-free)"
-description = "Mesh emergency mode under licence-free limits: SOS and Responder traffic first."
+title = "Licence-free emergency"
+description = "For a declared emergency, without amateur radio. SOS and Responder traffic goes first; amateur links do not transmit."
 mesh_mode = "emergency"
 requires_licence = false
 counterpart = "unlicensed"

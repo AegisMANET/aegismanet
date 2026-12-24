@@ -2,8 +2,8 @@
 # (US 47 CFR 97.113(a)(4) and CEPT equivalents) and no public broadcasts outside
 # emergencies (97.113(b)). Activation needs amateur mode: an operator callsign and a licence self-declaration.
 id = "licensed"
-title = "Amateur (licensed)"
-description = "Licence-free carriers plus amateur links, unencrypted and identified."
+title = "Amateur"
+description = "For everyday use by a licensed amateur. Everything in Licence-free, plus amateur links, which are never encrypted and carry the callsign. Needs amateur mode."
 mesh_mode = "normal"
 requires_licence = true
 counterpart = "licensed-emergency"

@@ -4,8 +4,8 @@
 # amateur rules allow in emergencies (97.113(b), 97.403). Encryption stays off: no
 # emergency provision allows it on amateur bands. Activation needs amateur mode.
 id = "licensed-emergency"
-title = "Emergency (amateur licensed)"
-description = "Mesh emergency mode with amateur links: SOS and Responder traffic first, public broadcasts allowed."
+title = "Amateur emergency"
+description = "For a declared emergency, run by a licensed amateur. SOS and Responder traffic goes first, and amateur links may also carry public broadcasts. Needs amateur mode."
 mesh_mode = "emergency"
 requires_licence = true
 counterpart = "licensed"

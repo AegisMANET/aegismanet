@@ -680,6 +680,7 @@ pub async fn frequencies(State(st): State<AppState>, h: HeaderMap) -> R {
             json!({
                 "id": p.id,
                 "title": p.title,
+                "description": p.description,
                 "carriers": carriers,
                 "rows": am_host::frequencies::table(p, region, changes.get(&p.id)),
             })
@@ -709,6 +710,11 @@ pub async fn frequencies(State(st): State<AppState>, h: HeaderMap) -> R {
         .collect();
     Ok(Json(json!({
         "active": st.node.active_profile().id,
+        "channel_plan": am_host::frequencies::channel_plan_version(),
+        "radio_types": am_host::frequencies::RadioType::ALL
+            .iter()
+            .map(|t| json!({ "id": t, "title": t.title(), "control": t.control(), "modem": t.is_modem(), "covers": t.covers() }))
+            .collect::<Vec<_>>(),
         "region": region,
         "regions": am_host::frequencies::Region::ALL
             .iter()

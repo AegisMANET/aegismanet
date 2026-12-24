@@ -54,10 +54,13 @@
   .pre { white-space: pre-wrap; }
   body.emergency header { border-top: 6px solid #dc2626; }
   #emergency-toggle.on { background: #dc2626; color: #fff; border-color: #dc2626; }
-  table.freq td { white-space: nowrap; } table.freq .note { white-space: normal; min-width: 14rem; max-width: 24rem; }
+  table.freq td { white-space: nowrap; } table.freq .note { white-space: normal; min-width: 12rem; max-width: 24rem; }
   main:has(> #v-frequencies:not(.hidden)) { max-width: 1400px; }
-  table.freq input[type=number] { width: 6.5rem; } table.freq input.power { width: 5rem; }
+  table.freq input[type=number] { width: 6rem; } table.freq input.power { width: 4.5rem; }
   table.freq tr.off td { opacity: .55; } table.freq tr.off td:first-child, table.freq tr.off td:last-child { opacity: 1; }
+  table.freq td.channels { padding-left: 2rem; } table.freq td.channels table { width: auto; }
+  .tune { border-left: 4px solid #2563eb; padding-left: .8rem; } .tune p { margin: .4rem 0; }
+  .toolbar .about { flex: 1 1 20rem; max-width: 46rem; margin: 0; }
   .toolbar { display: flex; flex-wrap: wrap; gap: .4rem 1.5rem; align-items: center; margin: .5rem 0; }
   .formgrid { display: grid; grid-template-columns: max-content 1fr; gap: .3rem .6rem; align-items: start; margin: .5rem 0; }
 </style>

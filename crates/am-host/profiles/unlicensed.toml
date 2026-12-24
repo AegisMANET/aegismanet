@@ -4,7 +4,7 @@
 # once the dtn-core-sim branch is merged.
 id = "unlicensed"
 title = "Licence-free"
-description = "Default. No amateur transmission; every other carrier class under its normal licence-free limits."
+description = "The default, for everyday use. Licence-free radios, internet and other links work; amateur links do not transmit."
 mesh_mode = "normal"
 requires_licence = false
 counterpart = "emergency"

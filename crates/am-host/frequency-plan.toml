@@ -2,6 +2,7 @@
 # It follows the project's band, frequency and modulation plan (docs/design/band-plan.md
 # in AegisMANET/aegis-docs, section numbers below). Operators cannot edit these rows, only
 # switch each on or off per profile, and add rows of their own (`am_host::frequencies`).
+# The channels inside each range are in channel-plan.toml.
 #
 # `unattended = true`: an amateur range that unattended operation may use too.
 # `enabled = false`: off until the operator switches it on.
@@ -210,7 +211,7 @@ carrier = "amateur"
 low_hz = 144_000_000
 high_hz = 146_000_000
 unattended = true
-note = "Mesh channel 144.9375 MHz. APRS uses 144.800 (Region 1) and 144.390 (US)."
+note = "APRS uses 144.800 (Region 1) and 144.390 (US)."
 
 [[range]]
 id = "am-70cm-low"
@@ -219,7 +220,7 @@ carrier = "amateur"
 low_hz = 430_000_000
 high_hz = 436_000_000
 unattended = true
-note = "LoRa mesh channel 433.775 MHz. The US limits spread spectrum (LoRa) to 10 W PEP."
+note = "LoRa APRS uses 433.775 MHz. The US limits spread spectrum (LoRa) to 10 W PEP."
 
 [[range]]
 id = "am-70cm-sat"

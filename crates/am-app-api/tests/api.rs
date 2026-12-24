@@ -1267,6 +1267,29 @@ async fn frequencies_and_unattended_choice() {
         .iter()
         .all(|r| r["source"] == "aegis"));
 
+    // Channels: the operator's own fit their range; the plan's are only switched.
+    let path = "/api/v1/frequencies/licensed";
+    let with = r#"{"aegis_channels":{"am-2m-gfsk":false},"user":[{"name":"mine","carrier":"amateur","low_hz":146000000,"high_hz":148000000,
+        "channels":[{"name":"c","center_hz":146500000,"modulation":"AFSK","bandwidth_hz":16000}]}]}"#;
+    assert_eq!(put(path, &t.admin, with).await, 200);
+    let rows = table("licensed").await;
+    let two = rows.iter().find(|r| r["id"] == "am-2m").unwrap()["channels"].clone();
+    let gfsk = two
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "am-2m-gfsk")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&gfsk["enabled"], &gfsk["center_hz"]),
+        (&false.into(), &144_937_500.into())
+    );
+    assert_eq!(rows.last().unwrap()["channels"][0]["name"], "c");
+    let outside = r#"{"user":[{"name":"mine","carrier":"amateur","low_hz":146000000,"high_hz":148000000,
+        "channels":[{"name":"c","center_hz":146000000,"modulation":"AFSK","bandwidth_hz":16000}]}]}"#;
+    assert_ne!(put(path, &t.admin, outside).await, 200);
+
     let eu = |rows: Vec<serde_json::Value>| {
         rows.iter().find(|r| r["id"] == "lf-eu-869p").unwrap()["enabled"] == true
     };

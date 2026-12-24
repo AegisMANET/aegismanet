@@ -11,7 +11,7 @@ function el(tag, attrs = {}, ...kids) {
     else if (k === "class") e.className = v;
     else e.setAttribute(k, v);
   }
-  for (const k of kids.flat()) if (k != null) e.append(k instanceof Node ? k : String(k));
+  for (const k of kids.flat(Infinity)) if (k != null) e.append(k instanceof Node ? k : String(k));
   return e;
 }
 function table(head, rows) {
@@ -988,7 +988,7 @@ const views = {
     if (ctx.stale()) return;
     // Everyone sees the settings; only an admin can change them.
     const ro = !me.admin;
-    const sel = el("select", { "aria-label": "Mode profile" }, p.profiles.map((x) => { const o = el("option", { value: x.id }, x.title + " (" + x.id + ")"); if (x.id === p.active) o.selected = true; return o; }));
+    const sel = el("select", { "aria-label": "Mode profile" }, p.profiles.map((x) => { const o = el("option", { value: x.id }, x.title); if (x.id === p.active) o.selected = true; return o; }));
     const call = el("input", { value: am.callsign || "", placeholder: "callsign", size: 10, "aria-label": "Callsign", autocomplete: "off" });
     const decl = el("input", { type: "checkbox" });
     // Buttons apply at once, which would drop staged edits: ask first.
@@ -1040,7 +1040,7 @@ const views = {
     const inEmergency = s.mesh_mode === "emergency";
     const meshMode = el("fieldset", {}, el("legend", {}, "Emergency"),
       el("p", { class: "muted" }, inEmergency
-        ? "This node is in emergency mode (profile " + p.active + "). SOS and Responder traffic go first."
+        ? "This node is in emergency mode. SOS and Responder traffic go first."
         : "Declaring an emergency puts SOS and Responder traffic first. Amateur links stay on if amateur mode is on."),
       ro ? "" : el("button", { class: "act", on: { click: async () => {
         if (!inEmergency && !confirm("Declare an emergency on this node?")) return;
@@ -1051,7 +1051,10 @@ const views = {
     // Staged settings: the profile and the unattended choices. Amateur mode, emergency and
     // operation have their own buttons.
     sel.disabled = ro;
-    sel.addEventListener("change", () => { sel.classList.toggle("changed", sel.value !== p.active); updateBar(); });
+    const about = el("p", { class: "about", role: "status" });
+    const describe = () => { about.textContent = p.profiles.find((x) => x.id === sel.value)?.description || ""; };
+    describe();
+    sel.addEventListener("change", () => { sel.classList.toggle("changed", sel.value !== p.active); describe(); updateBar(); });
     const changed = () => unattended.filter((u) => u.sel.value !== u.was);
     setPending({
       dirty: () => sel.value !== p.active || changed().length > 0,
@@ -1062,8 +1065,7 @@ const views = {
     });
     v.replaceChildren(
       ro ? el("p", { class: "muted" }, "Only an administrator of this node can change these settings.") : "",
-      el("fieldset", {}, el("legend", {}, "Mode profile"), sel,
-        table(["Id", "Description", "Mesh mode", "Licence"], p.profiles.map((x) => [x.id, x.description, x.mesh_mode, x.requires_licence ? "required" : "none"]))),
+      el("fieldset", {}, el("legend", {}, "Mode profile"), el("div", { class: "toolbar" }, sel, about)),
       meshMode,
       amateur,
       operation);
@@ -1072,25 +1074,31 @@ const views = {
   // be switched on or off, and the operator's own. Edits to several profiles can be
   // staged together.
   async frequencies(v, ctx) {
-    const f = await api("GET", "/frequencies");
+    const [f, drv] = await Promise.all([api("GET", "/frequencies"), api("GET", "/drivers")]);
     if (ctx.stale()) return;
     const ro = !me.admin;
     const CARRIER = { amateur: "Amateur", "licence-free": "Licence-free" };
     const BASIS = { conducted: "conducted", erp: "ERP", eirp: "EIRP" };
     const mhz = (hz) => (hz == null ? "" : String(hz / 1e6));
+    const khz = (hz) => (hz == null ? "" : String(hz / 1e3));
     const watts = (mw) => (mw == null ? "" : String(mw / 1000));
     // The staged copy of each profile's table; user rows hold the text as typed.
     const draft = new Map(f.profiles.map((p) => [p.id, { ...p,
-      aegis: p.rows.filter((r) => r.source === "aegis").map((r) => ({ ...r, choice: r.choice ?? null, was: r.choice ?? null })),
+      aegis: p.rows.filter((r) => r.source === "aegis").map((r) => ({ ...r, choice: r.choice ?? null, was: r.choice ?? null,
+        channels: r.channels.map((c) => ({ ...c, was: c.enabled })) })),
       user: p.rows.filter((r) => r.source === "user").map((r) => ({ name: r.name, carrier: r.carrier, low: mhz(r.low_hz), high: mhz(r.high_hz),
-        enabled: r.enabled, unattended: r.unattended, power: watts(r.power_mw), unattendedPower: watts(r.unattended_power_mw), basis: r.power_basis || "conducted" })) }]));
-    const userKey = (p) => JSON.stringify(p.user);
+        enabled: r.enabled, unattended: r.unattended, power: watts(r.power_mw), unattendedPower: watts(r.unattended_power_mw), basis: r.power_basis || "conducted",
+        channels: r.channels.map((c) => ({ name: c.name, center: mhz(c.center_hz), dial: mhz(c.dial_hz), mode: c.radio_mode || "", modulation: c.modulation, width: khz(c.bandwidth_hz),
+          speed: c.bitrate_bps == null ? "" : String(c.bitrate_bps), coding: c.coding || "", calling: c.role === "calling", enabled: c.enabled })) })) }]));
+    // `open` (the row shows its channels) is not part of the table.
+    const rowKey = (x) => JSON.stringify(x, (k, y) => (k === "open" ? undefined : y));
+    const userKey = (p) => rowKey(p.user);
     const loaded = new Map([...draft].map(([id, p]) => [id, userKey(p)]));
     // The region decides which plan rows start on; a row the operator switched stays so.
     let region = f.region || "", regionWas = region;
     const starts = (r) => r.plan_enabled && (!r.regions || r.regions.includes(region));
     const isOn = (r) => r.choice ?? starts(r);
-    const isChanged = (p) => p.aegis.some((r) => r.choice !== r.was) || userKey(p) !== loaded.get(p.id);
+    const isChanged = (p) => p.aegis.some((r) => r.choice !== r.was || r.channels.some((c) => c.enabled !== c.was)) || userKey(p) !== loaded.get(p.id);
     if (!draft.has(freqProfile)) freqProfile = f.active;
     const shown = () => draft.get(freqProfile);
 
@@ -1098,7 +1106,17 @@ const views = {
     const body = (p) => {
       const hz = (r, t, what) => { const n = Math.round(Number(t) * 1e6); if (!t || !(n > 0)) throw bad(p, r, "enter the " + what + " frequency in MHz."); return n; };
       const mw = (r, t) => { if (t === "") return null; const n = Math.round(Number(t) * 1000); if (!(n > 0)) throw bad(p, r, "a power limit is at least 0.001 W; leave it empty if there is none."); return n; };
+      const channel = (r, c) => {
+        const at = (what) => bad(p, r, "channel '" + (c.name.trim() || "unnamed") + "': " + what);
+        const n = (t, x, what) => { const y = Math.round(Number(t) * x); if (!t || !(y > 0)) throw at("enter the " + what + "."); return y; };
+        if (!c.name.trim()) throw at("give it a name.");
+        if (!c.modulation.trim()) throw at("enter the modulation.");
+        return { name: c.name, center_hz: n(c.center, 1e6, "center frequency in MHz"), dial_hz: c.dial === "" ? null : n(c.dial, 1e6, "dial frequency in MHz"),
+          radio_mode: c.mode, modulation: c.modulation, bandwidth_hz: n(c.width, 1e3, "width in kHz"), bitrate_bps: c.speed === "" ? null : n(c.speed, 1, "speed in bit/s"),
+          coding: c.coding, role: c.calling ? "calling" : "alternate", enabled: c.enabled };
+      };
       return {
+        aegis_channels: Object.fromEntries(p.aegis.flatMap((r) => r.channels).filter((c) => c.enabled !== c.plan_enabled).map((c) => [c.id, c.enabled])),
         aegis: Object.fromEntries(p.aegis.filter((r) => r.choice !== null).map((r) => [r.id, r.choice])),
         user: p.user.map((r) => {
           if (!r.name.trim()) throw bad(p, r, "give it a name.");
@@ -1106,22 +1124,11 @@ const views = {
           if (low_hz >= high_hz) throw bad(p, r, "the lowest frequency must be below the highest.");
           const ham = r.carrier === "amateur";
           return { name: r.name, carrier: r.carrier, low_hz, high_hz, enabled: r.enabled, unattended: ham && r.unattended,
-            power_mw: mw(r, r.power), unattended_power_mw: ham && r.unattended ? mw(r, r.unattendedPower) : null, power_basis: r.basis };
+            power_mw: mw(r, r.power), unattended_power_mw: ham && r.unattended ? mw(r, r.unattendedPower) : null, power_basis: r.basis,
+            channels: r.channels.map((c) => channel(r, c)) };
         }),
       };
     };
-    setPending({
-      dirty: () => region !== regionWas || [...draft.values()].some(isChanged),
-      apply: async () => {
-        const todo = [...draft.values()].filter(isChanged).map((p) => [p, body(p)]);
-        if (region !== regionWas) { await api("PUT", "/region", { region: region || null }); regionWas = region; }
-        for (const [p, b] of todo) {
-          try { await api("PUT", "/frequencies/" + encodeURIComponent(p.id), b); } catch (e) { e.keep = true; throw e; }
-          for (const r of p.aegis) r.was = r.choice;
-          loaded.set(p.id, userKey(p));
-        }
-      },
-    });
 
     const none = () => el("span", { class: "muted" }, "not set");
     const box = (r, key, label, after) => {
@@ -1144,8 +1151,43 @@ const views = {
     };
     const num = { type: "number", step: "any", min: "0" };
     const cell = (c) => el("td", {}, c);
-    const row = (on, cells) => el("tr", { class: on ? "" : "off" }, cells);
-    const aegisRow = (r) => {
+    // A row of the table, and under it its channels when they are open.
+    const row = (p, r, on, cells) => {
+      const n = r.name || "new range", live = r.channels.filter((c) => c.enabled).length;
+      const b = el("button", { class: "act", type: "button", "aria-expanded": String(!!r.open), "aria-label": "Channels of " + n, on: { click: () => { r.open = !r.open; draw(); } } },
+        (r.channels.length === 0 ? "none yet" : live === r.channels.length ? String(live) : live + " of " + r.channels.length) + (r.open ? " \u25b4" : " \u25be"));
+      cells.splice(3, 0, cell(b));
+      return [el("tr", { class: on ? "" : "off" }, cells), r.open ? el("tr", {}, el("td", { colspan: String(cells.length), class: "channels" }, channels(p, r, n))) : ""];
+    };
+    const toCheck = (c) => (c.unconfirmed ? el("span", { class: "warn" }, " to be confirmed") : "");
+    const channels = (p, r, n) => {
+      const mine = r.source !== "aegis";
+      const add = () => {
+        r.channels.push({ name: "", center: "", dial: "", mode: "", modulation: "", width: "", speed: "", coding: "", calling: !r.channels.length, enabled: true });
+        updateBar(); draw();
+        const names = tbl.querySelectorAll('input[aria-label="Channel name, ' + CSS.escape(n) + '"]'); names[names.length - 1]?.focus();
+      };
+      const rows = r.channels.map((c) => {
+        const cn = c.name || "new channel", l = (what) => what + " of " + cn + " in " + n;
+        const use = box(c, "enabled", "Use channel " + cn + " in " + n, draw);
+        if (!mine) {
+          use.classList.toggle("changed", c.enabled !== c.was);
+          return el("tr", { class: c.enabled ? "" : "off" }, [cell(use),
+            cell([c.name, toCheck(c), c.note ? el("div", { class: "note muted" }, c.note) : null, !c.enabled && c.role === "calling" ? el("div", { class: "note warn" }, "This is a calling channel. Nodes listen here for others.") : null]),
+            cell(mhz(c.center_hz)), cell(mhz(c.dial_hz ?? c.center_hz)), cell(c.radio_mode || "\u2013"), cell(c.modulation), cell(khz(c.bandwidth_hz)), cell(c.bitrate_bps == null ? "\u2013" : String(c.bitrate_bps)), cell(c.coding || "\u2013"), cell(c.role === "calling" ? "yes" : "no"), cell("")]);
+        }
+        return el("tr", { class: c.enabled ? "" : "off" }, [cell(use), cell(field(c, "name", "Channel name, " + n, { size: 14, maxlength: 40, placeholder: "name" })),
+          cell(field(c, "center", l("Center frequency, MHz,"), num)), cell(field(c, "dial", l("Dial frequency, MHz,"), { ...num, placeholder: "same" })),
+          cell(field(c, "mode", l("Radio mode"), { size: 8, maxlength: 60, placeholder: "FM" })), cell(field(c, "modulation", l("Modulation"), { size: 8, maxlength: 60, placeholder: "AFSK" })),
+          cell(field(c, "width", l("Width, kHz,"), { ...num, class: "power" })), cell(field(c, "speed", l("Speed, bit/s,"), { ...num, class: "power" })), cell(field(c, "coding", l("Coding"), { size: 12, maxlength: 60, placeholder: "AX.25" })),
+          cell(box(c, "calling", "Calling channel: " + cn + " in " + n)),
+          cell(ro ? "" : el("button", { class: "act", type: "button", on: { click: () => { r.channels.splice(r.channels.indexOf(c), 1); updateBar(); draw(); } } }, "Remove"))]);
+      });
+      return [rows.length ? el("table", {}, el("tr", {}, ["Use", "Channel", "Center (MHz)", "Dial (MHz)", "Radio mode", "Modulation", "Width (kHz)", "Speed (bit/s)", "Coding", "Calling", ""].map((h) => el("th", {}, h))), rows)
+        : el("p", { class: "muted" }, mine ? "No channels yet." : "The Aegis channel plan has no channel here yet."),
+        mine && !ro ? el("button", { class: "act", type: "button", on: { click: add } }, "Add a channel") : ""];
+    };
+    const aegisRow = (p, r) => {
       const ham = r.carrier === "amateur";
       const power = (mw) => (mw == null ? none() : watts(mw) + " W " + BASIS[r.power_basis || "conducted"]);
       const c = el("input", { type: "checkbox", "aria-label": "Use " + r.name });
@@ -1153,24 +1195,25 @@ const views = {
       c.addEventListener("change", () => { r.choice = c.checked; updateBar(); draw(); });
       c.classList.toggle("changed", r.choice !== r.was);
       const reset = () => { r.choice = null; updateBar(); draw(); };
-      return row(isOn(r), [cell(c), cell("Aegis"), cell([r.name, r.note ? el("div", { class: "note muted" }, r.note) : null]), cell(CARRIER[r.carrier]), cell(mhz(r.low_hz)), cell(mhz(r.high_hz)), cell(ham ? (r.unattended ? "yes" : "no") : "\u2013"),
+      return row(p, r, isOn(r), [cell(c), cell("Aegis"), cell([r.name, r.note ? el("div", { class: "note muted" }, r.note) : null]), cell(CARRIER[r.carrier]), cell(mhz(r.low_hz) + "\u2013" + mhz(r.high_hz)), cell(ham ? (r.unattended ? "yes" : "no") : "\u2013"),
         cell(power(r.power_mw)), cell(ham && r.unattended ? (r.unattended_power_mw == null ? none() : power(r.unattended_power_mw)) : "\u2013"),
         cell(r.choice === null ? "" : ro ? el("span", { class: "muted" }, "set by the operator")
           : el("button", { class: "act", type: "button", title: "You switched this row yourself, so the region does not change it. Reset follows the plan and region again.", "aria-label": "Reset " + r.name, on: { click: reset } }, "Reset"))]);
     };
     const userRow = (p, r) => {
       const n = r.name || "new range", ham = r.carrier === "amateur";
-      return row(r.enabled, [cell(box(r, "enabled", "Use " + n, draw)), cell("User"), cell(field(r, "name", "Name", { size: 16, maxlength: 40, placeholder: "name" })),
+      return row(p, r, r.enabled, [cell(box(r, "enabled", "Use " + n, draw)), cell("User"), cell(field(r, "name", "Name", { size: 13, maxlength: 40, placeholder: "name" })),
         cell(pick(r, "carrier", "Carrier of " + n, p.carriers.map((c) => [c, CARRIER[c]]), draw)),
-        cell(field(r, "low", "Lowest frequency of " + n + ", MHz", num)), cell(field(r, "high", "Highest frequency of " + n + ", MHz", num)),
+        cell([field(r, "low", "Lowest frequency of " + n + ", MHz", num), " \u2013 ", field(r, "high", "Highest frequency of " + n + ", MHz", num)]),
         cell(ham ? box(r, "unattended", "Use " + n + " in unattended operation", draw) : "\u2013"),
         cell([field(r, "power", "Power limit of " + n + ", W", { ...num, class: "power" }), " W ", pick(r, "basis", "Power basis of " + n, Object.entries(BASIS))]),
         cell(ham && r.unattended ? [field(r, "unattendedPower", "Unattended power limit of " + n + ", W", { ...num, class: "power" }), " W"] : "\u2013"),
         cell(ro ? "" : el("button", { class: "act", type: "button", on: { click: () => { p.user.splice(p.user.indexOf(r), 1); updateBar(); draw(); } } }, "Remove"))]);
     };
     const profile = el("select", { "aria-label": "Mode profile" }, f.profiles.map((p) => {
-      const o = el("option", { value: p.id }, p.title + (p.id === f.active ? " (in use)" : "")); if (p.id === freqProfile) o.selected = true; return o; }));
+      const o = el("option", { value: p.id }, p.title); if (p.id === freqProfile) o.selected = true; return o; }));
     profile.addEventListener("change", () => { freqProfile = profile.value; draw(); });
+    const about = el("p", { class: "about", role: "status" });
     const regionSel = el("select", { "aria-label": "Region" }, [{ id: "", title: "Not set" }, ...f.regions].map((x) => {
       const o = el("option", { value: x.id }, x.title); if (x.id === region) o.selected = true; return o; }));
     regionSel.disabled = ro;
@@ -1180,10 +1223,10 @@ const views = {
     const copy = () => {
       const p = shown(), src = draft.get(from.value);
       if (!src) return;
-      const have = new Set(p.user.map((r) => JSON.stringify(r)));
+      const have = new Set(p.user.map(rowKey));
       const fits = src.user.filter((r) => p.carriers.includes(r.carrier));
-      const fresh = fits.filter((r) => !have.has(JSON.stringify(r)));
-      p.user.push(...fresh.map((r) => ({ ...r })));
+      const fresh = fits.filter((r) => !have.has(rowKey(r)));
+      p.user.push(...fresh.map((r) => structuredClone(r)));
       const why = [];
       if (fits.length > fresh.length) why.push((fits.length - fresh.length) + " already here");
       if (src.user.length > fits.length) why.push((src.user.length - fits.length) + " for links this profile does not use");
@@ -1193,14 +1236,15 @@ const views = {
     };
     const add = () => {
       const p = shown();
-      p.user.push({ name: "", carrier: p.carriers.includes("amateur") ? "amateur" : p.carriers[0], low: "", high: "", enabled: true, unattended: false, power: "", unattendedPower: "", basis: "conducted" });
+      p.user.push({ name: "", carrier: p.carriers.includes("amateur") ? "amateur" : p.carriers[0], low: "", high: "", enabled: true, unattended: false, power: "", unattendedPower: "", basis: "conducted", channels: [], open: true });
       updateBar(); draw();
       const names = tbl.querySelectorAll("input[aria-label=Name]"); names[names.length - 1].focus();
     };
-    const tbl = el("div");
+    const tbl = el("div"), linkTable = el("div");
     const draw = () => {
       const p = shown();
       const kept = from.value;
+      about.textContent = (p.id === f.active ? "In use now. " : "Not in use now. ") + p.description;
       regionNote.className = region ? "muted" : "warn";
       regionNote.textContent = region
         ? "The region decides which licence-free Aegis rows start switched on, in every mode profile. Your own ranges and the rows you switched yourself stay as they are. Countries differ, so check the rows against your national rules."
@@ -1209,28 +1253,174 @@ const views = {
       // A redraw replaces the control that caused it: put the focus back on its successor.
       const label = tbl.contains(document.activeElement) ? document.activeElement.getAttribute("aria-label") : null;
       tbl.replaceChildren(el("table", { class: "freq" },
-        el("tr", {}, ["Use", "Source", "Band", "Type", "From (MHz)", "To (MHz)", "Unattended", "Power limit", "Unattended power limit", ""].map((h) => el("th", {}, h))),
-        p.aegis.map(aegisRow), p.user.map((r) => userRow(p, r))));
+        el("tr", {}, ["Use", "Source", "Band", "Channels", "Type", "Limits (MHz)", "Unattended", "Power limit", "Unattended power limit", ""].map((h) => el("th", {}, h))),
+        p.aegis.map((r) => aegisRow(p, r)), p.user.map((r) => userRow(p, r))));
       if (label) [...tbl.querySelectorAll("[aria-label]")].find((x) => x.getAttribute("aria-label") === label)?.focus();
+      drawRadios();
     };
-    draw();
+    // ---- attached radios: what each is, and the channel it is on ----
+    const TYPES = new Map(f.radio_types.map((t) => [t.id, t]));
+    const RIGS = { rigctld: ["Hamlib rigctld", "127.0.0.1:4532"], flrig: ["FLRig", "127.0.0.1:12345"] };
+    const radioKey = (x) => JSON.stringify([x.type, x.chan, x.kind, x.address, x.mode]);
+    const radioChanged = (x) => radioKey(x) !== x.was;
+    const chanKey = (c) => JSON.stringify([c.center, c.dial, c.modulation, c.width, c.speed, c.coding]);
+    const offset = (c) => [Math.floor(c.center - c.width / 2 - c.dial), Math.ceil(c.center + c.width / 2 - c.dial)];
+    const controlled = (x) => (x.type ? TYPES.get(x.type).control : !!x.config.rig);
+    // The channels a radio could use: those switched on in the profile in use, in the
+    // ranges switched on, of its kind of link and radio.
+    const offered = (x) => {
+      const p = draft.get(f.active), t = TYPES.get(x.type), out = [];
+      if (!p) return out;
+      const put = (band, c) => {
+        if (!(c.center > 0 && c.dial > 0 && c.width > 0) || !c.modulation) return;
+        if (t && (c.center < t.covers.low_hz || c.center > t.covers.high_hz || t.modem === !!c.mode)) return;
+        out.push({ ...c, band, key: chanKey(c) });
+      };
+      for (const r of p.aegis) if (r.carrier === x.carrier && isOn(r)) for (const c of r.channels) if (c.enabled)
+        put(r.name, { name: c.name, center: c.center_hz, dial: c.dial_hz ?? c.center_hz, mode: c.radio_mode || "", modulation: c.modulation, width: c.bandwidth_hz, speed: c.bitrate_bps ?? null, coding: c.coding || "", calling: c.role === "calling", unconfirmed: c.unconfirmed });
+      for (const r of p.user) if (r.carrier === x.carrier && r.enabled) for (const c of r.channels) if (c.enabled) {
+        const center = Math.round(Number(c.center) * 1e6);
+        put(r.name, { name: c.name, center, dial: c.dial === "" ? center : Math.round(Number(c.dial) * 1e6), mode: c.mode.trim(), modulation: c.modulation.trim(), width: Math.round(Number(c.width) * 1e3), speed: c.speed === "" ? null : Math.round(Number(c.speed)), coding: c.coding.trim(), calling: c.calling });
+      }
+      return out;
+    };
+    // The channel a radio's settings match. A setting it does not have is not compared.
+    const matching = (x) => {
+      const cfg = x.config, sig = cfg.rig ? cfg.rig.signal_hz : cfg.signal_hz, speed = cfg.bitrate_bps ?? (x.carrier === "amateur" ? 1200 : null);
+      return offered(x).find((c) => c.dial === cfg.frequency_hz && (!sig || (!sig[0] && !sig[1]) || String(sig) === String(offset(c)))
+        && (speed == null || c.speed == null || c.speed === speed));
+    };
+    // The control program's name for a mode. FLRig uses the radio's own names.
+    const rigMode = (c, kind) => (!c || !c.mode ? "" : /^FM narrow/i.test(c.mode) ? (kind === "rigctld" ? "FMN" : "") : /^FM/i.test(c.mode) ? "FM" : kind === "rigctld" && /^USB data/i.test(c.mode) ? "PKTUSB" : /data/i.test(c.mode) ? "" : c.mode.toUpperCase());
+    const radios = drv.instances.filter((i) => i.kind === "kiss").map((i) => {
+      const rig = i.config.rig;
+      const x = { name: i.name, enabled: i.enabled, config: i.config, carrier: i.config.profile === "amateur-tnc" ? "amateur" : "licence-free", type: i.config.radio_type || "",
+        kind: rig?.kind || "rigctld", address: rig?.address || RIGS.rigctld[1], mode: rig?.set_mode || rig?.modes?.[0] || "" };
+      if (!TYPES.has(x.type)) x.type = "";
+      x.chan = matching(x)?.key ?? null;
+      x.was = radioKey(x);
+      return x;
+    });
+    // The driver's settings with this radio type and channel. The rest stays as it was.
+    const radioBody = (x) => {
+      const fail = (what) => { const e = new Error("Radio '" + x.name + "': " + what); e.keep = true; return e; };
+      const cfg = structuredClone(x.config), c = offered(x).find((o) => o.key === x.chan);
+      if (x.chan && !c) throw fail("its channel is no longer switched on. Choose another.");
+      if (x.type) cfg.radio_type = x.type; else delete cfg.radio_type;
+      const rigSignal = cfg.rig?.signal_hz;
+      if (controlled(x)) {
+        if (!x.address.trim()) throw fail("enter the address of the rig control program.");
+        cfg.rig = { ...cfg.rig, kind: x.kind, address: x.address.trim() };
+        if (cfg.signal_hz) { cfg.rig.signal_hz = cfg.signal_hz; delete cfg.signal_hz; }
+      } else {
+        delete cfg.rig;
+        if (rigSignal) cfg.signal_hz = rigSignal;
+      }
+      if (c) {
+        if (cfg.rig && cfg.frequency_hz !== c.dial) delete cfg.rig.slots_hz;
+        cfg.frequency_hz = c.dial;
+        if (c.speed == null) delete cfg.bitrate_bps; else cfg.bitrate_bps = c.speed;
+        (cfg.rig || cfg).signal_hz = offset(c);
+      }
+      if (cfg.rig) {
+        const m = x.mode.trim();
+        if (c) cfg.rig.tune = true;
+        if (m) { cfg.rig.set_mode = m; if (!cfg.rig.modes?.some((y) => y.toLowerCase() === m.toLowerCase())) cfg.rig.modes = [m]; }
+        else { delete cfg.rig.set_mode; delete cfg.rig.modes; }
+        if (cfg.frequency_hz == null) throw fail("choose the channel the node should tune it to.");
+      }
+      return { name: x.name, kind: "kiss", enabled: x.enabled, config: cfg };
+    };
+    const radioBoxes = el("div");
+    const drawRadios = () => {
+      const label = radioBoxes.contains(document.activeElement) ? document.activeElement.getAttribute("aria-label") : null;
+      radioBoxes.replaceChildren(...radios.map((x) => {
+        const list = offered(x), auto = controlled(x), t = TYPES.get(x.type), modem = t ? t.modem : x.carrier === "licence-free";
+        const choose = (c) => { x.chan = c.key; x.mode = rigMode(c, x.kind); };
+        const type = el("select", { "aria-label": "Radio type of " + x.name }, [{ id: "", title: "Not set" }, ...f.radio_types].map((o) => {
+          const y = el("option", { value: o.id }, o.title); if (o.id === x.type) y.selected = true; return y; }));
+        type.disabled = ro;
+        type.addEventListener("change", () => {
+          x.type = type.value;
+          const now = offered(x), kept = now.find((c) => c.key === x.chan) || matching(x);
+          x.chan = kept?.key ?? null;
+          // A radio without a frequency starts on a calling channel.
+          const first = kept || (x.config.frequency_hz == null ? now.find((c) => c.calling) : null);
+          if (first && (!kept || !x.mode)) choose(first);
+          updateBar(); drawRadios();
+        });
+        const text = (key, what, attrs) => { const i = el("input", { "aria-label": what + " of " + x.name, ...attrs }); i.value = x[key]; i.disabled = ro; i.addEventListener("input", () => { x[key] = i.value; updateBar(); }); return i; };
+        const kind = el("select", { "aria-label": "Rig control of " + x.name }, Object.entries(RIGS).map(([k, [n]]) => { const o = el("option", { value: k }, n); if (k === x.kind) o.selected = true; return o; }));
+        kind.disabled = ro;
+        kind.addEventListener("change", () => {
+          if (x.address === RIGS[x.kind][1]) x.address = RIGS[kind.value][1];
+          x.kind = kind.value;
+          const c = list.find((o) => o.key === x.chan); if (c) x.mode = rigMode(c, x.kind);
+          updateBar(); drawRadios();
+        });
+        const set = x.config.frequency_hz, on = list.find((c) => c.key === x.chan);
+        const head = modem ? "Set your modem to " : auto ? "The node tunes this radio to " : "Tune your radio to ";
+        const many = list.length > 1;
+        return el("fieldset", {}, el("legend", {}, x.name + (x.enabled ? "" : " (disabled)")),
+          el("div", { class: "toolbar" }, el("label", {}, "Radio type ", type),
+            auto ? [el("label", {}, "Rig control ", kind), el("label", {}, "Address ", text("address", "Rig control address", { size: 18 })),
+              el("label", {}, "Mode name ", text("mode", "Mode name", { size: 9, placeholder: "not checked" }))] : ""),
+          auto ? el("p", { class: "muted" }, "The mode name is what the rig control program calls the mode. The node sets it, and checks it before it transmits. Left empty, the mode is yours to set.") : "",
+          x.config.rig && !auto ? el("p", { class: "warn" }, "Applying this removes the rig control settings of this radio.") : "",
+          list.length ? el("div", { class: "tune" },
+            el("p", {}, el("strong", {}, head + (many ? "one of these channels" : "this channel") + (auto ? "." : many ? ", then tick the one you chose." : ", then tick it."))),
+            table(["", modem ? "Frequency (MHz)" : "Dial (MHz)", modem ? "" : "Radio mode", "Modem", "Channel"], list.map((c) => {
+              const b = el("input", { type: "radio", name: "channel-" + x.name, "aria-label": "Channel of " + x.name + ": " + c.band + ", " + c.name });
+              b.checked = c.key === x.chan; b.disabled = ro;
+              b.addEventListener("change", () => { choose(c); updateBar(); drawRadios(); });
+              return [b, el("strong", {}, mhz(c.dial)), c.mode || (modem ? "" : "\u2013"), [c.modulation, c.speed == null ? "" : c.speed + " bit/s", c.coding, khz(c.width) + " kHz wide"].filter(Boolean).join(", "),
+                [c.band + ": " + c.name, c.calling ? el("span", { class: "muted" }, " calling channel") : "", toCheck(c)]];
+            })),
+            auto ? el("p", { class: "muted" }, "The node cannot set the modem. Set it as shown.") : "")
+            : el("p", { class: "warn" }, "No channel for this radio is switched on in the mode profile in use, " + (draft.get(f.active)?.title || f.active) + ". Switch on a band that has channels below, or add a range and channels of your own."),
+          set != null && !on ? el("p", { class: "warn" }, "It is set to " + mhz(set) + " MHz, which is not one of these channels. Nodes that follow the channel plan will not hear it there.") : "");
+      }));
+      if (label) [...radioBoxes.querySelectorAll("[aria-label]")].find((e) => e.getAttribute("aria-label") === label)?.focus();
+    };
     const own = (r) => r.own.allowed.length || r.own.allowed_unattended.length;
     v.replaceChildren(
       ro ? el("p", { class: "muted" }, "Only an administrator of this node can change these settings.") : "",
-      el("p", {}, "Attached radios transmit only in the ranges switched on here. Each mode profile has its own table. In unattended operation, amateur links keep to the ranges marked Unattended."),
-      el("p", { class: "muted" }, "Aegis rows come from the project's frequency plan and can only be switched on or off. To change one, switch it off and add your own."),
-      el("p", { class: "muted" }, "Power limits are for your reference: the node cannot read or set a radio's power. Set it on the radio."),
       el("div", { class: "toolbar" }, el("label", {}, "Region ", regionSel)), regionNote,
-      el("div", { class: "toolbar" }, el("label", {}, "Mode profile ", profile),
+      el("h3", {}, "Your radios"),
+      radioBoxes,
+      radios.length ? el("p", { class: "muted" }, "These channels come from the mode profile in use. Applying a change here restarts the radio's link.") : el("p", { class: "muted" }, "No radio is set up. Add one on the ", pageLink("drivers", "Drivers page"), "."),
+      linkTable,
+      el("h3", {}, "Bands and channels"),
+      el("p", {}, "Stations hear each other only when all settings of their channel match. Attached radios transmit only when the whole signal is inside the limits of a band that is switched on. In unattended operation, amateur links keep to the bands marked Unattended."),
+      el("p", { class: "muted" }, "Aegis bands and channels (channel plan version " + f.channel_plan + ") are the same on every node, so they can only be switched on or off. Switching a channel off stops offering it above. For anything else, add a range with channels of your own. Each mode profile has its own table."),
+      el("p", { class: "muted" }, "Power limits are for your reference: the node cannot read or set a radio's power. Set it on the radio."),
+      el("div", { class: "toolbar" }, el("label", {}, "Mode profile ", profile), about),
+      el("div", { class: "toolbar" },
         ro ? "" : el("span", {}, el("button", { class: "act", type: "button", on: { click: copy } }, "Copy from"), " ", from, el("span", { class: "muted" }, " user ranges only")),
         ro ? "" : el("button", { class: "act", type: "button", on: { click: add } }, "Add a range")),
-      tbl,
-      el("h3", {}, "Attached radios"),
-      f.radios.length ? table(["Link", "Type", "Frequency", "Ranges from", "May transmit now"], f.radios.map((r) => [r.link, CARRIER[r.carrier],
+      tbl);
+    setPending({
+      dirty: () => region !== regionWas || [...draft.values()].some(isChanged) || radios.some(radioChanged),
+      apply: async () => {
+        const todo = [...draft.values()].filter(isChanged).map((p) => [p, body(p)]);
+        const retuned = radios.filter(radioChanged).map((x) => [x, radioBody(x)]);
+        if (region !== regionWas) { await api("PUT", "/region", { region: region || null }); regionWas = region; }
+        for (const [p, b] of todo) {
+          try { await api("PUT", "/frequencies/" + encodeURIComponent(p.id), b); } catch (e) { e.keep = true; throw e; }
+          for (const r of p.aegis) { r.was = r.choice; for (const c of r.channels) c.was = c.enabled; }
+          loaded.set(p.id, userKey(p));
+        }
+        for (const [x, b] of retuned) { await api("PUT", "/drivers/" + encodeURIComponent(x.name), b); x.was = radioKey(x); }
+      },
+    });
+    draw();
+    const drawLinks = (links) => linkTable.replaceChildren(links.length ? table(["Link", "Type", "Frequency", "Limits from", "May transmit now"], links.map((r) => [r.link, CARRIER[r.carrier],
         r.frequency_hz ? mhz(r.frequency_hz) + " MHz" : el("span", { class: "warn" }, "not configured, so not checked"),
         own(r) ? ["its own driver settings ", el("span", { class: "muted" }, "(allowed, allowed_unattended), not this page")] : "this page",
         r.may_transmit ? el("span", { class: "ok" }, "yes") : [el("span", { class: "bad" }, "no"), ": " + r.reasons.join("; ")]]))
         : el("p", { class: "muted" }, "No attached radio is up."));
+    drawLinks(f.radios);
+    every(ctx, 3000, () => api("GET", "/frequencies").then((x) => drawLinks(x.radios)));
   },
   async messages(v, ctx) {
     if (!formDefs) formDefs = await api("GET", "/forms").catch(() => []);

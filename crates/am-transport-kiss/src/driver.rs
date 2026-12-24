@@ -8,6 +8,7 @@ use am_host::caps::{
 use am_host::driver::{
     parse_config, Driver, DriverContext, DriverState, FrameMeta, LinkControl, TxOutcome,
 };
+use am_host::frequencies::{RadioSegments, RadioType};
 use am_host::HostError;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -99,6 +100,15 @@ pub struct KissConfig {
     /// mode profile's frequency table has switched on, or in the rig's own `allowed`.
     #[serde(default)]
     pub frequency_hz: Option<u64>,
+    /// Without rig control: the occupied signal as offsets from `frequency_hz`, so that
+    /// the whole signal is checked against the frequency table. With rig control, the
+    /// rig's own `signal_hz` is used.
+    #[serde(default)]
+    pub signal_hz: [i64; 2],
+    /// What kind of radio this is, for the web UI's Frequencies page.
+    #[serde(default)]
+    #[allow(dead_code)] // read from the configuration by the UI
+    pub radio_type: Option<RadioType>,
     /// The most of any hour this station may transmit, in permille, where the operator
     /// knows a limit for the band. On a licence-free link in 863-870 MHz the band's own
     /// limit applies anyway; this can only tighten it.
@@ -174,12 +184,13 @@ impl KissDriver {
                     .collect()
             })
             .unwrap_or_default();
-        let segments = self
-            .cfg
-            .rig
-            .as_ref()
-            .map(crate::rig::RigConfig::segments)
-            .unwrap_or_default();
+        let segments = self.cfg.rig.as_ref().map_or_else(
+            || RadioSegments {
+                signal_hz: self.cfg.signal_hz,
+                ..RadioSegments::default()
+            },
+            crate::rig::RigConfig::segments,
+        );
         match self.cfg.profile {
             RadioProfile::AmateurTnc => LinkCapabilities {
                 interface: InterfaceKind::AttachedRadio,

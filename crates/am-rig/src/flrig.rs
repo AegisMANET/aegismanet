@@ -18,6 +18,7 @@ pub struct Flrig {
 enum Param {
     Int(i64),
     Double(f64),
+    Text(String),
 }
 
 impl Flrig {
@@ -40,6 +41,10 @@ impl Flrig {
             let v = match p {
                 Param::Int(i) => format!("<i4>{i}</i4>"),
                 Param::Double(d) => format!("<double>{d}</double>"),
+                Param::Text(t) => format!(
+                    "<string>{}</string>",
+                    t.replace('&', "&amp;").replace('<', "&lt;")
+                ),
             };
             body.push_str(&format!("<param><value>{v}</value></param>"));
         }
@@ -106,6 +111,11 @@ impl Rig for Flrig {
     fn mode(&mut self) -> Result<String, RigError> {
         let xml = self.call("rig.get_mode", &[])?;
         Self::value(&xml).ok_or_else(|| RigError::Protocol("rig.get_mode: no value".into()))
+    }
+
+    fn set_mode(&mut self, mode: &str) -> Result<(), RigError> {
+        self.call("rig.set_mode", &[Param::Text(mode.to_string())])
+            .map(|_| ())
     }
 
     fn set_ptt(&mut self, on: bool) -> Result<(), RigError> {
