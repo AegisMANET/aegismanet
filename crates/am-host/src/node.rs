@@ -1943,6 +1943,11 @@ impl Node {
     }
 
     fn with_forwarder<T>(&self, f: impl FnOnce(&mut dyn Forwarder, &ForwarderCtx<'_>) -> T) -> T {
+        // Locked before the links are read, so that inputs reach the forwarder in the
+        // order of the links they see. The other way round, an input that waited here
+        // while a link came up would show the forwarder the links from before, and the
+        // router would forget the new link and the neighbours it had just met there.
+        let mut fwd = self.inner.forwarder.lock().expect("lock");
         let links = self.links();
         let profile = self.active_profile();
         let node_name = self.inner.cfg.read().expect("lock").node.name.clone();
@@ -1954,7 +1959,6 @@ impl Node {
             now_ms: util::now_ms(),
             gateway: &self.inner.gateway,
         };
-        let mut fwd = self.inner.forwarder.lock().expect("lock");
         f(fwd.as_mut(), &ctx)
     }
 

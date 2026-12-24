@@ -499,3 +499,92 @@ async fn radio_silence_and_receive_only_stop_transmission_and_survive_a_restart(
     assert!(env(&b, "air/").may_transmit && env(&b, "lan/").may_transmit);
     b.shutdown();
 }
+
+/// Notes when a link it was told is up is missing from a later input's links.
+struct LinkWatch {
+    up: std::collections::BTreeSet<String>,
+    missing: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl am_host::forwarder::Forwarder for LinkWatch {
+    fn kind(&self) -> &'static str {
+        "link-watch"
+    }
+
+    fn handle(
+        &mut self,
+        ctx: &am_host::forwarder::ForwarderCtx<'_>,
+        input: am_host::forwarder::ForwarderInput<'_>,
+    ) -> Vec<am_host::forwarder::Action> {
+        if let am_host::forwarder::ForwarderInput::LinkUp(id) = input {
+            self.up.insert(id.clone());
+        }
+        if self
+            .up
+            .iter()
+            .any(|id| !ctx.links.iter().any(|l| &l.id == id))
+        {
+            self.missing
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Long enough for other inputs to queue up behind this one.
+        std::thread::sleep(Duration::from_millis(5));
+        Vec::new()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inputs_never_show_the_forwarder_older_links() {
+    let missing = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut r = Registry::with_builtins();
+    let m = missing.clone();
+    r.add_forwarder(
+        "link-watch",
+        std::sync::Arc::new(move |_| {
+            Ok(Box::new(LinkWatch {
+                up: std::collections::BTreeSet::new(),
+                missing: m.clone(),
+            }) as Box<dyn am_host::forwarder::Forwarder>)
+        }),
+    );
+    let mut cfg = NodeConfig::default();
+    cfg.node.state_dir = temp_dir();
+    cfg.components.forwarder = ComponentRef {
+        kind: "link-watch".into(),
+        config: toml::Table::new(),
+    };
+    cfg.components.store = ComponentRef {
+        kind: "memory".into(),
+        config: toml::Table::new(),
+    };
+    let n = Node::start(cfg, r, None).await.unwrap();
+    // Other inputs, from other threads, while links come up.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let busy: Vec<_> = (0..3)
+        .map(|_| {
+            let (n, stop) = (n.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    n.submit(
+                        &Principal::user("alice"),
+                        chat_to(&"ab".repeat(16), "x"),
+                        None,
+                    )
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    for i in 0..10 {
+        n.add_driver(sim(&format!("air{i}"), &format!("links-{i}"), ""))
+            .unwrap();
+        wait_links(&n, i + 1).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for t in busy {
+        t.join().unwrap();
+    }
+    assert_eq!(missing.load(std::sync::atomic::Ordering::Relaxed), 0);
+    n.shutdown();
+}

@@ -269,6 +269,60 @@ async fn held_messages_survive_a_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_quick_restart_does_not_delay_waiting_messages() {
+    // The neighbour still counts the contact as open, and the restarted node has
+    // forgotten the neighbour's key and short id.
+    let m = unique("quick-restart");
+    let dir = temp_dir();
+    let a = node(&[&m], "").await;
+    let b = node_in(dir.clone(), &[&m], "").await;
+    until("contacts", || {
+        (open_contacts(&a) == 1 && open_contacts(&b) == 1).then_some(())
+    })
+    .await;
+    b.shutdown();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let rec = a
+        .submit(&Principal::user("alice"), to_node(&b, "waiting"), None)
+        .unwrap();
+    let b = node_in(dir, &[&m], "").await;
+    // Well before the old contact would time out at `a`.
+    let got = until("delivery after a quick restart", || {
+        inbox(&b).into_iter().next()
+    })
+    .await;
+    assert_eq!(got.id, rec.id);
+    until("delivered state", || {
+        (a.message(&rec.id)?.state == Lifecycle::Delivered).then_some(())
+    })
+    .await;
+    a.shutdown();
+    b.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_node_gets_the_gateway_beacon_again() {
+    let m = unique("beacon-restart");
+    let dir = temp_dir();
+    let gw = node(&[&m], "gateway = true").await;
+    serve(&gw, beacon(5));
+    let b = node_in(dir.clone(), &[&m], "").await;
+    until("beacon", || {
+        (status(&b)["beacons_carried"] == 1).then_some(())
+    })
+    .await;
+    b.shutdown();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let b = node_in(dir, &[&m], "").await;
+    until("beacon after a restart", || {
+        (status(&b)["beacons_carried"] == 1).then_some(())
+    })
+    .await;
+    gw.shutdown();
+    b.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn area_addressing_is_refused_with_a_reason() {
     let a = node(&[], "").await;
     let r = a
