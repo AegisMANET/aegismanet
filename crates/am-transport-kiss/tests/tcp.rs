@@ -206,6 +206,46 @@ async fn rig_read_back_holds_frames_while_off_frequency() {
     n.shutdown();
 }
 
+/// `tune` with `set_mode` puts the radio in the mode, then on the frequency.
+#[tokio::test]
+async fn tuning_sets_the_mode_first() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rig_port = stuck_rigctld(log.clone());
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let extra = format!(
+        "frequency_hz = 14100500\nradio_type = 'hf-control'\n[rig]\nkind = 'rigctld'\naddress = '127.0.0.1:{rig_port}'\ntune = true\nset_mode = 'PKTUSB'\nmodes = ['PKTUSB']\n"
+    );
+    let n = node_with(port, "amateur-tnc", None, &extra).await;
+    let _tnc = l.accept().await.unwrap();
+    wait_link(&n).await;
+    let sent: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.starts_with("M ") || c.starts_with("F "))
+        .cloned()
+        .collect();
+    assert_eq!(sent, ["M PKTUSB 0", "F 14100500"]);
+    n.shutdown();
+}
+
+/// Without rig control the whole signal is still checked against the frequency table.
+#[tokio::test]
+async fn the_whole_signal_must_be_inside_the_range() {
+    for (half, fits) in [(62_500, true), (200_000, false)] {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let extra = format!("frequency_hz = 869525000\nsignal_hz = [-{half}, {half}]\n");
+        let n = node_with(port, "reference-node", None, &extra).await;
+        let _tnc = l.accept().await.unwrap();
+        wait_link(&n).await;
+        n.set_region(Some(am_host::frequencies::Region::Cept));
+        assert_eq!(n.links()[0].envelope.may_transmit, fits);
+        n.shutdown();
+    }
+}
+
 /// A fake rigctld on 144.800 MHz whose PTT reads keyed until it is told `T 0`; the
 /// commands it got are logged.
 fn stuck_rigctld(log: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> u16 {

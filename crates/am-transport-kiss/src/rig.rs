@@ -14,6 +14,7 @@
 //! signal_hz = [-8000, 8000]     # occupied signal around the dial (FM, 16 kHz)
 //! allowed = [{ low_hz = 144_794_000, high_hz = 144_990_000 }]
 //! tune = true                   # set the dial to frequency_hz on start
+//! set_mode = "FM"               # and the mode
 //! ```
 //!
 //! **Without `allowed`** the signal must stay inside the ranges switched on in the active
@@ -103,6 +104,10 @@ pub struct RigConfig {
     /// dial before every frame).
     #[serde(default = "default_recheck")]
     pub recheck_s: u64,
+    /// With `tune`: also set the radio to this mode, by the control program's name for it
+    /// (`PKTUSB`). Add it to `modes` to have it checked before transmitting.
+    #[serde(default)]
+    pub set_mode: Option<String>,
     /// Tune the radio to `frequency_hz` when the link starts.
     #[serde(default)]
     pub tune: bool,
@@ -289,14 +294,20 @@ impl RigGuard {
         .map_err(|e| e.to_string())?
     }
 
-    /// Tune the rig to the link's frequency (`tune = true`).
+    /// Tune the rig to the link's mode and frequency (`tune = true`).
     ///
     /// # Errors
     /// The rig could not be reached or refused.
     pub async fn tune(&self) -> Result<(), String> {
-        let hz = self.dial_hz;
-        self.with_rig(move |r| r.set_frequency(hz).map_err(|e| e.to_string()))
-            .await
+        let (hz, mode) = (self.dial_hz, self.cfg.set_mode.clone());
+        self.with_rig(move |r| {
+            // The mode first: on some radios it moves the dial.
+            if let Some(m) = &mode {
+                r.set_mode(m).map_err(|e| e.to_string())?;
+            }
+            r.set_frequency(hz).map_err(|e| e.to_string())
+        })
+        .await
     }
 
     /// The dial frequency of `slot` (0: the calling channel), if there is one.

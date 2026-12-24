@@ -86,6 +86,33 @@ Bluetooth manage their own channels.
 - **Power limits are for your reference.** The node can't read or set a radio's power. An
   empty limit means that the plan gives none, not that there is none.
 
+### Channels
+
+Two stations hear each other only when frequency, modulation, bandwidth and coding all match.
+Each range therefore holds channels with those settings. The range itself is a limit: a radio
+transmits only when its whole signal is inside a range that is switched on.
+
+- **Aegis channels** are in
+  [`crates/am-host/channel-plan.toml`](../../crates/am-host/channel-plan.toml). They are the
+  same on every node with the same plan version, so you can only switch them on or off. A
+  range can have none yet. "To be confirmed" marks a value that still has to be checked or
+  chosen.
+- **Your own ranges** hold channels that you define. Anyone you want to reach needs the same
+  ones.
+- **A calling channel** is where nodes listen for others.
+- **Switching a channel off** stops the page offering it for your radios. It does not stop a
+  radio that is already on that frequency. To do that, switch the range off.
+
+### Setting a radio to a channel
+
+Under **Your radios**, choose what each radio is. The page then lists the channels it can use.
+
+- **Without rig control,** such as a handheld, the page says what to tune the radio to. Tick
+  the channel you set, so that the node knows where the radio is. The node can't check it.
+- **With rig control,** through Hamlib `rigctld` or FLRig, choose a channel and the node tunes
+  the radio and sets its mode. It reads both back before it transmits.
+- **The modem is always yours to set,** for example in Direwolf.
+
 A radio whose driver settings list their own `allowed` or `allowed_unattended` segments uses
 those instead of the table. If a radio has no configured frequency, the node can't check it
 against the table.

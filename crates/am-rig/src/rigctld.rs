@@ -85,6 +85,14 @@ impl Rig for Rigctld {
         Ok(mode)
     }
 
+    fn set_mode(&mut self, mode: &str) -> Result<(), RigError> {
+        if mode.is_empty() || !mode.chars().all(|c| c.is_ascii_graphic()) {
+            return Err(RigError::Refused(format!("mode {mode:?}")));
+        }
+        // Passband 0: the radio's normal one for the mode.
+        self.set(&format!("M {mode} 0"))
+    }
+
     fn set_ptt(&mut self, on: bool) -> Result<(), RigError> {
         self.set(if on { "T 1" } else { "T 0" })
     }

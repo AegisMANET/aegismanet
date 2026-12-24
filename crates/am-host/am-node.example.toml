@@ -42,9 +42,11 @@ profile = "unlicensed"      # built in: unlicensed, licensed, emergency, license
 
 # Changes to a mode profile's frequency table, normally made on the web UI's Frequencies
 # page. `aegis` switches rows of the built-in plan on or off
-# (crates/am-host/frequency-plan.toml); each [[...user]] table is a range of your own.
+# (crates/am-host/frequency-plan.toml), `aegis_channels` its channels
+# (crates/am-host/channel-plan.toml); each [[...user]] table is a range of your own.
 # [mode.frequencies.licensed]
 # aegis = { am-60m = false }
+# aegis_channels = { am-2m-gfsk = false }
 # [[mode.frequencies.licensed.user]]
 # name = "2 m, upper half"
 # carrier = "amateur"             # or "licence-free"
@@ -53,6 +55,15 @@ profile = "unlicensed"      # built in: unlicensed, licensed, emergency, license
 # unattended = true               # unattended operation may use it too
 # power_mw = 50000                # for your reference; the node cannot set a radio's power
 # power_basis = "conducted"       # or "erp", "eirp"
+# [[mode.frequencies.licensed.user.channels]]
+# name = "club"
+# center_hz = 146500000           # dial_hz too, where the radio shows another frequency
+# radio_mode = "FM"
+# modulation = "AFSK"
+# bandwidth_hz = 16000
+# bitrate_bps = 1200
+# coding = "AX.25"
+# role = "calling"                # or "alternate"
 
 [components]
 policy = { kind = "baseline" }      # or "receive-only"

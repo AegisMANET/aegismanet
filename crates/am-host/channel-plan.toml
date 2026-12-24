@@ -1,0 +1,104 @@
+# The Aegis channel plan: the exact settings nodes use inside the ranges of
+# frequency-plan.toml. Two stations hear each other only if frequency, modulation,
+# bandwidth and coding all match, so operators cannot edit these channels. They can switch
+# one off, or add a range with channels of their own (`am_host::frequencies`).
+#
+# Values come from the project's band plan (docs/design/band-plan.md in
+# AegisMANET/aegis-docs). A range without a channel here has none chosen yet: do not fill
+# in a guess.
+#
+# `range`: the id of its range in frequency-plan.toml. The whole signal lies inside it.
+# `role = "calling"`: where nodes listen for others, one per range and kind of
+# signal (a radio hears only its own kind). Any other channel is an `alternate`, a spare
+# that operators agree on and choose by hand.
+# `dial_hz`: what the radio shows, where that is not the center (sideband).
+# `radio_mode`: what the radio is set to; left out for modems that have none.
+# `unconfirmed = true`: still to be checked, or a setting is still to be chosen.
+
+version = 1
+
+[[channel]]
+id = "am-2m-afsk"
+range = "am-2m"
+name = "2 m mesh, AFSK"
+center_hz = 144_937_500
+radio_mode = "FM"
+modulation = "AFSK"
+bandwidth_hz = 16_000
+bitrate_bps = 1_200
+coding = "AX.25"
+role = "calling"
+unconfirmed = true
+note = "To be checked against national band plans. Any FM radio can send it."
+
+[[channel]]
+id = "am-2m-gfsk"
+range = "am-2m"
+name = "2 m mesh, GFSK"
+center_hz = 144_937_500
+radio_mode = "FM"
+modulation = "GFSK"
+bandwidth_hz = 12_500
+bitrate_bps = 4_800
+coding = "IL2P"
+role = "calling"
+unconfirmed = true
+note = "To be checked against national band plans. Needs a radio with a data (flat audio) port."
+
+[[channel]]
+id = "lf-eu-869p-1"
+range = "lf-eu-869p"
+name = "EU LoRa mesh"
+center_hz = 869_525_000
+modulation = "LoRa"
+bandwidth_hz = 125_000
+coding = "SF10"
+role = "calling"
+unconfirmed = true
+note = "Coding rate, sync word and preamble are still to be chosen."
+
+[[channel]]
+id = "lf-us-915-1"
+range = "lf-us-915"
+name = "Americas LoRa mesh"
+center_hz = 903_000_000
+modulation = "LoRa"
+bandwidth_hz = 500_000
+coding = "SF9"
+role = "calling"
+unconfirmed = true
+note = "Coding rate, sync word and preamble are still to be chosen."
+
+[[channel]]
+id = "lf-2g4-1"
+range = "lf-2g4"
+name = "2.4 GHz LoRa, low"
+center_hz = 2_403_000_000
+modulation = "LoRa"
+bandwidth_hz = 812_000
+coding = "SF7 to SF12"
+unconfirmed = true
+note = "Bandwidth (203 to 812 kHz) and spreading factor are still to be chosen."
+
+[[channel]]
+id = "lf-2g4-2"
+range = "lf-2g4"
+name = "2.4 GHz LoRa mesh"
+center_hz = 2_425_000_000
+modulation = "LoRa"
+bandwidth_hz = 812_000
+coding = "SF7 to SF12"
+role = "calling"
+unconfirmed = true
+note = "Bandwidth (203 to 812 kHz) and spreading factor are still to be chosen."
+
+[[channel]]
+id = "lf-2g4-3"
+range = "lf-2g4"
+name = "2.4 GHz LoRa, high"
+center_hz = 2_479_000_000
+modulation = "LoRa"
+bandwidth_hz = 812_000
+coding = "SF7 to SF12"
+unconfirmed = true
+note = "Bandwidth (203 to 812 kHz) and spreading factor are still to be chosen."

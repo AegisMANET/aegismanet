@@ -10,6 +10,12 @@
 //! the worldwide 2.4 GHz band.
 //! A profile's table lists only the carrier classes the profile permits.
 //!
+//! **Channels.** Inside each range are the exact settings stations use ([`Channel`]),
+//! because two stations hear each other only if all of them match. The Aegis channels
+//! (`channel-plan.toml`) are fixed so that nodes stay compatible; the operator can switch
+//! one off, and gives their own ranges channels of their own. A channel is what a radio is
+//! set to. It is not a limit: that is the range, which the whole signal has to fit.
+//!
 //! The table is a set of defaults the operator can change, not a limit of its own: any
 //! range can be added. A radio whose driver configuration lists its own segments
 //! (`allowed`, `allowed_unattended`) uses those instead ([`RadioSegments`]).
@@ -31,6 +37,12 @@ pub const NAME_MAX: usize = 40;
 
 /// Most user rows in one profile's table.
 pub const USER_ROWS_MAX: usize = 200;
+
+/// Most channels in one user row.
+pub const CHANNELS_MAX: usize = 50;
+
+/// Longest text field of a channel, in characters.
+pub const CHANNEL_TEXT_MAX: usize = 60;
 
 /// Where a power limit is measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -59,6 +71,177 @@ impl Region {
     /// Every region, with its name for people.
     pub const ALL: [(Self, &'static str); 2] =
         [(Self::Cept, "Europe (CEPT)"), (Self::Americas, "Americas")];
+}
+
+/// What kind of radio a link has, as the operator chose: which channels it can use, and
+/// whether the node can tune it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RadioType {
+    /// An HF radio set by hand.
+    Hf,
+    /// An HF radio with rig control.
+    HfControl,
+    /// A VHF or UHF radio set by hand, such as a handheld.
+    VhfUhf,
+    /// A VHF or UHF radio with rig control.
+    VhfUhfControl,
+    /// A radio for HF to UHF with rig control.
+    AllBandControl,
+    /// A modem with its own radio, such as LoRa.
+    Modem,
+}
+
+impl RadioType {
+    /// Every type.
+    pub const ALL: [Self; 6] = [
+        Self::Hf,
+        Self::HfControl,
+        Self::VhfUhf,
+        Self::VhfUhfControl,
+        Self::AllBandControl,
+        Self::Modem,
+    ];
+
+    /// Its name for people.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Hf => "HF",
+            Self::HfControl => "HF with rig control",
+            Self::VhfUhf => "VHF/UHF",
+            Self::VhfUhfControl => "VHF/UHF with rig control",
+            Self::AllBandControl => "HF to UHF with rig control",
+            Self::Modem => "LoRa or FSK modem",
+        }
+    }
+
+    /// The node tunes it, through rig control.
+    #[must_use]
+    pub const fn control(self) -> bool {
+        matches!(
+            self,
+            Self::HfControl | Self::VhfUhfControl | Self::AllBandControl
+        )
+    }
+
+    /// The frequencies whose channels it is offered. HF includes 6 m, as most HF radios do.
+    #[must_use]
+    pub const fn covers(self) -> FrequencyRange {
+        let (low_hz, high_hz) = match self {
+            Self::Hf | Self::HfControl => (1_800_000, 54_000_000),
+            Self::VhfUhf | Self::VhfUhfControl => (50_000_000, 1_300_000_000),
+            Self::AllBandControl => (1_800_000, 1_300_000_000),
+            Self::Modem => (100_000_000, 6_000_000_000),
+        };
+        FrequencyRange { low_hz, high_hz }
+    }
+
+    /// It has a modem of its own, so it is offered the channels without a radio mode; any
+    /// other radio is offered the ones with.
+    #[must_use]
+    pub const fn is_modem(self) -> bool {
+        matches!(self, Self::Modem)
+    }
+}
+
+/// What a channel is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChannelRole {
+    /// Where nodes listen for others; one per range and kind of signal.
+    Calling,
+    /// A spare, which operators agree on and choose by hand.
+    #[default]
+    Alternate,
+}
+
+/// The settings stations share to hear each other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Channel {
+    /// What it is called.
+    pub name: String,
+    /// The middle of the signal.
+    pub center_hz: u64,
+    /// What the radio shows, where that is not the center (sideband).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dial_hz: Option<u64>,
+    /// What the radio is set to, such as `FM` or `USB data`; empty for a modem with a
+    /// radio of its own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub radio_mode: String,
+    /// Such as `LoRa`, `GFSK` or `AFSK`.
+    pub modulation: String,
+    /// Width of the signal.
+    pub bandwidth_hz: u32,
+    /// Bit rate on the air, where one is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_bps: Option<u32>,
+    /// Framing and error correction, such as `AX.25`, `IL2P` or `SF10, CR 4/5`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub coding: String,
+    /// What it is for.
+    #[serde(default)]
+    pub role: ChannelRole,
+    /// Offered for this node's radios.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+impl Channel {
+    /// Lowest and highest frequency of the signal.
+    #[must_use]
+    pub const fn occupied(&self) -> FrequencyRange {
+        let half = (self.bandwidth_hz as u64).div_ceil(2);
+        FrequencyRange {
+            low_hz: self.center_hz.saturating_sub(half),
+            high_hz: self.center_hz.saturating_add(half),
+        }
+    }
+
+    /// What tells one kind of signal from another: a radio hears only its own.
+    fn signal(&self) -> (&str, u32, Option<u32>, &str) {
+        (
+            &self.modulation,
+            self.bandwidth_hz,
+            self.bitrate_bps,
+            &self.coding,
+        )
+    }
+
+    fn validate(&self, band: &Band) -> Result<(), String> {
+        let at = |what: &str| {
+            format!(
+                "channel '{}' of '{}': {what}",
+                self.name.trim(),
+                band.name.trim()
+            )
+        };
+        let long = |s: &str, max| s.chars().count() > max || s.chars().any(char::is_control);
+        if self.name.trim().is_empty() || long(self.name.trim(), NAME_MAX) {
+            return Err(at(&format!("give it a name of 1 to {NAME_MAX} characters")));
+        }
+        if self.modulation.trim().is_empty() {
+            return Err(at("enter the modulation"));
+        }
+        if [&self.modulation, &self.radio_mode, &self.coding]
+            .iter()
+            .any(|s| long(s, CHANNEL_TEXT_MAX))
+        {
+            return Err(at(&format!(
+                "at most {CHANNEL_TEXT_MAX} characters in a field"
+            )));
+        }
+        if self.bandwidth_hz == 0 || self.bitrate_bps == Some(0) || self.dial_hz == Some(0) {
+            return Err(at("bandwidth, bit rate and dial frequency are above 0"));
+        }
+        let o = self.occupied();
+        if o.low_hz < band.low_hz || o.high_hz > band.high_hz {
+            return Err(at("the whole signal must fit inside the range"));
+        }
+        Ok(())
+    }
 }
 
 /// Who wrote a row.
@@ -107,6 +290,9 @@ pub struct Band {
     /// Where the power limits are measured.
     #[serde(default, skip_serializing_if = "is_conducted")]
     pub power_basis: PowerBasis,
+    /// The channels inside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<Channel>,
 }
 
 impl Band {
@@ -139,7 +325,23 @@ impl Band {
                 "frequency range '{n}': a power limit is above 0; leave it out if there is none"
             ));
         }
-        Ok(())
+        if self.channels.len() > CHANNELS_MAX {
+            return Err(format!(
+                "frequency range '{n}': at most {CHANNELS_MAX} channels"
+            ));
+        }
+        let mut calling = std::collections::HashSet::new();
+        if let Some(c) = self
+            .channels
+            .iter()
+            .find(|c| c.role == ChannelRole::Calling && !calling.insert(c.signal()))
+        {
+            return Err(format!(
+                "frequency range '{n}': '{}' is a second calling channel with the same signal",
+                c.name.trim()
+            ));
+        }
+        self.channels.iter().try_for_each(|c| c.validate(self))
     }
 }
 
@@ -179,6 +381,39 @@ fn plan() -> &'static [PlanBand] {
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct PlanChannel {
+    id: String,
+    range: String,
+    #[serde(default)]
+    unconfirmed: bool,
+    #[serde(default)]
+    note: String,
+    #[serde(flatten)]
+    channel: Channel,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChannelFile {
+    version: u32,
+    channel: Vec<PlanChannel>,
+}
+
+/// The Aegis channel plan.
+fn channel_plan() -> &'static ChannelFile {
+    static PLAN: OnceLock<ChannelFile> = OnceLock::new();
+    PLAN.get_or_init(|| {
+        toml::from_str(include_str!("../channel-plan.toml")).expect("built-in channel plan parses")
+    })
+}
+
+/// The version of the Aegis channel plan. Nodes with the same version have the same
+/// channels.
+#[must_use]
+pub fn channel_plan_version() -> u32 {
+    channel_plan().version
+}
+
 /// The operator's changes to one profile's table (`[mode.frequencies.<profile>]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -188,6 +423,10 @@ pub struct ProfileFrequencies {
     /// changes. Ids this version does not know are ignored.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub aegis: BTreeMap<String, bool>,
+    /// Aegis channels the operator switched on or off, by channel id. Ids this version
+    /// does not know are ignored.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aegis_channels: BTreeMap<String, bool>,
     /// The operator's own rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user: Vec<Band>,
@@ -197,7 +436,7 @@ impl ProfileFrequencies {
     /// Nothing changed from the plan.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.aegis.is_empty() && self.user.is_empty()
+        self.aegis.is_empty() && self.aegis_channels.is_empty() && self.user.is_empty()
     }
 
     /// Check the operator's rows.
@@ -219,6 +458,16 @@ impl ProfileFrequencies {
         self.validate().map_err(HostError::Refused)?;
         for b in &mut self.user {
             b.name = b.name.trim().to_string();
+            for c in &mut b.channels {
+                for s in [
+                    &mut c.name,
+                    &mut c.radio_mode,
+                    &mut c.modulation,
+                    &mut c.coding,
+                ] {
+                    *s = s.trim().to_string();
+                }
+            }
         }
         for id in self.aegis.keys() {
             if !plan().iter().any(|p| p.id == *id) {
@@ -227,8 +476,34 @@ impl ProfileFrequencies {
                 )));
             }
         }
+        for id in self.aegis_channels.keys() {
+            if !channel_plan().channel.iter().any(|c| c.id == *id) {
+                return Err(HostError::Refused(format!(
+                    "the Aegis channel plan has no channel '{id}'"
+                )));
+            }
+        }
         Ok(self)
     }
+}
+
+/// One channel, as the operator sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChannelRow {
+    /// The Aegis channel's id; none for a user channel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The channel.
+    #[serde(flatten)]
+    pub channel: Channel,
+    /// The plan's remark.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// The plan still has something to check or choose here.
+    pub unconfirmed: bool,
+    /// Aegis channels: how the plan has it, before the operator's choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_enabled: Option<bool>,
 }
 
 /// One row of a profile's table, as the operator sees it.
@@ -239,9 +514,12 @@ pub struct Row {
     /// The plan row's id; none for a user row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    /// The range.
+    /// The range, without its channels.
     #[serde(flatten)]
     pub band: Band,
+    /// The channels inside it. None: no channel is chosen yet.
+    #[serde(rename = "channels")]
+    pub channel_rows: Vec<ChannelRow>,
     /// The plan's remark.
     pub note: String,
     /// Plan rows: how the plan has it, before the region and the operator's choice.
@@ -278,7 +556,25 @@ pub fn table(
             power_mw: p.power_mw,
             unattended_power_mw: p.unattended_power_mw,
             power_basis: p.power_basis,
+            channels: Vec::new(),
         },
+        channel_rows: channel_plan()
+            .channel
+            .iter()
+            .filter(|c| c.range == p.id)
+            .map(|c| ChannelRow {
+                id: Some(c.id.clone()),
+                channel: Channel {
+                    enabled: changes
+                        .and_then(|x| x.aegis_channels.get(&c.id).copied())
+                        .unwrap_or(c.channel.enabled),
+                    ..c.channel.clone()
+                },
+                note: c.note.clone(),
+                unconfirmed: c.unconfirmed,
+                plan_enabled: Some(c.channel.enabled),
+            })
+            .collect(),
         note: p.note.clone(),
         plan_enabled: Some(p.enabled),
         regions: p.regions.clone(),
@@ -287,7 +583,21 @@ pub fn table(
     let user = changes.into_iter().flat_map(|c| &c.user).map(|b| Row {
         source: Source::User,
         id: None,
-        band: b.clone(),
+        band: Band {
+            channels: Vec::new(),
+            ..b.clone()
+        },
+        channel_rows: b
+            .channels
+            .iter()
+            .map(|c| ChannelRow {
+                id: None,
+                channel: c.clone(),
+                note: String::new(),
+                unconfirmed: false,
+                plan_enabled: None,
+            })
+            .collect(),
         note: String::new(),
         plan_enabled: None,
         regions: Vec::new(),
@@ -434,6 +744,22 @@ mod tests {
             power_mw: None,
             unattended_power_mw: None,
             power_basis: PowerBasis::Conducted,
+            channels: vec![],
+        }
+    }
+
+    fn channel(center_hz: u64, bandwidth_hz: u32) -> Channel {
+        Channel {
+            name: " mine ".into(),
+            center_hz,
+            dial_hz: None,
+            radio_mode: "FM".into(),
+            modulation: "AFSK".into(),
+            bandwidth_hz,
+            bitrate_bps: Some(1_200),
+            coding: "AX.25".into(),
+            role: ChannelRole::Calling,
+            enabled: true,
         }
     }
 
@@ -451,7 +777,66 @@ mod tests {
         for r in table(set.get("licensed").unwrap(), None, None) {
             r.band.validate().unwrap();
             assert!(r.band.carrier == CarrierClass::Amateur || !r.band.unattended);
+            // The channels fit their range, with one to meet on.
+            let mut b = r.band.clone();
+            b.channels = r.channel_rows.iter().map(|c| c.channel.clone()).collect();
+            b.validate().unwrap();
+            assert!(
+                b.channels.is_empty() || b.channels.iter().any(|c| c.role == ChannelRole::Calling)
+            );
         }
+        for c in &channel_plan().channel {
+            assert!(ids.insert(&c.id), "{} twice", c.id);
+            assert!(plan().iter().any(|p| p.id == c.range), "{}", c.range);
+        }
+    }
+
+    #[test]
+    fn channels_can_be_switched_and_added() {
+        let set = ProfileSet::builtin();
+        let ham = set.get("licensed").unwrap();
+        let mut mine = user(146_000_000, 148_000_000, false);
+        mine.channels = vec![channel(146_500_000, 16_000)];
+        let c = ProfileFrequencies {
+            aegis_channels: [("am-2m-afsk".to_string(), false)].into(),
+            user: vec![mine.clone()],
+            ..Default::default()
+        }
+        .normalised()
+        .unwrap();
+        // What is stored reads back the same.
+        let text = toml::to_string(&c).unwrap();
+        assert_eq!(toml::from_str::<ProfileFrequencies>(&text).unwrap(), c);
+        let rows = table(ham, None, Some(&c));
+        let two = rows
+            .iter()
+            .find(|r| r.id.as_deref() == Some("am-2m"))
+            .unwrap();
+        assert!(two.band.enabled && !two.channel_rows[0].channel.enabled);
+        assert_eq!(
+            rows.last().unwrap().channel_rows[0].channel.name,
+            "mine",
+            "trimmed"
+        );
+        // A channel is not a limit: switching one off leaves the range as it was.
+        assert!(inside(
+            &AllowedRanges::new(ham, None, Some(&c)).amateur,
+            144_937_500
+        ));
+        let refused = |f: &dyn Fn(&mut Band)| {
+            let mut b = mine.clone();
+            f(&mut b);
+            assert!(b.validate().is_err());
+        };
+        refused(&|b| b.channels[0].center_hz = 146_005_000); // reaches over the edge
+        refused(&|b| b.channels[0].bandwidth_hz = 0);
+        refused(&|b| b.channels[0].name = " ".into());
+        refused(&|b| b.channels.push(channel(147_000_000, 16_000))); // a second calling channel
+        let unknown = ProfileFrequencies {
+            aegis_channels: [("nope".to_string(), true)].into(),
+            ..Default::default()
+        };
+        assert!(unknown.normalised().is_err());
     }
 
     #[test]
@@ -490,7 +875,7 @@ mod tests {
                 ("lf-us-915".to_string(), true),
             ]
             .into(),
-            user: vec![],
+            ..Default::default()
         }
         .normalised()
         .unwrap();
@@ -516,6 +901,7 @@ mod tests {
         let c = ProfileFrequencies {
             aegis: [("am-20m".to_string(), false)].into(),
             user: vec![user(146_000_000, 148_000_000, false)],
+            ..Default::default()
         }
         .normalised()
         .unwrap();
@@ -552,7 +938,7 @@ mod tests {
         assert!(one(b).normalised().is_err());
         let c = ProfileFrequencies {
             aegis: [("nope".to_string(), true)].into(),
-            user: vec![],
+            ..Default::default()
         };
         assert!(c.normalised().is_err());
     }

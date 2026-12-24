@@ -66,6 +66,8 @@ pub trait Rig {
     fn set_frequency(&mut self, hz: u64) -> Result<(), RigError>;
     /// The mode name as the program reports it (for example `USB`, `PKTUSB`, `FM`).
     fn mode(&mut self) -> Result<String, RigError>;
+    /// Set the mode, by the name the program uses for it.
+    fn set_mode(&mut self, mode: &str) -> Result<(), RigError>;
     /// Key or unkey the transmitter.
     fn set_ptt(&mut self, on: bool) -> Result<(), RigError>;
     /// Whether the transmitter is keyed, so a driver can wait for a transmission to
@@ -190,6 +192,9 @@ mod tests {
         }
         fn mode(&mut self) -> Result<String, RigError> {
             Ok(self.mode.into())
+        }
+        fn set_mode(&mut self, _mode: &str) -> Result<(), RigError> {
+            Ok(())
         }
         fn set_ptt(&mut self, _on: bool) -> Result<(), RigError> {
             Ok(())
