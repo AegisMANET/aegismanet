@@ -13,7 +13,13 @@
 # Amateur mode is normally enabled from the web UI (callsign + licence declaration).
 # callsign = "EA4XXX"
 # licence_declared_ms = 1797068890000
+# Attended (true) or unattended (false) operation: the two buttons on the web UI's
+# Mode and licence page. Only the operator changes it.
 attended = false
+# What amateur links do in unattended operation: "off" (do not transmit), "respond-only"
+# (answer stations that call this node) or "full" (as when attended).
+# unattended = "off"
+# unattended_links = { "tnc" = "respond-only" }   # per link or driver instance
 
 [api]
 listen = "127.0.0.1:8470"   # REST API and the management web UI at http://127.0.0.1:8470/

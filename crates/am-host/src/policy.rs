@@ -30,7 +30,7 @@ pub struct Envelope {
     pub allows_public_broadcast: bool,
     /// Every transmission must identify the station.
     pub station_id_required: bool,
-    /// Nobody is present and the link runs respond-only (issue 73): nothing to
+    /// Unattended operation, and the link runs respond-only (issue 73): nothing to
     /// everyone and nothing unsolicited; only answers to stations that called this node.
     #[serde(default)]
     pub respond_only: bool,
@@ -47,11 +47,11 @@ pub struct PolicyContext<'a> {
     pub profile: &'a ModeProfile,
     /// Operator callsign, if any.
     pub callsign: Option<&'a str>,
-    /// An operator is present (attended operation).
+    /// Attended operation, as the operator chose.
     pub attended: bool,
     /// The operator has declared a licence for `callsign` (amateur mode).
     pub licence_declared: bool,
-    /// What this link does while nobody is present (issue 73).
+    /// What this link does in unattended operation (issue 73).
     pub unattended: crate::config::UnattendedMode,
 }
 
@@ -84,7 +84,7 @@ pub trait PolicyProvider: Send + Sync {
 }
 
 /// The default policy: the profile's legal table, intersected with capabilities,
-/// licence and attendance. Unknowns take the most restrictive reading.
+/// licence and operation (attended or not). Unknowns take the most restrictive reading.
 #[derive(Debug, Default)]
 pub struct BaselinePolicy;
 
@@ -129,21 +129,19 @@ impl PolicyProvider for BaselinePolicy {
         }
         let mut respond_only = false;
         if tx && amateur && !ctx.attended {
-            // Nobody present (attendance lapsed or never confirmed): the link's
-            // unattended mode decides (issue 73). Automatic operation is limited to
-            // certain segments (US 47 CFR 97.221); the rig guard keeps an unattended
-            // link inside `allowed_unattended`.
+            // Unattended operation: the link's unattended mode decides (issue 73).
+            // Automatic operation is limited to certain segments (US 47 CFR 97.221);
+            // the rig guard keeps an unattended link inside `allowed_unattended`.
             match ctx.unattended {
                 crate::config::UnattendedMode::Off => {
                     tx = false;
                     reasons.push(
-                        "no operator present, and unattended amateur operation is off for this link"
-                            .into(),
+                        "unattended operation, and this link's unattended setting is off".into(),
                     );
                 }
                 crate::config::UnattendedMode::RespondOnly => {
                     respond_only = true;
-                    reasons.push("no operator present: respond-only".into());
+                    reasons.push("unattended operation: respond-only".into());
                 }
                 crate::config::UnattendedMode::Full => {}
             }
@@ -246,7 +244,7 @@ mod tests {
         let mut away = ctx(ham, Some("EA4XX"), true);
         away.attended = false;
         assert!(!p.envelope(&away, &handheld()).may_transmit);
-        // Nobody present: the link's unattended mode decides (issue 73).
+        // Unattended operation: the link's unattended mode decides (issue 73).
         away.unattended = crate::config::UnattendedMode::RespondOnly;
         let env = p.envelope(&away, &handheld());
         assert!(env.may_transmit && env.respond_only, "{env:?}");

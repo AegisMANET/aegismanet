@@ -373,7 +373,7 @@ struct LinkInfo {
     slot_table: Option<u32>,
     /// Neighbours whose slot table differs from ours, with when last seen (issue 70).
     slot_mismatch: BTreeMap<NodeId, u64>,
-    /// Nobody is present and the link runs respond-only (issue 73).
+    /// Operation is unattended and the link runs respond-only (issue 73).
     respond_only: bool,
     /// Stations that sent this node a frame addressed to it, with when: on a
     /// respond-only link, the only ones it may send to.
@@ -4568,7 +4568,7 @@ impl Forwarder for Router {
                     "slots": l.slots.as_ref().map(crate::slots::Slots::count),
                     "slot": l.slots.as_ref().map(crate::slots::Slots::here),
                     "slot_peer": l.slots.as_ref().and_then(crate::slots::Slots::pair).map(hex),
-                    // Nobody present: answers only (issue 73).
+                    // Unattended operation: answers only (issue 73).
                     "respond_only": l.respond_only,
                     // Neighbours that use other slot frequencies: no moves with them.
                     "slot_table_mismatch": l.slot_mismatch.keys().map(|n| hex(*n)).collect::<Vec<_>>(),

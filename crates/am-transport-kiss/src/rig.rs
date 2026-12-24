@@ -26,7 +26,7 @@
 //! the driver hands the TNC one frame at a time, so a dial change cannot affect a
 //! backlog.
 //!
-//! **Unattended** (issue 73): while no operator is present, `allowed_unattended`
+//! **Unattended** (issue 73): in unattended operation, `allowed_unattended`
 //! replaces `allowed` (for example the automatic-control segments of US 47 CFR
 //! 97.221); an HF amateur link without it does not transmit unattended.
 //!
@@ -94,8 +94,8 @@ pub struct RigConfig {
     /// mode are checked.
     #[serde(default)]
     pub allowed: Vec<FrequencyRange>,
-    /// Segments for unattended (automatic) operation, used instead of `allowed` while no
-    /// operator is present (issue 73), for example the automatic-control sub-bands of
+    /// Segments for unattended (automatic) operation, used instead of `allowed` in
+    /// unattended operation (issue 73), for example the automatic-control sub-bands of
     /// US 47 CFR 97.221. Empty: `allowed` applies, except on HF amateur links, which do
     /// not transmit unattended without them.
     #[serde(default)]
@@ -229,7 +229,7 @@ impl RigGuard {
         }
     }
 
-    /// Whether an operator is present; while not, `allowed_unattended` applies.
+    /// Attended or unattended operation; unattended, `allowed_unattended` applies.
     pub fn set_attended(&mut self, attended: bool) {
         if attended != self.attended {
             self.attended = attended;

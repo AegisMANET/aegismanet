@@ -843,9 +843,7 @@ const views = {
       ["Links up", [String(s.links), " ", pageLink("links", "details")]],
       ["Policy", s.components.policy], ["Forwarder", s.components.forwarder], ["Store", s.components.store],
       ["Amateur mode", s.amateur_mode ? "on, " + s.callsign + " (declared " + new Date(s.licence_declared_ms).toLocaleString() + ")" : "off"],
-      ["Operator", s.attended
-        ? "attended" + (s.attended_until_ms ? " until " + new Date(s.attended_until_ms).toLocaleTimeString() + " unless you act here" : "")
-        : "nobody present (unattended)"],
+      ["Operation", [s.attended ? "attended" : "unattended", " ", pageLink("mode", "change")]],
       ["Radio silence", s.radio_silence ? el("span", { class: "bad" }, "ordered: no radio link transmits") : "no"],
     ].concat(r && r.gateways ? [["Internet gateways", [gatewaySummary(r), " ", pageLink("gateways", "details and map")]]] : [])));
     if (r) v.append(el("h3", {}, "Nodes in contact"), neighbours(r));
@@ -985,13 +983,24 @@ const views = {
     const sel = el("select", { "aria-label": "Mode profile" }, p.profiles.map((x) => { const o = el("option", { value: x.id }, x.title + " (" + x.id + ")"); if (x.id === p.active) o.selected = true; return o; }));
     const call = el("input", { value: am.callsign || "", placeholder: "callsign", size: 10, "aria-label": "Callsign", autocomplete: "off" });
     const decl = el("input", { type: "checkbox" });
-    const att = el("input", { type: "checkbox" }); att.checked = s.attended;
-    // Amateur mode applies at once, so it would drop staged edits: ask first.
-    const amateurAct = async (method, body) => {
+    // Buttons apply at once, which would drop staged edits: ask first.
+    const actNow = async (method, path, body) => {
       if (isDirty() && !confirm("The other changes on this page are not applied yet and will be lost. Go on?")) return;
-      try { await api(method, "/amateur", body); } catch { return; }
+      try { await api(method, path, body); } catch { return; }
       show("mode", true); refreshSaved();
     };
+    const amateurAct = (method, body) => actNow(method, "/amateur", body);
+    // Attended or unattended operation: the operator's choice, changed only here.
+    const opButton = (label, attended) => {
+      const b = el("button", { class: "act", type: "button", "aria-pressed": String(s.attended === attended),
+        on: { click: () => { if (s.attended !== attended) actNow("PUT", "/operator", { attended }); } } }, label);
+      b.disabled = ro;
+      return b;
+    };
+    const operation = el("fieldset", {}, el("legend", {}, "Operation"),
+      el("div", { class: "choice", role: "group", "aria-label": "Operation" },
+        opButton("Attended Operation", true), opButton("Unattended Operation", false)),
+      el("p", { class: "muted" }, "In unattended operation, each amateur link follows its unattended setting in the node's configuration file: off (does not transmit, the default), respond-only or full. Other links are not affected."));
     const amateur = am.enabled
       ? el("fieldset", {}, el("legend", {}, "Amateur mode"),
           el("p", {}, "On for " + am.callsign + ", declared " + new Date(am.declared_ms).toLocaleString() + "."),
@@ -1017,27 +1026,26 @@ const views = {
         await api("PUT", "/mesh-mode", { mode: inEmergency ? "normal" : "emergency" });
         show("mode", true); refreshSaved();
       } } }, inEmergency ? "End emergency" : "Declare emergency"));
-    // Staged settings: profile, attended, policy, forwarder. Amateur mode has its own
-    // buttons because turning it on needs the declaration.
+    // Staged settings: profile, policy, forwarder. Amateur mode and operation have
+    // their own buttons.
     const pick = (which) => el("select", { "aria-label": which }, c.available[which].map((k) => { const o = el("option", { value: k }, k); if (k === c.active[which].kind) o.selected = true; return o; }));
     const pol = pick("policy"), fwd = pick("forwarder");
-    for (const x of [sel, att, pol, fwd]) x.disabled = ro;
-    const was = { profile: sel.value, attended: att.checked, policy: pol.value, forwarder: fwd.value };
-    const now = () => ({ profile: sel.value, attended: att.checked, policy: pol.value, forwarder: fwd.value });
+    for (const x of [sel, pol, fwd]) x.disabled = ro;
+    const was = { profile: sel.value, policy: pol.value, forwarder: fwd.value };
+    const now = () => ({ profile: sel.value, policy: pol.value, forwarder: fwd.value });
     const mark = () => {
       const n = now();
-      sel.classList.toggle("changed", n.profile !== was.profile); att.classList.toggle("changed", n.attended !== was.attended);
+      sel.classList.toggle("changed", n.profile !== was.profile);
       pol.classList.toggle("changed", n.policy !== was.policy); fwd.classList.toggle("changed", n.forwarder !== was.forwarder);
       updateBar();
     };
-    for (const x of [sel, att, pol, fwd]) x.addEventListener("change", mark);
+    for (const x of [sel, pol, fwd]) x.addEventListener("change", mark);
     setPending({
       dirty: () => JSON.stringify(now()) !== JSON.stringify(was),
       apply: async () => {
         const n = now();
         if (n.policy !== was.policy) await api("PUT", "/components/policy", { kind: n.policy, config: {} });
         if (n.forwarder !== was.forwarder) await api("PUT", "/components/forwarder", { kind: n.forwarder, config: {} });
-        if (n.attended !== was.attended) await api("PUT", "/operator", { attended: n.attended });
         if (n.profile !== was.profile) await api("PUT", "/profile", { id: n.profile });
       },
     });
@@ -1047,10 +1055,7 @@ const views = {
         table(["Id", "Description", "Mesh mode", "Licence"], p.profiles.map((x) => [x.id, x.description, x.mesh_mode, x.requires_licence ? "required" : "none"]))),
       meshMode,
       amateur,
-      el("fieldset", {}, el("legend", {}, "Operator"), el("label", {}, att, " an operator is present (attended operation)"),
-        el("p", { class: "muted" }, s.attended && s.attended_until_ms
-          ? "Lapses at " + new Date(s.attended_until_ms).toLocaleTimeString() + " unless someone acts here; any change you make renews it."
-          : "Attendance lapses after a period without operator activity; amateur links then follow their unattended setting.")),
+      operation,
       el("fieldset", {}, el("legend", {}, "Components"), el("div", {}, el("label", {}, "Policy ", pol)), el("div", {}, el("label", {}, "Forwarder ", fwd))));
   },
   async messages(v, ctx) {
@@ -1414,7 +1419,6 @@ function onEvent(data) {
   try { ev = JSON.parse(data); } catch { /* shown raw in the log */ }
   const kind = ev && ev.event;
   if (kind === "alert") onAlert(ev);
-  if (kind === "attendance-lapsing" && me.admin) onLapsing(ev);
   if (kind === "notice") onNotice(ev);
   if (kind === "config" || kind === "driver") { clearTimeout(savedTimer); savedTimer = setTimeout(refreshSaved, 300); }
   if (kind === "driver" || kind === "link" || kind === "link-down") checkRadio();
@@ -1487,17 +1491,6 @@ function onNotice(n) {
     el("div", {}, el("b", {}, (n.link ? n.link + ": " : "") + n.condition.replace(/-/g, " ")), el("span", {}, n.detail)),
     el("button", { class: "act", on: { click: () => row.remove() } }, "Dismiss"));
   row.dataset.key = key;
-  box.prepend(row);
-}
-
-// Attendance is about to lapse (issue 73): offer to confirm that someone is still here.
-function onLapsing(ev) {
-  const box = $("#alerts");
-  const row = el("div", { class: "alert" },
-    el("div", {}, el("b", {}, "Operator attendance lapses at " + new Date(ev.at_ms).toLocaleTimeString()),
-      el("span", {}, "Amateur links then follow their unattended setting.")),
-    el("button", { class: "act", on: { click: async () => { await api("PUT", "/operator", { attended: true }); row.remove(); } } }, "I am still here"),
-    el("button", { class: "act", on: { click: () => row.remove() } }, "Dismiss"));
   box.prepend(row);
 }
 

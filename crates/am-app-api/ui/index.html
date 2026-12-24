@@ -48,6 +48,8 @@
   #unsaved.hidden, #applybar.hidden { display: none; }
   tr.removed td { text-decoration: line-through; opacity: .6; }
   code.addr { font-size: 1.15rem; user-select: all; }
+  .choice { display: flex; flex-wrap: wrap; gap: .5rem; }
+  .choice button[aria-pressed="true"] { background: var(--accent); color: #fff; border: 1px solid var(--accent); border-radius: 4px; font-weight: 600; }
   .changed { outline: 2px solid var(--accent); outline-offset: 1px; }
   .pre { white-space: pre-wrap; }
   body.emergency header { border-top: 6px solid #dc2626; }

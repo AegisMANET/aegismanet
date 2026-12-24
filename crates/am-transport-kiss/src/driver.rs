@@ -514,7 +514,7 @@ impl KissDriver {
                         continue;
                     }
                     if let Some(g) = guard.as_mut() {
-                        // Nobody present: the unattended segments apply (issue 73).
+                        // Unattended operation: the unattended segments apply (issue 73).
                         g.set_attended(op_call.borrow().attended);
                         match g.clear_to_send().await {
                             Ok(()) if refused => {

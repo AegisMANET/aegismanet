@@ -1,4 +1,4 @@
-//! Issue 73: with nobody present, an amateur link set to respond-only sends nothing to
+//! Issue 73: in unattended operation, an amateur link set to respond-only sends nothing to
 //! everyone and nothing unprompted.
 
 use std::time::Duration;
@@ -9,7 +9,7 @@ use am_host::{Node, Registry};
 async fn ham_node(medium: &str, unattended: UnattendedMode) -> Node {
     let mut cfg = NodeConfig::default();
     cfg.node.state_dir = std::env::temp_dir().join(format!(
-        "am-attend-{}",
+        "am-unattended-{}",
         am_host::util::hex(&am_host::util::random_bytes::<8>())
     ));
     cfg.components.forwarder = ComponentRef {
@@ -40,10 +40,10 @@ async fn ham_node(medium: &str, unattended: UnattendedMode) -> Node {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_respond_only_node_sends_nothing_unprompted() {
     let m = format!(
-        "attend-{}",
+        "unattended-{}",
         am_host::util::hex(&am_host::util::random_bytes::<4>())
     );
-    // b: nobody present, respond-only.
+    // b: unattended, respond-only.
     let b = ham_node(&m, UnattendedMode::RespondOnly).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     // a: attended, sending as usual.
