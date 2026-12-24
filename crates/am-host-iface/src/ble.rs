@@ -468,6 +468,8 @@ async fn run_peripheral(
     for id in links.values() {
         ctx.sink.down(id).await;
     }
+    // Stop advertising before `ctx` goes and the driver counts as finished.
+    drop(per);
 }
 
 pub use am_leaf::{Fragmenter, Reassembler};

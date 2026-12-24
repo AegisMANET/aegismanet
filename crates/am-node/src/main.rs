@@ -74,15 +74,28 @@ fn load(path: &std::path::Path) -> Result<NodeConfig, String> {
     }
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+/// How long the process waits, once `run` is done, for blocking calls still under way (a
+/// radio or `nmcli` that does not answer). `run` has already given them their time.
+const LEFTOVERS: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn main() -> std::process::ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
     let cli = Cli::parse();
-    match run(&cli).await {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("am-node: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(run(&cli));
+    // Dropping the runtime would wait for blocking calls without limit.
+    runtime.shutdown_timeout(LEFTOVERS);
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("am-node: {e}");
@@ -276,13 +289,29 @@ async fn daemon(path: PathBuf) -> Result<(), String> {
     };
     tracing::info!("shutting down");
     node.shutdown();
-    // Give open connections a moment to finish, then drop them. A second Ctrl+C (or
-    // SIGTERM) skips the wait.
-    let drain = async { while tasks.join_next().await.is_some() {} };
+    // Give open connections and the drivers a moment to finish, then drop them. A second
+    // Ctrl+C (or SIGTERM) skips the wait.
+    let mut waiting = (true, true);
+    let drain = async {
+        let connections = async {
+            while tasks.join_next().await.is_some() {}
+            waiting.0 = false;
+        };
+        let drivers = async {
+            node.drivers_stopped().await;
+            waiting.1 = false;
+        };
+        tokio::join!(connections, drivers);
+    };
     tokio::select! {
         () = drain => {}
         () = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
-            tracing::warn!("connections still open after 3 s; closing them");
+            if waiting.0 {
+                tracing::warn!("connections still open after 3 s; closing them");
+            }
+            if waiting.1 {
+                tracing::warn!("drivers still stopping after 3 s; not waiting for them");
+            }
         }
         () = stop_signal() => {}
     }
