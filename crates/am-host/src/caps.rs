@@ -191,6 +191,10 @@ pub struct LinkCapabilities {
     /// configuration does. `None`: no limit known.
     #[serde(default)]
     pub duty_cycle_permille: Option<u16>,
+    /// Segments the driver's own configuration gives this radio, used instead of the
+    /// mode profile's frequency table, and the width of its signal.
+    #[serde(default)]
+    pub segments: crate::frequencies::RadioSegments,
 }
 
 /// The duty-cycle limit, in permille, of a licence-free transmitter on `hz` in the
@@ -232,6 +236,7 @@ impl LinkCapabilities {
             leaf: false,
             slots: 0,
             duty_cycle_permille: None,
+            segments: Default::default(),
         }
     }
 }

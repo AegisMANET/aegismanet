@@ -10,8 +10,6 @@
 //!   and band plan allow. Law-aware routing then works from what the rig reports, not
 //!   only from what the configuration claims.
 //! - [`adif`]: write link contacts as ADIF records for logging programs.
-//! - [`bands`]: amateur band edges common to all ITU regions, the rig check's backstop
-//!   when no segments are configured.
 //!
 //! Hamlib's `rigctld` and FLRig are GPL programs; this crate talks to them across a
 //! process boundary and links neither. OmniRig (a Windows COM server) is not supported.
@@ -23,7 +21,6 @@
 #![warn(missing_docs)]
 
 pub mod adif;
-pub mod bands;
 mod flrig;
 mod rigctld;
 

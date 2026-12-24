@@ -194,7 +194,10 @@ pub fn router(st: AppState) -> Router {
         .route("/profiles/{id}", put(h::put_profile))
         .route("/profile", put(h::set_profile))
         .route("/mesh-mode", put(h::set_mesh_mode))
-        .route("/operator", put(h::set_operator))
+        .route("/operator", get(h::operator).put(h::set_operator))
+        .route("/operator/unattended", put(h::set_unattended))
+        .route("/frequencies", get(h::frequencies))
+        .route("/frequencies/{profile}", put(h::set_frequencies))
         .route("/node/name", put(h::set_name))
         .route(
             "/amateur",

@@ -1219,3 +1219,66 @@ async fn geo_cell_gives_area_and_region() {
     let bad = "/api/v1/geo/cell?lat=95&lng=0";
     assert_eq!(req(p, "GET", bad, &h, Some(&t.user), None).await.0, 400);
 }
+
+fn json_body(r: &str) -> serde_json::Value {
+    serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+/// The Radio Policy and Frequencies pages: anyone signed in reads, only an admin
+/// changes, and a bad table changes nothing.
+#[tokio::test]
+async fn frequencies_and_unattended_choice() {
+    let t = start().await;
+    let p = t.port;
+    let h = format!("127.0.0.1:{p}");
+    let put = |path: &'static str, token: &str, body: &'static str| {
+        let (h, token) = (h.clone(), token.to_string());
+        async move { req(p, "PUT", path, &h, Some(&token), Some(body)).await.0 }
+    };
+    let table = |id: &'static str| {
+        let (h, token) = (h.clone(), t.user.clone());
+        async move {
+            let r = req(p, "GET", "/api/v1/frequencies", &h, Some(&token), None).await;
+            assert_eq!(r.0, 200);
+            let v = json_body(&r.1);
+            let ps = v["profiles"].as_array().unwrap();
+            let x = ps.iter().find(|x| x["id"] == id).unwrap();
+            x["rows"].as_array().unwrap().clone()
+        }
+    };
+    assert!(table("unlicensed")
+        .await
+        .iter()
+        .all(|r| r["carrier"] == "licence-free" && r["source"] == "aegis"));
+
+    let one = r#"{"aegis":{"am-20m":false},"user":[{"name":"mine","carrier":"amateur","low_hz":146000000,"high_hz":148000000}]}"#;
+    let path = "/api/v1/frequencies/licensed";
+    assert_eq!(put(path, &t.user, one).await, 403);
+    assert_eq!(put(path, &t.admin, one).await, 200);
+    assert_ne!(put("/api/v1/frequencies/nope", &t.admin, one).await, 200);
+    let bad = r#"{"user":[{"name":"mine","carrier":"amateur","low_hz":2,"high_hz":1}]}"#;
+    assert_ne!(put(path, &t.admin, bad).await, 200);
+    let rows = table("licensed").await;
+    let am20 = rows.iter().find(|r| r["id"] == "am-20m").unwrap();
+    assert_eq!(am20["enabled"], false);
+    assert_eq!(rows.last().unwrap()["source"], "user");
+    assert!(table("licensed-emergency")
+        .await
+        .iter()
+        .all(|r| r["source"] == "aegis"));
+
+    let path = "/api/v1/operator/unattended";
+    assert_eq!(put(path, &t.user, r#"{"mode":"full"}"#).await, 403);
+    assert_eq!(put(path, &t.admin, r#"{"mode":"full"}"#).await, 200);
+    assert_ne!(
+        put(path, &t.admin, r#"{"link":"none","mode":"full"}"#).await,
+        200
+    );
+    let r = req(p, "GET", "/api/v1/operator", &h, Some(&t.user), None).await;
+    let v = json_body(&r.1);
+    assert_eq!(
+        (&v["unattended"], &v["attended"]),
+        (&"full".into(), &false.into())
+    );
+    t.node.shutdown();
+}

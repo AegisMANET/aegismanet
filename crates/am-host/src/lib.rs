@@ -32,6 +32,7 @@ pub mod dirmsg;
 pub mod driver;
 pub mod error;
 pub mod forwarder;
+pub mod frequencies;
 pub mod gateway;
 pub mod identity;
 pub mod message;

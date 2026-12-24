@@ -401,8 +401,8 @@ pub struct DriverContext {
     pub trust: am_trust::TrustConfig,
     /// The operator's callsign while amateur mode is on, and whether operation is attended,
     /// kept current as they change. Amateur drivers identify with the callsign (issue
-    /// 75, see [`crate::station_id`]) and keep unattended transmissions inside their
-    /// unattended segments (issue 73).
+    /// 75, see [`crate::station_id`]) and keep transmissions inside the frequency ranges
+    /// for attended or unattended operation (issue 73).
     pub operator: tokio::sync::watch::Receiver<OperatorOnAir>,
 }
 
@@ -413,6 +413,9 @@ pub struct OperatorOnAir {
     pub callsign: Option<String>,
     /// Attended operation, as the operator chose; otherwise unattended.
     pub attended: bool,
+    /// The frequency ranges in use in the active mode profile, for drivers that read
+    /// their radio's frequency back.
+    pub ranges: Arc<crate::frequencies::AllowedRanges>,
 }
 
 /// The node key's 32-byte Ed25519 seed. `Debug` does not show it.

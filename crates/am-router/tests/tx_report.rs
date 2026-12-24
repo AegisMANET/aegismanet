@@ -72,6 +72,7 @@ impl Driver for Confirming {
                 leaf: false,
                 slots: 0,
                 duty_cycle_permille: None,
+                segments: Default::default(),
             };
             let (tx, mut out) = mpsc::channel::<Vec<u8>>(1);
             let id = ctx.sink.up_confirming("radio", caps, tx, None).await;

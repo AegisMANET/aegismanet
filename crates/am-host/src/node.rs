@@ -384,6 +384,23 @@ fn check_licence(p: &ModeProfile, cfg: &NodeConfig) -> Result<(), HostError> {
     Ok(())
 }
 
+fn allowed_ranges(cfg: &NodeConfig, profile: &ModeProfile) -> crate::frequencies::AllowedRanges {
+    crate::frequencies::AllowedRanges::new(profile, cfg.mode.frequencies.get(&profile.id))
+}
+
+/// What the drivers are told about the operator.
+fn operator_on_air(cfg: &NodeConfig, profile: &ModeProfile) -> crate::driver::OperatorOnAir {
+    crate::driver::OperatorOnAir {
+        callsign: cfg
+            .operator
+            .licensed()
+            .then(|| cfg.operator.callsign.clone())
+            .flatten(),
+        attended: cfg.operator.attended,
+        ranges: Arc::new(allowed_ranges(cfg, profile)),
+    }
+}
+
 impl Node {
     /// Build every component from `cfg`, start the configured drivers, and run.
     /// `config_path` is where [`Node::save_config`] writes.
@@ -434,14 +451,7 @@ impl Node {
         let (link_tx, link_rx) = mpsc::channel(1024);
         let (bus, _) = broadcast::channel(1024);
         let drivers = cfg.drivers.clone();
-        let operator_call = crate::driver::OperatorOnAir {
-            callsign: cfg
-                .operator
-                .licensed()
-                .then(|| cfg.operator.callsign.clone())
-                .flatten(),
-            attended: cfg.operator.attended,
-        };
+        let operator_call = operator_on_air(&cfg, &active);
         let radio = crate::radio_controls::RadioControls::load(&state_dir);
         if radio.silence {
             tracing::warn!("radio silence ordered by the operator is in force");
@@ -1638,7 +1648,9 @@ impl Node {
     ) -> crate::policy::Envelope {
         let cfg = self.inner.cfg.read().expect("lock");
         let profile = self.active_profile();
+        let ranges = allowed_ranges(&cfg, &profile);
         let ctx = PolicyContext {
+            ranges: &ranges,
             profile: &profile,
             callsign: cfg.operator.callsign.as_deref().filter(|c| !c.is_empty()),
             attended: cfg.operator.attended,
@@ -1656,18 +1668,11 @@ impl Node {
     }
 
     fn recompute_envelopes(&self) {
-        // Every operator change passes here: tell the drivers the callsign to send and
-        // whether operation is attended.
+        // Every operator change passes here: tell the drivers the callsign to send,
+        // whether operation is attended, and the frequency ranges in use.
         let call = {
-            let cfg = self.inner.cfg.read().expect("lock");
-            crate::driver::OperatorOnAir {
-                callsign: cfg
-                    .operator
-                    .licensed()
-                    .then(|| cfg.operator.callsign.clone())
-                    .flatten(),
-                attended: cfg.operator.attended,
-            }
+            let active = self.active_profile();
+            operator_on_air(&self.inner.cfg.read().expect("lock"), &active)
         };
         self.inner.operator_call.send_if_modified(|c| {
             let changed = *c != call;
@@ -2453,6 +2458,81 @@ impl Node {
         self.emit(NodeEvent::Config);
     }
 
+    /// Choose what amateur links do in unattended operation: one link (by link id, or
+    /// driver instance name), or with `None` every amateur link without a choice of its
+    /// own. Envelopes are recomputed.
+    ///
+    /// # Errors
+    /// Unknown link.
+    pub fn set_unattended(
+        &self,
+        link: Option<&str>,
+        mode: crate::config::UnattendedMode,
+    ) -> Result<(), HostError> {
+        if let Some(l) = link {
+            let known = self.inner.links.read().expect("lock").contains_key(l)
+                || self.inner.drivers.lock().expect("lock").contains_key(l)
+                || self
+                    .inner
+                    .cfg
+                    .read()
+                    .expect("lock")
+                    .operator
+                    .unattended_links
+                    .contains_key(l);
+            if !known {
+                return Err(HostError::NotFound(format!("link {l}")));
+            }
+        }
+        {
+            let mut cfg = self.inner.cfg.write().expect("lock");
+            match link {
+                Some(l) => {
+                    cfg.operator.unattended_links.insert(l.to_string(), mode);
+                }
+                None => cfg.operator.unattended = mode,
+            }
+        }
+        self.recompute_envelopes();
+        self.emit(NodeEvent::Config);
+        Ok(())
+    }
+
+    /// Replace the operator's changes to a profile's frequency table (see
+    /// [`crate::frequencies`]). Takes effect at once if the profile is active.
+    ///
+    /// # Errors
+    /// Unknown profile, or a bad row; nothing is changed then.
+    pub fn set_frequencies(
+        &self,
+        profile: &str,
+        changes: crate::frequencies::ProfileFrequencies,
+    ) -> Result<(), HostError> {
+        if self
+            .inner
+            .profiles
+            .read()
+            .expect("lock")
+            .get(profile)
+            .is_none()
+        {
+            return Err(HostError::NotFound(format!("profile '{profile}'")));
+        }
+        let changes = changes.normalised()?;
+        {
+            let mut cfg = self.inner.cfg.write().expect("lock");
+            if changes.is_empty() {
+                cfg.mode.frequencies.remove(profile);
+            } else {
+                cfg.mode.frequencies.insert(profile.to_string(), changes);
+            }
+        }
+        tracing::info!(profile, "frequency table changed");
+        self.recompute_envelopes();
+        self.emit(NodeEvent::Config);
+        Ok(())
+    }
+
     /// Enter amateur mode: record the callsign and the operator's declaration that they
     /// hold a licence for it, then activate `profile` (normally `licensed`), which must
     /// be a profile that requires a licence.
@@ -2570,8 +2650,8 @@ impl Node {
     /// changed on disk), changing only what differs:
     ///
     /// - drivers are added, removed, or restarted with their new settings;
-    /// - the policy and forwarder are swapped; the operator section, node name and mode
-    ///   profile take effect at once;
+    /// - the policy and forwarder are swapped; the operator section, node name, mode
+    ///   profile and frequency tables take effect at once;
     /// - the API and mail listeners, the store, the authenticator, the state folder and
     ///   the profiles folder are recorded but need a restart.
     ///
@@ -2648,6 +2728,11 @@ impl Node {
                 format!("mode.profile = {}", new.mode.profile),
                 &mut r,
             );
+        }
+        if old.mode.frequencies != new.mode.frequencies {
+            self.inner.cfg.write().expect("lock").mode.frequencies = new.mode.frequencies.clone();
+            r.applied.push("mode.frequencies".into());
+            self.recompute_envelopes();
         }
         if old.components.policy != new.components.policy {
             note(

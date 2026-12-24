@@ -1,0 +1,249 @@
+# The Aegis frequency plan: the starting point of every mode profile's frequency table.
+# It follows the project's band, frequency and modulation plan (docs/design/band-plan.md
+# in AegisMANET/aegis-docs, section numbers below). Operators cannot edit these rows, only
+# switch each on or off per profile, and add rows of their own (`am_host::frequencies`).
+#
+# `unattended = true`: an amateur range that unattended operation may use too.
+# `enabled = false`: off until the operator switches it on.
+# `power_mw` is left out where the plan gives no limit. Do not fill in a guess: the
+# operator sees an empty field and knows to check.
+
+# ---- licence-free (section 3) ----
+
+[[range]]
+id = "lf-2g4"
+name = "2.4 GHz ISM"
+carrier = "licence-free"
+low_hz = 2_400_000_000
+high_hz = 2_483_500_000
+power_mw = 10
+power_basis = "eirp"
+note = "Worldwide. The common limit; the EU allows up to 100 mW EIRP and the US 1 W conducted."
+
+[[range]]
+id = "lf-eu-869p"
+name = "EU 869 MHz, high power"
+carrier = "licence-free"
+low_hz = 869_400_000
+high_hz = 869_650_000
+power_mw = 500
+power_basis = "erp"
+note = "CEPT countries. 10 % duty cycle."
+
+[[range]]
+id = "lf-eu-868"
+name = "EU 868 MHz"
+carrier = "licence-free"
+low_hz = 868_000_000
+high_hz = 868_600_000
+power_mw = 25
+power_basis = "erp"
+note = "CEPT countries. 1 % duty cycle."
+
+[[range]]
+id = "lf-eu-865n"
+name = "EU 865 MHz, networks"
+carrier = "licence-free"
+low_hz = 865_600_000
+high_hz = 867_600_000
+power_mw = 500
+power_basis = "erp"
+enabled = false
+note = "Only in countries that implement it. Needs power control; 10 % duty cycle for access points, 2.5 % for terminals."
+
+[[range]]
+id = "lf-eu-917a"
+name = "EU 917 MHz, networks"
+carrier = "licence-free"
+low_hz = 917_300_000
+high_hz = 917_700_000
+power_mw = 500
+power_basis = "erp"
+enabled = false
+note = "Only in countries that implement it. Needs power control; 10 % duty cycle for access points, 2.5 % for terminals."
+
+[[range]]
+id = "lf-eu-917b"
+name = "EU 918 MHz, networks"
+carrier = "licence-free"
+low_hz = 918_500_000
+high_hz = 918_900_000
+power_mw = 500
+power_basis = "erp"
+enabled = false
+note = "Only in countries that implement it. Needs power control; 10 % duty cycle for access points, 2.5 % for terminals."
+
+[[range]]
+id = "lf-eu-433"
+name = "433 MHz ISM"
+carrier = "licence-free"
+low_hz = 433_050_000
+high_hz = 434_790_000
+power_mw = 10
+power_basis = "erp"
+note = "ITU Region 1. 10 % duty cycle."
+
+[[range]]
+id = "lf-us-915"
+name = "Americas 902-928 MHz"
+carrier = "licence-free"
+low_hz = 902_000_000
+high_hz = 928_000_000
+power_mw = 1000
+power_basis = "conducted"
+note = "The Americas only. Full power needs 500 kHz channels or hopping."
+
+# ---- amateur, HF (section 4.2) ----
+
+[[range]]
+id = "am-80m"
+name = "80 m"
+carrier = "amateur"
+low_hz = 3_590_000
+high_hz = 3_600_000
+unattended = true
+note = "Up to 500 Hz wide."
+
+[[range]]
+id = "am-60m"
+name = "60 m"
+carrier = "amateur"
+low_hz = 5_357_000
+high_hz = 5_359_800
+power_mw = 15_000
+power_basis = "eirp"
+note = "One channel, 5357.0 kHz USB dial. National terms vary."
+
+[[range]]
+id = "am-40m"
+name = "40 m"
+carrier = "amateur"
+low_hz = 7_040_000
+high_hz = 7_060_000
+note = "Region 1 data segment. No segment is common to all regions for unattended operation."
+
+[[range]]
+id = "am-30m"
+name = "30 m"
+carrier = "amateur"
+low_hz = 10_140_000
+high_hz = 10_150_000
+note = "Up to 500 Hz wide. The US allows unattended operation here; the Region 1 plan does not mark it."
+
+[[range]]
+id = "am-20m-narrow"
+name = "20 m, narrow"
+carrier = "amateur"
+low_hz = 14_095_000
+high_hz = 14_099_000
+unattended = true
+note = "Up to 500 Hz wide."
+
+[[range]]
+id = "am-20m"
+name = "20 m"
+carrier = "amateur"
+low_hz = 14_101_000
+high_hz = 14_112_000
+unattended = true
+note = "Up to 2.7 kHz wide. The best common HF channel."
+
+[[range]]
+id = "am-17m"
+name = "17 m"
+carrier = "amateur"
+low_hz = 18_105_000
+high_hz = 18_109_000
+unattended = true
+note = "Up to 500 Hz wide."
+
+[[range]]
+id = "am-15m"
+name = "15 m"
+carrier = "amateur"
+low_hz = 21_090_000
+high_hz = 21_100_000
+unattended = true
+note = "Up to 500 Hz wide."
+
+[[range]]
+id = "am-12m"
+name = "12 m"
+carrier = "amateur"
+low_hz = 24_925_000
+high_hz = 24_929_000
+unattended = true
+note = "Up to 500 Hz wide."
+
+[[range]]
+id = "am-10m"
+name = "10 m"
+carrier = "amateur"
+low_hz = 28_120_000
+high_hz = 28_150_000
+unattended = true
+note = "Up to 500 Hz wide."
+
+# ---- amateur, VHF and up (section 4.3): the range common to Regions 1 and 2 ----
+
+[[range]]
+id = "am-6m"
+name = "6 m"
+carrier = "amateur"
+low_hz = 50_000_000
+high_hz = 52_000_000
+note = "Region 1 data: 50.6-50.7 MHz."
+
+[[range]]
+id = "am-2m"
+name = "2 m"
+carrier = "amateur"
+low_hz = 144_000_000
+high_hz = 146_000_000
+unattended = true
+note = "Mesh channel 144.9375 MHz. APRS uses 144.800 (Region 1) and 144.390 (US)."
+
+[[range]]
+id = "am-70cm-low"
+name = "70 cm, 430-436 MHz"
+carrier = "amateur"
+low_hz = 430_000_000
+high_hz = 436_000_000
+unattended = true
+note = "LoRa mesh channel 433.775 MHz. The US limits spread spectrum (LoRa) to 10 W PEP."
+
+[[range]]
+id = "am-70cm-sat"
+name = "70 cm, satellite segment"
+carrier = "amateur"
+low_hz = 436_000_000
+high_hz = 438_000_000
+enabled = false
+note = "The Region 1 plan allows no fixed nodes or gateways here."
+
+[[range]]
+id = "am-70cm-high"
+name = "70 cm, 438-440 MHz"
+carrier = "amateur"
+low_hz = 438_000_000
+high_hz = 440_000_000
+unattended = true
+note = "Region 1 digital channels: 438.025-438.175 MHz."
+
+[[range]]
+id = "am-23cm"
+name = "23 cm"
+carrier = "amateur"
+low_hz = 1_240_000_000
+high_hz = 1_300_000_000
+unattended = true
+note = "Several countries set very low limits here to protect satellite navigation."
+
+[[range]]
+id = "am-13cm"
+name = "13 cm"
+carrier = "amateur"
+low_hz = 2_400_000_000
+high_hz = 2_450_000_000
+enabled = false
+note = "Mainly the US; not generally open in Region 1."

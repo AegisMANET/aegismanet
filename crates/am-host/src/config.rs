@@ -244,7 +244,7 @@ pub enum UnattendedMode {
     /// Answers stations that call it; sends nothing unprompted.
     RespondOnly,
     /// Operates as when attended (automatic operation the operator is responsible for,
-    /// within the rig's `allowed_unattended` segments where given).
+    /// in the ranges marked for unattended operation).
     Full,
 }
 
@@ -381,6 +381,10 @@ pub struct ModeSection {
     /// Extra or overriding profiles (`*.toml`).
     #[serde(default)]
     pub profiles_dir: Option<PathBuf>,
+    /// The operator's changes to each profile's frequency table, by profile id
+    /// (`[mode.frequencies.licensed]`). Without any, the Aegis frequency plan applies.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub frequencies: BTreeMap<String, crate::frequencies::ProfileFrequencies>,
 }
 
 impl Default for ModeSection {
@@ -388,6 +392,7 @@ impl Default for ModeSection {
         Self {
             profile: default_profile(),
             profiles_dir: None,
+            frequencies: BTreeMap::new(),
         }
     }
 }
@@ -532,6 +537,10 @@ impl NodeConfig {
                 )));
             }
         }
+        for (profile, f) in &self.mode.frequencies {
+            f.validate()
+                .map_err(|e| HostError::Config(format!("mode.frequencies.{profile}: {e}")))?;
+        }
         self.alerts.validate().map_err(HostError::Config)?;
         Ok(())
     }
@@ -586,6 +595,26 @@ mod tests {
         assert!(!saved.contains("attended_for_s"), "{saved}");
         let again: NodeConfig = toml::from_str(&saved).unwrap();
         assert!(again == c && again.operator.attended);
+    }
+
+    #[test]
+    fn frequency_changes_survive_saving_and_old_files_have_none() {
+        let c: NodeConfig = toml::from_str("[mode]\nprofile = 'unlicensed'\n").unwrap();
+        assert!(c.mode.frequencies.is_empty());
+        assert!(!toml::to_string_pretty(&c).unwrap().contains("frequencies"));
+        let c: NodeConfig = toml::from_str(
+            "[mode.frequencies.licensed]\naegis = { am-20m = false }\n\
+             [[mode.frequencies.licensed.user]]\nname = '2 m, US'\ncarrier = 'amateur'\n\
+             low_hz = 146_000_000\nhigh_hz = 148_000_000\nunattended = true\n\
+             power_mw = 50_000\nunattended_power_mw = 10_000\npower_basis = 'eirp'\n",
+        )
+        .unwrap();
+        c.validate().unwrap();
+        let again: NodeConfig = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert!(again == c);
+        let mut bad = c;
+        bad.mode.frequencies.get_mut("licensed").unwrap().user[0].high_hz = 1;
+        assert!(bad.validate().is_err());
     }
 
     #[test]
