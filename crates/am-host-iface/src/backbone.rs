@@ -224,7 +224,9 @@ pub struct BackboneConfig {
     /// IPv4 address.
     #[serde(default)]
     pub dht_announce: bool,
-    /// DHT nodes to start from (`host:port`). Empty: the usual public ones.
+    /// DHT nodes to start from (`host:port`), used as given. Empty: the DHT nodes met in
+    /// earlier runs (saved in `<state_dir>/dht-nodes.json`), and the usual public
+    /// bootstrap servers only on a first run or if none of those answers.
     #[serde(default)]
     pub dht_bootstrap: Vec<String>,
     /// Domains whose TXT records hold signed seed lists, read when no other gateway has
@@ -376,6 +378,9 @@ const SAVE_BOOK_EVERY: Duration = Duration::from_secs(5 * 60);
 const BOOK_FILE: &str = "backbone-book.json";
 /// Keys learned from peers configured by address, in the state directory.
 const TOFU_FILE: &str = "backbone-tofu.json";
+/// DHT nodes met, saved so that the next start needs no public bootstrap server.
+#[cfg(feature = "dht")]
+const DHT_NODES_FILE: &str = "dht-nodes.json";
 /// How often the backbone beacon is made again.
 const BEACON_EVERY: Duration = Duration::from_secs(10 * 60);
 /// A gateway found split off by a radio beacon is dialed at most this often, until it
@@ -827,7 +832,7 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
             cfg.loopback_only,
         ),
         #[cfg(feature = "dht")]
-        dht: start_dht(&cfg),
+        dht: start_dht(&cfg, &ctx.state_dir),
         #[cfg(feature = "dht")]
         port: cfg.port,
     };
@@ -854,6 +859,10 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
     }
     for (_, t) in st.trying.drain() {
         t.abort();
+    }
+    #[cfg(feature = "dht")]
+    if let Some(d) = &st.dht {
+        d.save().await;
     }
     save_book(&st.book, &st.book_path);
     sink.status(DriverState::Stopped, "").await;
@@ -1307,11 +1316,16 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
 /// Join the Mainline DHT if configured. In `loopback_only` mode (tests) only with
 /// explicit bootstrap nodes, so tests never touch the public DHT.
 #[cfg(feature = "dht")]
-fn start_dht(cfg: &BackboneConfig) -> Option<crate::discovery::Dht> {
+fn start_dht(cfg: &BackboneConfig, state_dir: &std::path::Path) -> Option<crate::discovery::Dht> {
     if !cfg.dht || (cfg.loopback_only && cfg.dht_bootstrap.is_empty()) {
         return None;
     }
-    match crate::discovery::Dht::start(&cfg.dht_bootstrap, cfg.dht_announce, cfg.loopback_only) {
+    match crate::discovery::Dht::start(
+        &cfg.dht_bootstrap,
+        cfg.dht_announce,
+        cfg.loopback_only,
+        Some(state_dir.join(DHT_NODES_FILE)),
+    ) {
         Ok(d) => Some(d),
         Err(e) => {
             tracing::warn!(error = %e, "could not join the DHT; going on without it");
@@ -1362,6 +1376,7 @@ fn discover(st: &mut State, now: Minutes) {
             })
             .map(|(k, _)| *k)
             .collect();
+        dht.keep_nodes();
         dht.lookup(lost);
         // Search while few gateways are connected, or none in or near our region.
         dht.search(connected < 2 || none_near);
