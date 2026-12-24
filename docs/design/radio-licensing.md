@@ -112,6 +112,8 @@ Under **Your radios**, choose what each radio is. The page then lists the channe
 - **With rig control,** through Hamlib `rigctld` or FLRig, choose a channel and the node tunes
   the radio and sets its mode. It reads both back before it transmits.
 - **The modem is always yours to set,** for example in Direwolf.
+  The HF channels need a modem that offers codec2 `datac3` over KISS, such as freedvtnc2. Nobody
+  has tried that with this software yet. Direwolf covers the AFSK and G3RUH channels.
 
 A radio whose driver settings list their own `allowed` or `allowed_unattended` segments uses
 those instead of the table. If a radio has no configured frequency, the node can't check it

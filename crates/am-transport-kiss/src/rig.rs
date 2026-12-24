@@ -46,14 +46,13 @@
 //! ```toml
 //! # A Yaesu FTdx10 through rigctld (Hamlib model 1042), USB data on 20 m:
 //! # rigctld -m 1042 -r /dev/cu.SLAB_USBtoUART -s 38400
-//! frequency_hz = 14_105_000
+//! frequency_hz = 14_108_000
 //! [drivers.config.rig]
 //! kind = "rigctld"
 //! address = "127.0.0.1:4532"
 //! modes = ["PKTUSB", "USB-D"]
-//! signal_hz = [300, 2700]
+//! signal_hz = [1250, 1750]
 //! allowed = [{ low_hz = 14_101_000, high_hz = 14_112_000 }]
-//! slots_hz = [14_107_000, 14_109_000]
 //! ```
 
 use std::sync::{Arc, Mutex};

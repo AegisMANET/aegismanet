@@ -3,9 +3,9 @@
 # bandwidth and coding all match, so operators cannot edit these channels. They can switch
 # one off, or add a range with channels of their own (`am_host::frequencies`).
 #
-# Values come from the project's band plan (docs/design/band-plan.md in
-# AegisMANET/aegis-docs). A range without a channel here has none chosen yet: do not fill
-# in a guess.
+# Values come from the project's channel plan (docs/design/channel-plan.md in
+# AegisMANET/aegis-docs), which says what each was checked against. A range without a
+# channel here has none chosen yet: do not fill in a guess.
 #
 # `range`: the id of its range in frequency-plan.toml. The whole signal lies inside it.
 # `role = "calling"`: where nodes listen for others, one per range and kind of
@@ -15,12 +15,289 @@
 # `radio_mode`: what the radio is set to; left out for modems that have none.
 # `unconfirmed = true`: still to be checked, or a setting is still to be chosen.
 
-version = 1
+# Raise the version when a channel changes. Ids are never reused.
+version = 2
+
+# ---- amateur, HF: codec2 datac3 on a 1500 Hz audio tone, upper sideband ----
+
+[[channel]]
+id = "am-80m-1"
+range = "am-80m"
+name = "HF mesh"
+center_hz = 3_591_500
+dial_hz = 3_590_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+role = "calling"
+unconfirmed = true
+note = "VarAC calls on 3.595 MHz."
+
+[[channel]]
+id = "am-80m-2"
+range = "am-80m"
+name = "HF mesh, spare 1"
+center_hz = 3_592_500
+dial_hz = 3_591_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+unconfirmed = true
+
+[[channel]]
+id = "am-80m-3"
+range = "am-80m"
+name = "HF mesh, spare 2"
+center_hz = 3_593_500
+dial_hz = 3_592_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+unconfirmed = true
+
+[[channel]]
+id = "am-60m-1"
+range = "am-60m"
+name = "HF mesh"
+center_hz = 5_353_000
+dial_hz = 5_351_500
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+role = "calling"
+unconfirmed = true
+note = "FT8 is on 5.357 MHz."
+
+[[channel]]
+id = "am-40m-1"
+range = "am-40m"
+name = "HF mesh"
+center_hz = 7_044_500
+dial_hz = 7_043_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+role = "calling"
+unconfirmed = true
+
+[[channel]]
+id = "am-40m-2"
+range = "am-40m"
+name = "HF mesh, spare 1"
+center_hz = 7_045_500
+dial_hz = 7_044_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+unconfirmed = true
+
+[[channel]]
+id = "am-40m-3"
+range = "am-40m"
+name = "HF mesh, spare 2"
+center_hz = 7_046_500
+dial_hz = 7_045_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+unconfirmed = true
+
+[[channel]]
+id = "am-30m-1"
+range = "am-30m"
+name = "HF mesh"
+center_hz = 10_144_000
+dial_hz = 10_142_500
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+role = "calling"
+unconfirmed = true
+
+[[channel]]
+id = "am-30m-2"
+range = "am-30m"
+name = "HF mesh, spare 1"
+center_hz = 10_146_000
+dial_hz = 10_144_500
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+unconfirmed = true
+
+[[channel]]
+id = "am-20m-1"
+range = "am-20m"
+name = "HF mesh"
+center_hz = 14_109_500
+dial_hz = 14_108_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+role = "calling"
+unconfirmed = true
+note = "VarAC calls on 14.105 MHz."
+
+[[channel]]
+id = "am-20m-2"
+range = "am-20m"
+name = "HF mesh, spare 1"
+center_hz = 14_110_500
+dial_hz = 14_109_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+unconfirmed = true
+
+[[channel]]
+id = "am-20m-3"
+range = "am-20m"
+name = "HF mesh, spare 2"
+center_hz = 14_111_500
+dial_hz = 14_110_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+unconfirmed = true
+
+[[channel]]
+id = "am-15m-1"
+range = "am-15m"
+name = "HF mesh"
+center_hz = 21_097_500
+dial_hz = 21_096_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+role = "calling"
+unconfirmed = true
+
+[[channel]]
+id = "am-15m-2"
+range = "am-15m"
+name = "HF mesh, spare 1"
+center_hz = 21_098_500
+dial_hz = 21_097_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+unconfirmed = true
+
+[[channel]]
+id = "am-15m-3"
+range = "am-15m"
+name = "HF mesh, spare 2"
+center_hz = 21_099_500
+dial_hz = 21_098_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+unconfirmed = true
+
+[[channel]]
+id = "am-12m-1"
+range = "am-12m"
+name = "HF mesh"
+center_hz = 24_927_000
+dial_hz = 24_925_500
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+role = "calling"
+unconfirmed = true
+note = "A tight fit between WSPR and VarAC."
+
+[[channel]]
+id = "am-10m-1"
+range = "am-10m"
+name = "HF mesh"
+center_hz = 28_130_500
+dial_hz = 28_129_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+role = "calling"
+unconfirmed = true
+
+[[channel]]
+id = "am-10m-2"
+range = "am-10m"
+name = "HF mesh, spare 1"
+center_hz = 28_131_500
+dial_hz = 28_130_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+unconfirmed = true
+
+[[channel]]
+id = "am-10m-3"
+range = "am-10m"
+name = "HF mesh, spare 2"
+center_hz = 28_132_500
+dial_hz = 28_131_000
+radio_mode = "USB data"
+modulation = "OFDM"
+bandwidth_hz = 500
+bitrate_bps = 321
+coding = "codec2 datac3"
+unconfirmed = true
+
+# ---- amateur, VHF and UHF ----
+
+[[channel]]
+id = "am-6m-afsk"
+range = "am-6m"
+name = "AFSK mesh"
+center_hz = 50_650_000
+radio_mode = "FM narrow"
+modulation = "AFSK"
+bandwidth_hz = 12_000
+bitrate_bps = 1_200
+coding = "AX.25"
+role = "calling"
+unconfirmed = true
 
 [[channel]]
 id = "am-2m-afsk"
 range = "am-2m"
-name = "2 m mesh, AFSK"
+name = "AFSK mesh"
 center_hz = 144_937_500
 radio_mode = "FM narrow"
 modulation = "AFSK"
@@ -29,76 +306,80 @@ bitrate_bps = 1_200
 coding = "AX.25"
 role = "calling"
 unconfirmed = true
-note = "To be checked against national band plans. Any radio with narrow FM can send it."
+note = "Any radio with narrow FM can send it."
 
 [[channel]]
 id = "am-2m-gfsk"
 range = "am-2m"
-name = "2 m mesh, GFSK"
-center_hz = 144_937_500
-radio_mode = "FM narrow"
+name = "GFSK mesh"
+center_hz = 144_912_500
 modulation = "GFSK"
-bandwidth_hz = 12_500
+bandwidth_hz = 12_000
 bitrate_bps = 4_800
 coding = "IL2P"
 role = "calling"
 unconfirmed = true
-note = "To be checked against national band plans. Needs a radio with a data (flat audio) port."
+note = "The software cannot send this yet."
+
+[[channel]]
+id = "am-70cm-g3ruh"
+range = "am-70cm-low"
+name = "G3RUH mesh"
+center_hz = 433_650_000
+radio_mode = "FM"
+modulation = "G3RUH FSK"
+bandwidth_hz = 20_000
+bitrate_bps = 9_600
+coding = "AX.25"
+role = "calling"
+unconfirmed = true
+note = "Needs a radio with a data (flat audio) port. In the US, ask the local coordinator: this is a link segment."
+
+[[channel]]
+id = "am-70cm-lora"
+range = "am-70cm-low"
+name = "LoRa mesh"
+center_hz = 434_000_000
+modulation = "LoRa"
+bandwidth_hz = 125_000
+coding = "SF10, CR 4/5"
+role = "calling"
+unconfirmed = true
+note = "The software cannot send this yet. Sync word and preamble are still to be chosen."
+
+# ---- licence-free ----
 
 [[channel]]
 id = "lf-eu-869p-1"
 range = "lf-eu-869p"
-name = "EU LoRa mesh"
+name = "LoRa mesh"
 center_hz = 869_525_000
 modulation = "LoRa"
 bandwidth_hz = 125_000
-coding = "SF10"
+coding = "SF10, CR 4/5"
 role = "calling"
 unconfirmed = true
-note = "Coding rate, sync word and preamble are still to be chosen."
+note = "The software cannot send this yet. Sync word and preamble are still to be chosen."
 
 [[channel]]
 id = "lf-us-915-1"
 range = "lf-us-915"
-name = "Americas LoRa mesh"
+name = "LoRa mesh"
 center_hz = 903_000_000
 modulation = "LoRa"
 bandwidth_hz = 500_000
-coding = "SF9"
+coding = "SF9, CR 4/5"
 role = "calling"
 unconfirmed = true
-note = "Coding rate, sync word and preamble are still to be chosen."
+note = "The software cannot send this yet. Sync word and preamble are still to be chosen."
 
 [[channel]]
-id = "lf-2g4-1"
+id = "lf-2g4-mesh"
 range = "lf-2g4"
-name = "2.4 GHz LoRa, low"
-center_hz = 2_403_000_000
+name = "LoRa mesh"
+center_hz = 2_423_500_000
 modulation = "LoRa"
 bandwidth_hz = 812_000
-coding = "SF7 to SF12"
-unconfirmed = true
-note = "Bandwidth (203 to 812 kHz) and spreading factor are still to be chosen."
-
-[[channel]]
-id = "lf-2g4-2"
-range = "lf-2g4"
-name = "2.4 GHz LoRa mesh"
-center_hz = 2_425_000_000
-modulation = "LoRa"
-bandwidth_hz = 812_000
-coding = "SF7 to SF12"
 role = "calling"
 unconfirmed = true
-note = "Bandwidth (203 to 812 kHz) and spreading factor are still to be chosen."
-
-[[channel]]
-id = "lf-2g4-3"
-range = "lf-2g4"
-name = "2.4 GHz LoRa, high"
-center_hz = 2_479_000_000
-modulation = "LoRa"
-bandwidth_hz = 812_000
-coding = "SF7 to SF12"
-unconfirmed = true
-note = "Bandwidth (203 to 812 kHz) and spreading factor are still to be chosen."
+note = "The software cannot send this yet. Spreading factor, sync word and preamble are still to be chosen."

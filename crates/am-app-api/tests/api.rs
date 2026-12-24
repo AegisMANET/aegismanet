@@ -1283,7 +1283,7 @@ async fn frequencies_and_unattended_choice() {
         .clone();
     assert_eq!(
         (&gfsk["enabled"], &gfsk["center_hz"]),
-        (&false.into(), &144_937_500.into())
+        (&false.into(), &144_912_500.into())
     );
     assert_eq!(rows.last().unwrap()["channels"][0]["name"], "c");
     let outside = r#"{"user":[{"name":"mine","carrier":"amateur","low_hz":146000000,"high_hz":148000000,

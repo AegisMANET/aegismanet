@@ -1277,7 +1277,7 @@ const views = {
         out.push({ ...c, band, key: chanKey(c) });
       };
       for (const r of p.aegis) if (r.carrier === x.carrier && isOn(r)) for (const c of r.channels) if (c.enabled)
-        put(r.name, { name: c.name, center: c.center_hz, dial: c.dial_hz ?? c.center_hz, mode: c.radio_mode || "", modulation: c.modulation, width: c.bandwidth_hz, speed: c.bitrate_bps ?? null, coding: c.coding || "", calling: c.role === "calling", unconfirmed: c.unconfirmed });
+        put(r.name, { name: c.name, center: c.center_hz, dial: c.dial_hz ?? c.center_hz, mode: c.radio_mode || "", modulation: c.modulation, width: c.bandwidth_hz, speed: c.bitrate_bps ?? null, coding: c.coding || "", calling: c.role === "calling", unconfirmed: c.unconfirmed, note: c.note });
       for (const r of p.user) if (r.carrier === x.carrier && r.enabled) for (const c of r.channels) if (c.enabled) {
         const center = Math.round(Number(c.center) * 1e6);
         put(r.name, { name: c.name, center, dial: c.dial === "" ? center : Math.round(Number(c.dial) * 1e6), mode: c.mode.trim(), modulation: c.modulation.trim(), width: Math.round(Number(c.width) * 1e3), speed: c.speed === "" ? null : Math.round(Number(c.speed)), coding: c.coding.trim(), calling: c.calling });
@@ -1344,8 +1344,9 @@ const views = {
           x.type = type.value;
           const now = offered(x), kept = now.find((c) => c.key === x.chan) || matching(x);
           x.chan = kept?.key ?? null;
-          // A radio without a frequency starts on a calling channel.
-          const first = kept || (x.config.frequency_hz == null ? now.find((c) => c.calling) : null);
+          // A radio without a frequency starts on the calling channel, if there is just one.
+          const calling = now.filter((c) => c.calling);
+          const first = kept || (x.config.frequency_hz == null && calling.length === 1 ? calling[0] : null);
           if (first && (!kept || !x.mode)) choose(first);
           updateBar(); drawRadios();
         });
@@ -1374,7 +1375,7 @@ const views = {
               b.checked = c.key === x.chan; b.disabled = ro;
               b.addEventListener("change", () => { choose(c); updateBar(); drawRadios(); });
               return [b, el("strong", {}, mhz(c.dial)), c.mode || (modem ? "" : "\u2013"), [c.modulation, c.speed == null ? "" : c.speed + " bit/s", c.coding, khz(c.width) + " kHz wide"].filter(Boolean).join(", "),
-                [c.band + ": " + c.name, c.calling ? el("span", { class: "muted" }, " calling channel") : "", toCheck(c)]];
+                [c.band + ": " + c.name, c.calling ? el("span", { class: "muted" }, " calling channel") : "", toCheck(c), c.note ? el("div", { class: "note muted" }, c.note) : ""]];
             })),
             auto ? el("p", { class: "muted" }, "The node cannot set the modem. Set it as shown.") : "")
             : el("p", { class: "warn" }, "No channel for this radio is switched on in the mode profile in use, " + (draft.get(f.active)?.title || f.active) + ". Switch on a band that has channels below, or add a range and channels of your own."),
