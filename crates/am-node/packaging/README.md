@@ -61,7 +61,21 @@ Signing:
 
 - **macOS.** Set `AM_CODESIGN_IDENTITY` to a Developer ID Application identity, and
   optionally `AM_NOTARY_PROFILE` to a `notarytool` keychain profile. Without them the
-  binary is only ad-hoc signed, and Gatekeeper blocks it on other Macs.
+  binary is only ad-hoc signed, and Gatekeeper blocks it on other Macs. In CI, set these
+  five secrets, all or none; without them CI builds the unsigned image and warns:
+
+  | Secret | Value |
+  | --- | --- |
+  | `MACOS_P12_BASE64` | The Developer ID Application certificate with its private key, exported as a `.p12` file, in base64 (`base64 -i certificate.p12`) |
+  | `MACOS_P12_PASSWORD` | The password chosen for that export |
+  | `MACOS_NOTARY_KEY` | The text of the `.p8` file of an App Store Connect API team key, including the `BEGIN` and `END` lines |
+  | `MACOS_NOTARY_KEY_ID` | The key ID of that key |
+  | `MACOS_NOTARY_ISSUER_ID` | The issuer ID shown above the list of team keys |
+
+  The certificate and the key must belong to the same Apple developer team. The name on
+  the certificate is public: it is in the signature, and macOS can show it for the
+  background item. `install.command` is a script, which Apple can't notarize, so
+  macOS may still ask for "Open Anyway" when it is double-clicked.
 - **Windows.** Windows installs only signed MSIX packages, and the certificate subject
   must match `-Publisher`. Pass `-CertPath` and `-CertPassword` for a real
   certificate, or `-DevCert` for a self-signed one for local testing. In CI, set the
