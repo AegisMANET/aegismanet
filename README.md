@@ -37,6 +37,12 @@ To change the code, see [building from source](docs/building.md).
 AegisMANET is early, pre-release research software. Interfaces, the wire format and the
 trust model will change. Don't rely on it yet for anyone's safety.
 
+## Plan for failure
+
+A plan with no backup is no plan at all, and that goes for AegisMANET too. The
+[PACE planning guide](docs/pace-plan.md) suggests how a local group can combine the mesh
+with voice radio and meeting in person, with an example and a plan to fill in.
+
 ## Scope
 
 AegisMANET is for humanitarian, community and experimental use. Overtly military use cases or anything deemed potentially export-controlled will be rejected; see
