@@ -11,6 +11,8 @@
 
 [operator]
 # Amateur mode is normally enabled from the web UI (callsign + licence declaration).
+# The UI also writes `person`, the operator's identity id: the callsign then follows the
+# one on their My identity page. Leave `person` out to set the callsign here.
 # callsign = "EA4XXX"
 # licence_declared_ms = 1797068890000
 # Attended (true) or unattended (false) operation: the two buttons on the web UI's

@@ -201,6 +201,12 @@ impl Vault {
         self.index().into_iter().find(|k| k.node_admin)
     }
 
+    /// Whether a person is the node's own admin.
+    #[must_use]
+    pub fn is_node_admin(&self, identity_id: &str) -> bool {
+        self.get(identity_id).is_some_and(|k| k.node_admin)
+    }
+
     /// Forget a person's archive. The node admin is never forgotten. Returns whether
     /// there was one.
     ///

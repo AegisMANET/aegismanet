@@ -398,6 +398,45 @@ fn allowed_ranges(cfg: &NodeConfig, profile: &ModeProfile) -> crate::frequencies
     )
 }
 
+/// Whether the station's callsign is this person's to change: they are an admin here and
+/// either on record as the operator, or, where nobody is (configurations from earlier
+/// versions), `call` is the station's callsign in some form (`EA/W1ABC` for `W1ABC`).
+fn is_operator(
+    op: &crate::config::OperatorSection,
+    admin: bool,
+    identity_id: &str,
+    call: Option<&str>,
+) -> bool {
+    use crate::station_id::home_call;
+    admin
+        && match (&op.person, &op.callsign, call) {
+            (Some(p), _, _) => p == identity_id,
+            (None, Some(station), Some(call)) => {
+                home_call(station).eq_ignore_ascii_case(home_call(call))
+            }
+            _ => false,
+        }
+}
+
+/// Bring the station's callsign in line with the one its operator entered on their
+/// profile, which may have changed since the configuration was saved.
+fn follow_person(
+    op: &mut crate::config::OperatorSection,
+    callsigns: &crate::callsigns::Callsigns,
+    is_admin: impl Fn(&str) -> bool,
+) {
+    let Some(person) = op.person.clone().filter(|p| is_admin(p)) else {
+        return;
+    };
+    let Some(call) = callsigns.get(&person) else {
+        return;
+    };
+    if op.callsign.as_ref() != Some(&call) {
+        tracing::info!(callsign = %call, "using the callsign on the operator's profile");
+        op.callsign = Some(call);
+    }
+}
+
 /// What the drivers are told about the operator.
 fn operator_on_air(cfg: &NodeConfig, profile: &ModeProfile) -> crate::driver::OperatorOnAir {
     crate::driver::OperatorOnAir {
@@ -456,6 +495,10 @@ impl Node {
         let vault = Arc::new(crate::vault::Vault::open(&state_dir)?);
         let admins = Arc::new(crate::admins::Admins::load(&state_dir)?);
         let callsigns = crate::callsigns::Callsigns::load(&state_dir)?;
+        let mut cfg = cfg;
+        follow_person(&mut cfg.operator, &callsigns, |p| {
+            admins.contains(p) || vault.is_node_admin(p)
+        });
         let directory = Arc::new(crate::directory::PersonDirectory::load(&state_dir)?);
         directory.set_self(node_key.public());
         let auth: Arc<dyn Authenticator> = Arc::new(PersonAuth::new(persons.clone()));
@@ -737,6 +780,10 @@ impl Node {
             .map(|s| s.principal)
     }
 
+    fn is_admin(&self, identity_id: &str) -> bool {
+        self.inner.admins.contains(identity_id) || self.inner.vault.is_node_admin(identity_id)
+    }
+
     fn standing(&self, identity_id: &str) -> crate::persons::Standing {
         crate::persons::Standing {
             admin: self.inner.admins.contains(identity_id),
@@ -789,6 +836,13 @@ impl Node {
         let listed = self.inner.directory.remove(identity_id);
         self.inner.admins.set(identity_id, false)?;
         self.inner.callsigns.set(identity_id, None)?;
+        {
+            // The station keeps its callsign, now nobody's in particular.
+            let mut cfg = self.inner.cfg.write().expect("lock");
+            if cfg.operator.person.as_deref() == Some(identity_id) {
+                cfg.operator.person = None;
+            }
+        }
         self.inner.persons.sign_out_person(identity_id);
         Ok(kept || listed)
     }
@@ -996,8 +1050,24 @@ impl Node {
         self.inner.callsigns.get(identity_id)
     }
 
+    /// Whether the station's callsign on air is this person's own, so that it follows the
+    /// one on their profile.
+    #[must_use]
+    pub fn is_station_operator(&self, identity_id: &str) -> bool {
+        let call = self.person_callsign(identity_id);
+        let cfg = self.inner.cfg.read().expect("lock");
+        is_operator(
+            &cfg.operator,
+            self.is_admin(identity_id),
+            identity_id,
+            call.as_deref(),
+        )
+    }
+
     /// A person declares their amateur callsign, or with `None` takes it back. Messages
-    /// they write here from now on are labelled as an amateur's. Returns it as stored.
+    /// they write here from now on are labelled as an amateur's. If they are the station's
+    /// operator, the station uses the new callsign on air at once; without one it cannot
+    /// identify itself, so amateur mode goes off. Returns it as stored.
     ///
     /// # Errors
     /// Not a callsign, or it cannot be saved.
@@ -1006,7 +1076,33 @@ impl Node {
         identity_id: &str,
         callsign: Option<&str>,
     ) -> Result<Option<String>, HostError> {
-        self.inner.callsigns.set(identity_id, callsign)
+        let was_operator = self.is_station_operator(identity_id);
+        let call = self.inner.callsigns.set(identity_id, callsign)?;
+        if was_operator || self.is_station_operator(identity_id) {
+            if let Some(c) = &call {
+                self.set_station_operator(c, Some(identity_id));
+            } else if self.config().operator.licensed() {
+                self.disable_amateur("unlicensed")?;
+            }
+        }
+        Ok(call)
+    }
+
+    /// Put `call` on air as the station's callsign, `person`'s if given. A changed
+    /// callsign keeps amateur mode as it is, on or off, with a declaration for the new one.
+    fn set_station_operator(&self, call: &str, person: Option<&str>) {
+        {
+            let mut cfg = self.inner.cfg.write().expect("lock");
+            let op = &mut cfg.operator;
+            if op.callsign.as_deref() != Some(call) && op.licence_declared_ms.is_some() {
+                op.licence_declared_ms = Some(util::now_ms());
+            }
+            op.callsign = Some(call.to_string());
+            op.person = person.map(Into::into);
+        }
+        tracing::info!(callsign = %call, "station callsign set");
+        self.recompute_envelopes();
+        self.emit(NodeEvent::Config);
     }
 
     /// The label for a message `by` writes here now (see [`crate::message::OriginLabel`]).
@@ -2664,10 +2760,38 @@ impl Node {
         {
             let mut cfg = self.inner.cfg.write().expect("lock");
             cfg.operator.callsign = Some(call.clone());
+            cfg.operator.person = None;
             cfg.operator.licence_declared_ms = Some(util::now_ms());
         }
         tracing::warn!(callsign = %call, "amateur mode enabled on operator self-declaration");
         self.set_profile(&target)
+    }
+
+    /// A signed-in person makes the station theirs: their callsign goes on air. `callsign`
+    /// is saved on their profile if given; otherwise the one already there is used. Where
+    /// amateur mode is already on and no `profile` is asked for, only the operator changes.
+    ///
+    /// # Errors
+    /// No declaration, no or a bad callsign, or an unknown or unlicensed profile.
+    pub fn enable_amateur_as(
+        &self,
+        identity_id: &str,
+        callsign: Option<&str>,
+        declared: bool,
+        profile: Option<&str>,
+    ) -> Result<(), HostError> {
+        let call = match callsign {
+            Some(c) => crate::config::normalise_callsign(c)?,
+            None => self.person_callsign(identity_id).ok_or_else(|| {
+                HostError::Refused("enter your callsign on the My identity page first".into())
+            })?,
+        };
+        if !(declared && profile.is_none() && self.config().operator.licensed()) {
+            self.enable_amateur(&call, declared, profile.unwrap_or("licensed"))?;
+        }
+        self.inner.callsigns.set(identity_id, Some(&call))?;
+        self.set_station_operator(&call, Some(identity_id));
+        Ok(())
     }
 
     /// Leave amateur mode: clear the declaration (the callsign is kept for next time)
@@ -2743,7 +2867,10 @@ impl Node {
     ///   the profiles folder are recorded but need a restart.
     ///
     /// Each change that fails is reported and the rest still apply.
-    pub fn reload_config(&self, new: NodeConfig) -> ReloadReport {
+    pub fn reload_config(&self, mut new: NodeConfig) -> ReloadReport {
+        follow_person(&mut new.operator, &self.inner.callsigns, |p| {
+            self.is_admin(p)
+        });
         let mut r = ReloadReport::default();
         let old = self.config();
         let note = |res: Result<(), HostError>, what: String, r: &mut ReloadReport| match res {

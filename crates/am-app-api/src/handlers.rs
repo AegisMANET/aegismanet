@@ -823,11 +823,13 @@ pub async fn set_frequencies(
 }
 
 pub async fn amateur_info(State(st): State<AppState>, h: HeaderMap) -> R {
-    principal(&st, &h)?;
+    let p = principal(&st, &h)?;
     let op = st.node.config().operator;
     Ok(Json(json!({
         "enabled": op.licensed(),
         "callsign": op.callsign,
+        // The caller is the operator: the station's callsign follows their profile's.
+        "own": p.person.is_some_and(|x| st.node.is_station_operator(&x.identity_id)),
         "declared_ms": op.licence_declared_ms,
         "declaration": am_host::config::LICENCE_DECLARATION,
     })))
@@ -835,33 +837,31 @@ pub async fn amateur_info(State(st): State<AppState>, h: HeaderMap) -> R {
 
 #[derive(Deserialize)]
 pub struct AmateurBody {
-    callsign: String,
+    /// Saved as the caller's own callsign. Absent: the one on their profile is used.
+    #[serde(default)]
+    callsign: Option<String>,
     /// The operator accepts `LICENCE_DECLARATION`.
     declaration: bool,
-    #[serde(default = "licensed")]
-    profile: String,
+    /// Default `licensed`, or no change if amateur mode is on already.
+    #[serde(default)]
+    profile: Option<String>,
 }
 
-fn licensed() -> String {
-    "licensed".into()
-}
-
+/// The caller becomes the station's operator, with their own callsign on air.
 pub async fn enable_amateur(
     State(st): State<AppState>,
     h: HeaderMap,
     Json(b): Json<AmateurBody>,
 ) -> R {
-    let p = admin(&st, &h)?;
-    st.node
-        .enable_amateur(&b.callsign, b.declaration, &b.profile)?;
-    // The person who makes this declaration says they hold the licence, so their own
-    // messages are an amateur's too, unless their profile already names a callsign.
-    if let Some(who) = p.person {
-        if st.node.person_callsign(&who.identity_id).is_none() {
-            st.node
-                .set_person_callsign(&who.identity_id, Some(&b.callsign))?;
-        }
-    }
+    let person = admin(&st, &h)?.person.ok_or_else(|| {
+        am_host::HostError::Refused("only a signed-in person has a callsign".into())
+    })?;
+    st.node.enable_amateur_as(
+        &person.identity_id,
+        b.callsign.as_deref(),
+        b.declaration,
+        b.profile.as_deref(),
+    )?;
     ok()
 }
 
@@ -1300,7 +1300,8 @@ pub struct CallsignBody {
     callsign: Option<String>,
 }
 
-/// The caller declares their own amateur callsign, which labels their messages.
+/// The caller declares their own amateur callsign, which labels their messages and, if
+/// they are the station's operator, goes on air.
 pub async fn person_callsign(
     State(st): State<AppState>,
     h: HeaderMap,

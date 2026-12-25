@@ -1480,3 +1480,109 @@ async fn receive_volume_and_gain() {
     t.node.remove_driver("r").unwrap();
     assert!(t.node.audio().is_empty() && t.node.config().audio.is_empty());
 }
+
+/// One callsign, entered on the person's profile: the station follows its operator's.
+#[tokio::test]
+async fn the_station_uses_its_operators_callsign() {
+    let t = start().await;
+    let p = t.port;
+    let h = format!("127.0.0.1:{p}");
+    let call = |method: &'static str, path: &'static str, token: &str, body: &'static str| {
+        let (h, token) = (h.clone(), token.to_string());
+        async move {
+            let r = req(p, method, path, &h, Some(&token), Some(body)).await;
+            (r.0, json_body(&r.1))
+        }
+    };
+    let me = "/api/v1/persons/me/callsign";
+    let am = "/api/v1/amateur";
+    let on_air = || {
+        let s = t.node.status();
+        (s.callsign.unwrap_or_default(), s.amateur_mode)
+    };
+    let declare = r#"{"declaration":true}"#;
+
+    assert_ne!(
+        call("PUT", am, &t.admin, declare).await.0,
+        200,
+        "no callsign"
+    );
+    call("PUT", me, &t.admin, r#"{"callsign":"N0CALL"}"#).await;
+    assert_ne!(
+        call("PUT", am, &t.admin, r#"{"declaration":false}"#)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(call("PUT", am, &t.admin, declare).await.0, 200);
+    assert_eq!(on_air(), ("N0CALL".into(), true));
+
+    // The operator's change goes on air; another person's does not.
+    call("PUT", me, &t.admin, r#"{"callsign":"ea/n0call"}"#).await;
+    assert_eq!(on_air(), ("EA/N0CALL".into(), true));
+    call("PUT", me, &t.user, r#"{"callsign":"N1CALL"}"#).await;
+    assert_eq!(on_air(), ("EA/N0CALL".into(), true));
+    assert_eq!(call("GET", am, &t.user, "").await.1["own"], false);
+    assert_eq!(call("GET", am, &t.admin, "").await.1["own"], true);
+    assert_eq!(call("PUT", am, &t.user, declare).await.0, 403);
+
+    // Another administrator takes over, without leaving the profile in use.
+    let user = call("GET", "/api/v1/persons/me/identity", &t.user, "")
+        .await
+        .1["identity_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    t.node.set_admin(&user, true).unwrap();
+    t.node.set_profile("unlicensed").unwrap();
+    assert_eq!(call("PUT", am, &t.user, declare).await.0, 200);
+    assert_eq!(on_air(), ("N1CALL".into(), true));
+    assert_eq!(t.node.active_profile().id, "unlicensed");
+    call("PUT", me, &t.admin, r#"{"callsign":"N0CALL"}"#).await;
+    assert_eq!(on_air(), ("N1CALL".into(), true));
+
+    // Without a callsign the station cannot identify itself.
+    call("PUT", me, &t.user, r#"{"callsign":""}"#).await;
+    assert!(!on_air().1);
+    t.node.shutdown();
+}
+
+/// A configuration from before the callsign had one place: nothing changes by itself, and
+/// the operator's next change on their profile reaches the station.
+#[tokio::test]
+async fn an_earlier_configuration_keeps_its_callsign() {
+    let t = start().await;
+    let admin = t
+        .node
+        .people()
+        .into_iter()
+        .find(|x| x.node_admin)
+        .unwrap()
+        .identity_id;
+    t.node
+        .set_person_callsign(&admin, Some("EA/N0CALL"))
+        .unwrap();
+    t.node.enable_amateur("N0CALL", true, "licensed").unwrap();
+    let old = t.node.config();
+    assert!(!toml::to_string(&old).unwrap().contains("person"));
+    t.node.shutdown();
+
+    let n = Node::start(old, Registry::with_builtins(), None)
+        .await
+        .unwrap();
+    assert_eq!(n.status().callsign.as_deref(), Some("N0CALL"));
+    assert!(n.is_station_operator(&admin));
+    n.set_person_callsign(&admin, Some("EA8/N0CALL")).unwrap();
+    assert_eq!(n.status().callsign.as_deref(), Some("EA8/N0CALL"));
+
+    // Restarted from a file saved before the last change, it still follows the profile.
+    let saved = n.config();
+    n.set_person_callsign(&admin, Some("EA/N0CALL/P")).unwrap();
+    n.shutdown();
+    let n = Node::start(saved, Registry::with_builtins(), None)
+        .await
+        .unwrap();
+    assert_eq!(n.status().callsign.as_deref(), Some("EA/N0CALL/P"));
+    assert!(n.status().amateur_mode);
+    n.shutdown();
+}

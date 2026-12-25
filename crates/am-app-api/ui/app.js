@@ -1080,7 +1080,6 @@ const views = {
     // Everyone sees the settings; only an admin can change them.
     const ro = !me.admin;
     const sel = el("select", { "aria-label": "Mode profile" }, p.profiles.map((x) => { const o = el("option", { value: x.id }, x.title); if (x.id === p.active) o.selected = true; return o; }));
-    const call = el("input", { value: am.callsign || "", placeholder: "callsign", size: 10, "aria-label": "Callsign", autocomplete: "off" });
     const decl = el("input", { type: "checkbox" });
     // Buttons apply at once, which would drop staged edits: ask first.
     const actNow = async (method, path, body) => {
@@ -1134,17 +1133,28 @@ const views = {
       self.callsign
         ? el("p", { class: "muted" }, "Your own messages count as an amateur's: your profile has the callsign " + self.callsign + ".")
         : el("p", {}, "Your profile has no callsign, so your own messages count as from someone without a licence. If you hold one, ", pageLink("me", "add your callsign"), "."));
+    // The callsign is entered on My identity and nowhere else. The station sends the one of
+    // its operator: the administrator who turned amateur mode on or took it over since.
+    const useMine = () => [
+      el("p", { class: "muted" }, "By using your callsign you declare: " + am.declaration),
+      el("p", {}, el("button", { class: "act", on: { click: () => amateurAct("PUT", { declaration: true }) } }, "Use my callsign, " + self.callsign))];
+    const stationCall = ro ? []
+      : am.own && self.callsign === am.callsign ? [el("p", {}, "This is your callsign. ", pageLink("me", "Change it on My identity"), ".")]
+      : self.callsign ? [el("p", {}, (am.own ? "The callsign on your profile is now " : "Your own callsign is ") + self.callsign + ". ", pageLink("me", "Change it on My identity"), "."), ...useMine()]
+      : [el("p", {}, "To use your own callsign here, ", pageLink("me", "enter it on My identity"), " first.")];
     const amateur = am.enabled
       ? el("fieldset", {}, el("legend", {}, "Amateur mode"),
-          el("p", {}, "On for " + am.callsign + ", declared " + new Date(am.declared_ms).toLocaleString() + "."),
+          el("p", {}, "On. The callsign on air is ", el("strong", {}, am.callsign), ", declared " + new Date(am.declared_ms).toLocaleString() + "."),
+          ...stationCall,
           ro ? "" : el("button", { class: "act", on: { click: () => amateurAct("DELETE") } }, "Turn amateur mode off"))
       : el("fieldset", {}, el("legend", {}, "Amateur mode"),
           el("p", { class: "muted" }, "Off. Amateur radios can transmit only in amateur mode. Traffic on amateur links is never encrypted and carries the operator's callsign."),
-          ...(ro ? [] : [call, el("p", {}, el("label", {}, decl, " " + am.declaration)),
+          ...(ro ? [] : !self.callsign ? [el("p", {}, "To turn it on, first ", pageLink("me", "enter your callsign on My identity"), ".")]
+            : [el("p", {}, "The callsign on air will be yours, ", el("strong", {}, self.callsign), ". ", pageLink("me", "Change it on My identity"), "."),
+            el("p", {}, el("label", {}, decl, " " + am.declaration)),
             el("button", { class: "act", on: { click: () => {
-              if (!call.value.trim()) { showErr("Enter the operator's callsign."); call.focus(); return; }
               if (!decl.checked) { showErr("Tick the declaration to turn amateur mode on."); return; }
-              amateurAct("PUT", { callsign: call.value.trim(), declaration: true });
+              amateurAct("PUT", { declaration: true });
             } } }, "Turn amateur mode on")]));
     // Declaring an emergency keeps amateur mode: the node moves to the emergency
     // counterpart of its profile (licensed -> licensed-emergency).
@@ -1799,7 +1809,8 @@ const views = {
     await peopleTable(people);
   },
   async me(v) {
-    const id = await api("GET", "/persons/me/identity");
+    const [id, am] = await Promise.all([api("GET", "/persons/me/identity"), api("GET", "/amateur")]);
+    const onAir = am.enabled && am.own;
     const listed = el("input", { type: "checkbox" }); listed.checked = id.listed;
     listed.addEventListener("change", async () => {
       try { await api("PUT", "/persons/me/directory", { listed: listed.checked }); }
@@ -1808,9 +1819,12 @@ const views = {
     });
     const call = el("input", { value: id.callsign || "", size: 12, autocomplete: "off", id: "my-callsign" });
     const saveCall = async () => {
+      if (onAir && !call.value.trim() && !confirm("This node's amateur radio uses your callsign. Without it, amateur mode turns off. Go on?")) return;
       let r; try { r = await api("PUT", "/persons/me/callsign", { callsign: call.value.trim() }); } catch { return; }
-      call.value = r.callsign || "";
-      showOk(r.callsign ? "Saved: your messages from this node are labelled as an amateur's" : "Saved: no callsign");
+      showOk(!r.callsign ? "Saved: no callsign"
+        : onAir ? "Saved: " + r.callsign + " is now on your messages and on air"
+        : "Saved: your messages from this node are labelled as an amateur's");
+      refreshSaved(); show("me", true);
     };
     v.replaceChildren(
       el("h2", {}, "Your address"),
@@ -1823,7 +1837,9 @@ const views = {
         el("p", { class: "muted" }, "Your choice. It goes to the gateways, which share it across the mesh: anyone can then look up your name and see the addresses, full names and fingerprints listed under it. A node off the internet sends it over the mesh when it reaches a gateway. Gateway administrators can also change your listing, for example if you cannot come back.")),
       el("fieldset", {}, el("legend", {}, "Amateur callsign"),
         el("div", { class: "toolbar" }, el("label", { for: "my-callsign" }, "Your callsign"), call, el("button", { class: "act", on: { click: saveCall } }, "Save")),
-        el("p", { class: "muted" }, "Only if you hold an amateur radio licence. By entering it you declare that you do; nobody checks it. Messages you write here are then labelled as an amateur's, so amateur radio links can carry them on any day. Leave it empty if you have no licence. It applies at this node only, so enter it at each node you use.")),
+        el("p", { class: "muted" }, "Only if you hold an amateur radio licence. By entering it you declare that you do; nobody checks it. Messages you write here are then labelled as an amateur's, so amateur radio links can carry them on any day. Leave it empty if you have no licence. It applies at this node only, so enter it at each node you use."),
+        onAir ? el("p", {}, "This node's amateur radio sends ", el("strong", {}, am.callsign), " on air. A change here changes it there too.")
+          : me.admin ? el("p", { class: "muted" }, "To use it on air with this node's amateur radio, go to ", pageLink("policy", "Radio Policy"), ".") : ""),
       id.kept ? downloadForm() : "",
       id.kept ? passwordForm() : "",
       id.kept

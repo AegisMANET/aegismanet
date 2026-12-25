@@ -1,9 +1,8 @@
 //! Station identification for amateur links (issue 75).
 //!
 //! The callsign a link sends on air comes from the operator's declaration
-//! (`[operator] callsign`, amateur mode), never from a driver setting on its own: a
-//! driver may add a link-layer suffix (an AX.25 SSID) or name the callsign itself, but
-//! then its base must be the operator's, or the link does not transmit.
+//! (`[operator] callsign`, amateur mode), never from a driver setting: a driver may only
+//! add a link-layer suffix (an AX.25 SSID).
 //!
 //! Link layers that carry a short callsign in every frame (AX.25: six characters, no
 //! `/`) cannot carry a portable form such as `EA/W1ABC` or `W1ABC/P`. For those, and for
@@ -29,14 +28,6 @@ pub fn home_call(full: &str) -> &str {
         .filter(|p| p.chars().any(|c| c.is_ascii_digit()))
         .max_by_key(|p| p.len())
         .unwrap_or(full)
-}
-
-/// Whether a driver's own callsign setting (`CALL` or `CALL-SSID`) belongs to the
-/// operator's callsign: its base equals the operator's home call.
-#[must_use]
-pub fn matches_operator(driver_call: &str, operator: &str) -> bool {
-    let base = driver_call.split('-').next().unwrap_or_default().trim();
-    base.eq_ignore_ascii_case(home_call(operator))
 }
 
 /// When a link without a full callsign in every frame should identify.
@@ -86,13 +77,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn home_calls_and_matching() {
+    fn home_calls() {
         assert_eq!(home_call("EA/W1ABC"), "W1ABC");
         assert_eq!(home_call("W1ABC/P"), "W1ABC");
         assert_eq!(home_call("EA4XX"), "EA4XX");
-        assert!(matches_operator("w1abc-7", "EA/W1ABC"));
-        assert!(matches_operator("EA4XX", "EA4XX"));
-        assert!(!matches_operator("EA4YY-1", "EA4XX"));
     }
 
     #[test]
