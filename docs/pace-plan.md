@@ -12,10 +12,10 @@ point: your radios, distances and people are different, so change whatever doesn
 > **Where this stands.** AegisMANET is early software: add it beside what your group already
 > uses, and don't rely on it for anyone's safety.
 >
-> <!-- Update this line once two nodes have exchanged messages by radio. -->
-> **Step A below is not proven yet:** no message has crossed between two of our nodes by
-> radio. We are testing that now. See [what has been
-> tested](radios/index.md#what-has-been-tested).
+> <!-- Update this line when more is tested, such as range. -->
+> **Step A below works in a first test:** a short message has crossed from one node to another
+> by radio, and its confirmation came back the same way. Range has not been tested yet. See
+> [what has been tested](radios/index.md#what-has-been-tested).
 
 ## What the node does, and what people do
 

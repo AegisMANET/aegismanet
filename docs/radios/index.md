@@ -23,16 +23,17 @@ Set up in this order:
 
 ## What has been tested
 
-Only sending short packets, in December 2026. The node's own packets went out on the air,
-and three test packets of about 20 characters, sent through Direwolf, were decoded from the
-sound of a second radio.
+In December 2026, two nodes exchanged short messages by radio. Each ran on a Mac, with a
+Digirig Mobile, a handheld radio on 2 m and a Direwolf that the node started. On one of them,
+every other link was switched off. The messages arrived, and the confirmations came back by
+radio. At least one message was sent several times before its confirmation arrived.
 
 Not tested yet:
 
-- receiving a packet through these radios (only the hiss of an empty channel was heard);
-- long packets (the node sends up to 240 bytes in one);
-- messages between two nodes over the radio;
+- messages too long for one packet of 240 bytes, which the node splits;
 - range;
+- more than two nodes on one channel;
+- reconnecting after a radio is restarted: a problem was found there, and is being fixed;
 - the CHIRP file for the UV-5RM Plus, on a real radio.
 
 `am-node` can also use other TNCs that speak the KISS protocol, over TCP or a serial port.
