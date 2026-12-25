@@ -744,15 +744,15 @@ impl Run {
         self.links.insert(node, (id, wtx));
     }
 
-    async fn link_down(&mut self, node: &[u8; 16]) {
+    async fn link_down(&mut self, node: &[u8; 16], reason: &str) {
         if let Some((id, _)) = self.links.remove(node) {
-            self.ctx.sink.down(&id).await;
+            self.ctx.sink.down_because(&id, reason).await;
         }
     }
 
-    async fn drop_discovered(&mut self) {
+    async fn drop_discovered(&mut self, reason: &str) {
         for n in self.table.clear() {
-            self.link_down(&n).await;
+            self.link_down(&n, reason).await;
         }
     }
 
@@ -768,7 +768,7 @@ impl Run {
             _ => None,
         };
         if ident != self.ident {
-            self.drop_discovered().await;
+            self.drop_discovered("our network interface changed").await;
             self.ident = ident;
         }
         self.caps = self.d.caps_for(&w);
@@ -858,7 +858,8 @@ impl Run {
         self.answered
             .retain(|_, t| now.saturating_duration_since(*t) <= ttl);
         for n in self.table.expire(now) {
-            self.link_down(&n).await;
+            self.link_down(&n, "no beacons from the peer on the local network")
+                .await;
         }
         for (n, (_, w)) in &self.links {
             let best = self.table.best(n, now);
@@ -922,7 +923,7 @@ impl Run {
         match self.table.heard(h.node, h.session, from, now) {
             Heard::New => self.link_up(h.node).await,
             Heard::Restarted => {
-                self.link_down(&h.node).await;
+                self.link_down(&h.node, "the peer restarted").await;
                 self.link_up(h.node).await;
             }
             Heard::Known => {}
@@ -1010,7 +1011,7 @@ impl Run {
                 }
             }
         }
-        self.drop_discovered().await;
+        self.drop_discovered("the driver stopped").await;
         for f in &self.fixed {
             self.ctx.sink.down(&f.id).await;
         }

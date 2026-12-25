@@ -1273,7 +1273,11 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
             }
             (false, true) => {
                 if let Some(id) = st.links.remove(key) {
-                    ctx.sink.down(&id).await;
+                    let reason = st.bb.lost_because(key).map_or_else(
+                        || "the internet connection was lost".to_string(),
+                        |why| format!("the internet connection was lost: {why}"),
+                    );
+                    ctx.sink.down_because(&id, reason).await;
                 }
             }
             _ => {}

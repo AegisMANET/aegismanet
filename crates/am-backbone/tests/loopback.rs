@@ -136,3 +136,26 @@ fn reach_byte_from_a_check() {
     let r = reach(&[v6, v4], &[], &[], false);
     assert_eq!(r.rank(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_connection_says_why_once() {
+    let a = Backbone::start(cfg(9)).await.unwrap();
+    let b = Backbone::start(cfg(10)).await.unwrap();
+    a.send(&b.key(), &direct(&b), &Frame::Bundle(b"hello".to_vec()))
+        .await
+        .unwrap();
+    recv(&b).await;
+    assert_eq!(a.lost_because(&b.key()), None);
+    b.close().await;
+    for _ in 0..100 {
+        if !a.connected(&b.key()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!a.connected(&b.key()));
+    let why = a.lost_because(&b.key()).expect("a reason");
+    assert!(why.contains("closed"), "{why}");
+    assert_eq!(a.lost_because(&b.key()), None);
+    a.close().await;
+}

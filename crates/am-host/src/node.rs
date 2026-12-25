@@ -1980,7 +1980,7 @@ impl Node {
                 });
                 self.run_forwarder(ForwarderInput::LinkUp(&id));
             }
-            LinkEvent::Down { id } => {
+            LinkEvent::Down { id, reason } => {
                 let gone = self.inner.links.write().expect("lock").remove(&id);
                 if let Some(l) = gone {
                     l.stop.cancel();
@@ -1991,7 +1991,10 @@ impl Node {
                         .expect("lock")
                         .insert(id.clone(), m);
                     self.emit(NodeEvent::LinkDown { id: id.clone() });
-                    self.run_forwarder(ForwarderInput::LinkDown(&id));
+                    self.run_forwarder(ForwarderInput::LinkDown {
+                        link: &id,
+                        reason: &reason,
+                    });
                 }
             }
             LinkEvent::Frame { id, data, meta } => {
@@ -3149,7 +3152,10 @@ impl Node {
         };
         for id in gone {
             self.emit(NodeEvent::LinkDown { id: id.clone() });
-            self.run_forwarder(ForwarderInput::LinkDown(&id));
+            self.run_forwarder(ForwarderInput::LinkDown {
+                link: &id,
+                reason: "its driver was stopped or restarted here",
+            });
         }
         Some(inst)
     }
