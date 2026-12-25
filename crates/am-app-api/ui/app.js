@@ -619,6 +619,11 @@ function peerSection(d) {
 const TNC_TYPES = [["manual", "Manual: I start it myself"], ["direwolf", "Direwolf: the node starts it"], ["graywolf", "Graywolf: the node starts it"], ["hardware", "Hardware TNC"]];
 const DEFAULT_KISS = "127.0.0.1:8001";
 const runsTnc = (cfg) => ["direwolf", "graywolf"].includes(cfg.tnc?.type);
+const pttHelp = () => helpTip("What is push-to-talk?",
+  "Push-to-talk is the signal that switches the radio from receive to transmit. The computer gives it on one line, RTS or DTR, of a serial port, usually one inside the USB cable or adapter between the computer and the radio.",
+  "To find the right port, unplug the adapter and reload this page: the port that is gone from the list is the one. Plug it in again and reload before you choose it.",
+  "Choose RTS, unless the adapter's manual says DTR. Some sound cards have a pin of their own for this instead (CM108).",
+  "With None, the computer does not switch the radio to transmit. That is a safe way to try receiving first, as long as VOX is off on the radio.");
 async function tncSection(d) {
   const radios = d.instances.filter((i) => i.kind === "kiss" && i.config.profile === "amateur-tnc");
   if (!radios.length) return { section: "", dirty: () => false, changed: () => [], check: () => {}, apply: async () => {} };
@@ -627,6 +632,18 @@ async function tncSection(d) {
     ...radios.map((i) => api("GET", "/drivers/" + encodeURIComponent(i.name) + "/tnc").then((x) => x.programs).catch(() => []))]);
   const ports = found.filter((x) => x.port);
   const pttKey = (p) => (p ? JSON.stringify([p.line, p.port || ""]) : "");
+  // The push-to-talk choices: the usual ones first, the rest under "Other". The Digirig's
+  // USB chip is Silicon Labs' CP2102. Other devices have it too, so it is only a likely sign.
+  const pttChoices = (chosen) => {
+    const line = (l) => (o) => [pttKey({ line: l, port: o.port }), l.toUpperCase() + " of " + o.label + ", " + o.port];
+    const usb = ports.filter((o) => / USB [0-9a-f]{4}:/.test(o.detail)), digirig = usb.filter((o) => o.detail.endsWith(" USB 10c4:ea60"));
+    const maybe = digirig.length === 1 ? "Likely a Digirig: " : "Could be a Digirig: ";
+    const usual = [...digirig.map(line("rts")).map(([k, t]) => [k, maybe + t]), ...usb.filter((o) => !digirig.includes(o)).map(line("rts"))];
+    const other = [...ports.filter((o) => !usb.includes(o)).map(line("rts")), ...ports.map(line("dtr")), [pttKey({ line: "cm108" }), "The sound card's own pin (CM108)"]];
+    const gone = chosen && ![...usual, ...other].some(([k]) => k === chosen) ? JSON.parse(chosen) : null;
+    return [["", "None: receive only, or the radio keys itself (VOX)"], ...(gone ? [[chosen, gone[0].toUpperCase() + " of " + gone[1] + " (not connected)"]] : []),
+      ...(usual.length ? [["USB adapters", usual]] : []), ["Other", other]];
+  };
   const drafts = radios.map((i, n) => {
     const c = i.config, link = c.link || {}, t = c.tnc || {};
     const x = { name: i.name, enabled: i.enabled, config: c, programs: new Map(programs[n].map((p) => [p.id, p])),
@@ -665,7 +682,10 @@ async function tncSection(d) {
     return cfg;
   };
   const pick = (what, value, options, set) => {
-    const s = el("select", { "aria-label": what }, options.map(([k, t]) => { const o = el("option", { value: k }, t); if (k === value) o.selected = true; return o; }));
+    const s = el("select", { "aria-label": what }, options.map(function option([k, t]) {
+      if (Array.isArray(t)) return el("optgroup", { label: k }, t.map(option));
+      const o = el("option", { value: k }, t); if (k === value) o.selected = true; return o;
+    }));
     s.addEventListener("change", () => { set(s.value); updateBar(); });
     return s;
   };
@@ -690,9 +710,7 @@ async function tncSection(d) {
           (v) => { x.card = v; x.cardName = inputs.find((i) => i.id === v)?.name || x.cardName; }),
         "The one the radio is connected to. The receive volume on the Frequencies page uses the same choice." + (x.type === "graywolf" ? " Choose the same card in Graywolf." : ""));
         if (x.type === "direwolf") {
-          const lines = [["", "None: receive only, or the radio keys itself (VOX)"], ...["rts", "dtr"].flatMap((l) => ports.map((o) => [pttKey({ line: l, port: o.port }), l.toUpperCase() + " of " + o.label + ", " + o.port])), [pttKey({ line: "cm108" }), "The sound card's own pin (CM108)"]];
-          if (!lines.some(([k]) => k === x.ptt)) { const [l, port] = JSON.parse(x.ptt); lines.splice(1, 0, [x.ptt, l.toUpperCase() + " of " + port + " (not connected)"]); }
-          row("Push-to-talk", pick("Push-to-talk" + of, x.ptt, lines, (v) => { x.ptt = v; }), "What puts the radio in transmit. Most interface cables, the Digirig included, use RTS.");
+          row(el("span", {}, "Push-to-talk ", pttHelp()), pick("Push-to-talk" + of, x.ptt, pttChoices(x.ptt), (v) => { x.ptt = v; }), "What puts the radio in transmit. Most interface cables, the Digirig included, use RTS.");
         }
         if (x.type === "graywolf") address("Where Graywolf accepts KISS connections once you have set that up.");
         const reset = el("button", { class: "act", type: "button", on: { click: () => { x.commands[x.type] = p.command; draw(); updateBar(); } } }, "Default");
