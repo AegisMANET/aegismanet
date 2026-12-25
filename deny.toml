@@ -28,6 +28,11 @@ ignore = [
     # netwatch, for interface timestamps. Approved with iroh, 2026-12-16; drop when
     # netwatch moves off it.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained only; via iroh/netwatch" },
+    # curve25519-dalek 4.1.3 can compute wrong results in its AVX-512 code, which it
+    # compiles only on nightly Rust; we build on stable. It reaches us only through
+    # frost-ed25519 (am-cli), whose newest release (3.0.0) requires exactly 4.1.3; drop
+    # when frost-ed25519 moves off it.
+    { id = "RUSTSEC-2026-0620", reason = "nightly-only code; via frost-ed25519" },
 ]
 
 [licenses]
