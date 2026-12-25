@@ -633,3 +633,18 @@ async fn drivers_stopped_waits_for_cleanup() {
         .expect("drivers finish");
     assert_eq!(done.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
+
+/// A driver that is restarted says goodbye late, about a link that is up again by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_driver_keeps_its_new_link() {
+    let n = node("restart").await;
+    wait_links(&n, 1).await;
+    for i in 0..200 {
+        for _ in 0..3 {
+            n.replace_driver("air", sim("air", "restart", "")).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        wait_links(&n, 1).await;
+        assert_eq!(n.links().len(), 1, "after restart {i}");
+    }
+}

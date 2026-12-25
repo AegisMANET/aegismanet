@@ -15,7 +15,7 @@ use am_host::{Node, Registry};
 /// interrupted. With `--port`, serves TCP instead. With `--fail`, gives up like Direwolf
 /// does without its sound card.
 const FAKE: &str = r#"#!/usr/bin/env python3
-import os, pty, signal, socket, sys, tty
+import os, pty, signal, socket, sys, time, tty
 def say(s): print(s, flush=True)
 def stop(*_):
     say("QRT"); open("stopped", "a").write("x"); sys.exit(0)
@@ -30,6 +30,7 @@ if "--port" in sys.argv:
         d = c.recv(4096)
         if not d: break
         c.sendall(d)
+    while True: time.sleep(0.01)
 else:
     m, t = pty.openpty(); tty.setraw(t)
     say("Virtual KISS TNC is available on " + os.ttyname(t))
@@ -274,5 +275,5 @@ async fn graywolf_is_reached_over_tcp_unless_the_port_is_taken() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("not stopped");
+    panic!("stopped {} times: {:?}", r.stops(), r.node.program_output());
 }

@@ -191,6 +191,8 @@ pub enum LinkEvent {
         /// The driver reports each frame's fate with [`LinkEvent::TxDone`], so that
         /// logs and counters show what went on air, not what was handed over.
         confirms: bool,
+        /// The run of the driver instance that made it.
+        run: u64,
     },
     /// A program the driver runs (a software TNC) printed a line.
     Output {
@@ -207,6 +209,8 @@ pub enum LinkEvent {
         id: LinkId,
         /// Why, in words for the operator's log.
         reason: String,
+        /// The run of the driver instance that made it.
+        run: u64,
     },
     /// A frame arrived.
     Frame {
@@ -257,14 +261,21 @@ pub enum LinkEvent {
 #[derive(Debug, Clone)]
 pub struct LinkSink {
     instance: String,
+    /// Which run of the instance this is. Later runs have higher numbers.
+    run: u64,
     tx: mpsc::Sender<LinkEvent>,
 }
 
 impl LinkSink {
     /// A sink for one driver instance.
     #[must_use]
-    pub const fn new(instance: String, tx: mpsc::Sender<LinkEvent>) -> Self {
-        Self { instance, tx }
+    pub fn new(instance: String, tx: mpsc::Sender<LinkEvent>) -> Self {
+        static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self {
+            instance,
+            run: RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            tx,
+        }
     }
 
     /// The driver instance name.
@@ -324,6 +335,7 @@ impl LinkSink {
                 tx,
                 control,
                 confirms,
+                run: self.run,
             })
             .await;
         id
@@ -352,6 +364,7 @@ impl LinkSink {
             .send(LinkEvent::Down {
                 id: id.clone(),
                 reason: reason.into(),
+                run: self.run,
             })
             .await;
     }

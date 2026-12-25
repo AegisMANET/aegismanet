@@ -194,6 +194,8 @@ struct LinkEntry {
     /// Units handed to a confirming driver whose frames' fates are not all known yet
     /// (issue 71). `None` for drivers that do not confirm.
     unconfirmed: Option<Arc<Mutex<std::collections::VecDeque<Unconfirmed>>>>,
+    /// The run of the driver instance that the link belongs to.
+    run: u64,
 }
 
 /// A unit handed to a confirming driver, frame by frame.
@@ -1948,6 +1950,12 @@ impl Node {
         }
     }
 
+    /// The driver run that a link belongs to, if it is up.
+    fn link_run(&self, id: &LinkId) -> Option<u64> {
+        let links = self.inner.links.read().expect("lock");
+        links.get(id).map(|l| l.run)
+    }
+
     fn on_link_event(&self, ev: LinkEvent) {
         match ev {
             LinkEvent::Up {
@@ -1956,7 +1964,12 @@ impl Node {
                 tx,
                 control,
                 confirms,
+                run,
             } => {
+                // A driver that was restarted while it was starting can be late with this.
+                if self.link_run(&id).is_some_and(|now| now > run) {
+                    return;
+                }
                 let envelope = self.envelope_for(&id, &caps);
                 if !envelope.reasons.is_empty() {
                     tracing::info!(link = %id, reasons = ?envelope.reasons, "link restricted");
@@ -1997,6 +2010,7 @@ impl Node {
                         tunable,
                         stop,
                         unconfirmed,
+                        run,
                     },
                 );
                 if let Some(old) = old {
@@ -2007,7 +2021,11 @@ impl Node {
                 });
                 self.run_forwarder(ForwarderInput::LinkUp(&id));
             }
-            LinkEvent::Down { id, reason } => {
+            LinkEvent::Down { id, reason, run } => {
+                // From the run before a restart, about a link that is up again by now.
+                if self.link_run(&id).is_some_and(|now| now != run) {
+                    return;
+                }
                 let gone = self.inner.links.write().expect("lock").remove(&id);
                 if let Some(l) = gone {
                     l.stop.cancel();
@@ -3200,10 +3218,9 @@ impl Node {
 
     fn stop_driver(&self, name: &str) -> Option<DriverInstance> {
         let inst = self.inner.drivers.lock().expect("lock").remove(name)?;
-        if let Some(c) = &inst.cancel {
-            c.cancel();
-        }
-        // Drop the instance's links now rather than waiting for its Down events.
+        // Drop the instance's links now rather than waiting for its Down events, and
+        // before it is told to stop: a Down event that came first would give the driver's
+        // reason in place of this one.
         let prefix = format!("{name}/");
         let gone: Vec<_> = {
             let mut links = self.inner.links.write().expect("lock");
@@ -3217,6 +3234,9 @@ impl Node {
             }
             ids
         };
+        if let Some(c) = &inst.cancel {
+            c.cancel();
+        }
         for id in gone {
             self.emit(NodeEvent::LinkDown { id: id.clone() });
             self.run_forwarder(ForwarderInput::LinkDown {
