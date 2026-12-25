@@ -64,7 +64,12 @@ pub enum ForwarderInput<'a> {
     /// A link came up.
     LinkUp(&'a LinkId),
     /// A link went down.
-    LinkDown(&'a LinkId),
+    LinkDown {
+        /// Link.
+        link: &'a LinkId,
+        /// Why, in words for the operator's log.
+        reason: &'a str,
+    },
     /// Periodic tick (about once a second).
     Tick,
     /// The mode profile changed (also after the policy changed).

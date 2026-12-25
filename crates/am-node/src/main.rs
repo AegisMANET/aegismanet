@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+mod logs;
+
 use std::path::PathBuf;
 
 use am_host::config::{default_state_dir, NodeConfig};
@@ -80,11 +82,7 @@ fn load(path: &std::path::Path) -> Result<NodeConfig, String> {
 const LEFTOVERS: std::time::Duration = std::time::Duration::from_millis(500);
 
 fn main() -> std::process::ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    logs::init();
     let cli = Cli::parse();
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(r) => r,

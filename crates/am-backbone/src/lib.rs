@@ -261,6 +261,12 @@ pub struct Inbound {
     pub frame: Frame,
 }
 
+/// Why connections ended, by key, until asked.
+type Lost = Arc<Mutex<HashMap<Key, String>>>;
+
+/// Reasons kept at most; anyone may connect, and not every reason is asked for.
+const LOST_MAX: usize = 256;
+
 type Waiters = Arc<Mutex<HashMap<[u8; 16], oneshot::Sender<()>>>>;
 
 /// One gateway's backbone transport.
@@ -269,6 +275,7 @@ pub struct Backbone {
     ep: iroh::Endpoint,
     secret: [u8; 32],
     conns: Arc<Mutex<HashMap<Key, Connection>>>,
+    lost: Lost,
     waiters: Waiters,
     inbox: tokio::sync::Mutex<mpsc::Receiver<Inbound>>,
     tx: Arc<mpsc::Sender<Inbound>>,
@@ -352,17 +359,20 @@ impl Backbone {
         let (tx, rx) = mpsc::channel(256);
         let tx = Arc::new(tx);
         let conns: Arc<Mutex<HashMap<Key, Connection>>> = Arc::default();
+        let lost: Lost = Arc::default();
         let waiters: Waiters = Arc::default();
         let task = tokio::spawn(accept_loop(
             ep.clone(),
             tx.clone(),
             conns.clone(),
+            lost.clone(),
             waiters.clone(),
         ));
         Ok(Self {
             ep,
             secret: cfg.secret,
             conns,
+            lost,
             waiters,
             inbox: tokio::sync::Mutex::new(rx),
             tx,
@@ -436,7 +446,12 @@ impl Backbone {
             .map_err(|_| Error::Timeout)?
             .map_err(|e| Error::Connect(e.to_string()))?;
         self.conns.lock().expect("lock").insert(*key, c.clone());
-        tokio::spawn(read_frames(c.clone(), self.tx.clone(), self.conns.clone()));
+        tokio::spawn(read_frames(
+            c.clone(),
+            self.tx.clone(),
+            self.conns.clone(),
+            self.lost.clone(),
+        ));
         Ok(c)
     }
 
@@ -444,12 +459,19 @@ impl Backbone {
         let mut m = self.conns.lock().expect("lock");
         match m.get(key) {
             Some(c) if c.close_reason().is_none() => Some(c.clone()),
-            Some(_) => {
+            Some(c) => {
+                note_lost(&self.lost, *key, c);
                 m.remove(key);
                 None
             }
             None => None,
         }
+    }
+
+    /// Why the last connection to `key` ended, if it ended since this was last asked.
+    #[must_use]
+    pub fn lost_because(&self, key: &Key) -> Option<String> {
+        self.lost.lock().expect("lock").remove(key)
     }
 
     /// Whether a live connection to `key` exists.
@@ -615,10 +637,11 @@ async fn accept_loop(
     ep: iroh::Endpoint,
     tx: Arc<mpsc::Sender<Inbound>>,
     conns: Arc<Mutex<HashMap<Key, Connection>>>,
+    lost: Lost,
     waiters: Waiters,
 ) {
     while let Some(incoming) = ep.accept().await {
-        let (tx, conns, waiters) = (tx.clone(), conns.clone(), waiters.clone());
+        let (tx, conns, lost, waiters) = (tx.clone(), conns.clone(), lost.clone(), waiters.clone());
         tokio::spawn(async move {
             let Ok(c) = incoming.await else {
                 return;
@@ -642,8 +665,19 @@ async fn accept_loop(
             }
             let key = *c.remote_id().as_bytes();
             conns.lock().expect("lock").insert(key, c.clone());
-            read_frames(c, tx, conns).await;
+            read_frames(c, tx, conns, lost).await;
         });
+    }
+}
+
+/// Note why `c` ended, for [`Backbone::lost_because`].
+fn note_lost(lost: &Lost, key: Key, c: &Connection) {
+    if let Some(why) = c.close_reason() {
+        let mut m = lost.lock().expect("lock");
+        if m.len() >= LOST_MAX {
+            m.clear();
+        }
+        m.insert(key, why.to_string());
     }
 }
 
@@ -652,6 +686,7 @@ async fn read_frames(
     c: Connection,
     tx: Arc<mpsc::Sender<Inbound>>,
     conns: Arc<Mutex<HashMap<Key, Connection>>>,
+    lost: Lost,
 ) {
     let key = *c.remote_id().as_bytes();
     while let Ok(mut r) = c.accept_uni().await {
@@ -674,6 +709,7 @@ async fn read_frames(
     }
     let mut m = conns.lock().expect("lock");
     if m.get(&key).is_some_and(|x| x.stable_id() == c.stable_id()) {
+        note_lost(&lost, key, &c);
         m.remove(&key);
     }
 }

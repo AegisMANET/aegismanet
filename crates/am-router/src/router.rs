@@ -609,6 +609,8 @@ struct HeardGateway {
 struct Contact {
     link: LinkId,
     opened_ms: u64,
+    /// "contact open" was logged, so its end is too.
+    logged_open: bool,
     hello_sent_ms: u64,
     hello_rcvd_ms: Option<u64>,
     peer_session: Option<u32>,
@@ -1026,6 +1028,11 @@ const fn carrier_name(c: CarrierClass) -> &'static str {
     }
 }
 
+/// The driver instance a link belongs to (see [`am_host::LinkSink`]).
+fn instance(link: &LinkId) -> &str {
+    link.split_once('/').map_or(link, |(i, _)| i)
+}
+
 /// Lower is better when choosing which link to a peer sends.
 const fn rank(i: InterfaceKind) -> u8 {
     match i {
@@ -1417,7 +1424,14 @@ impl Router {
 
     // ---- links and contacts ------------------------------------------------------
 
-    fn sync(&mut self, ctx: &ForwarderCtx<'_>, now: u64, out: &mut Vec<Action>) {
+    /// `down` is the link this input reports down, and why.
+    fn sync(
+        &mut self,
+        ctx: &ForwarderCtx<'_>,
+        down: Option<(&LinkId, &str)>,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
         let reg = RegProfile {
             amateur_licensed: ctx.profile.requires_licence,
             bridge: false,
@@ -1473,7 +1487,12 @@ impl Router {
             .cloned()
             .collect();
         for id in gone {
-            self.link_down(&id, now, out);
+            // The runtime drops a stopped driver's links together, then reports them one
+            // by one: the reason holds for all of them.
+            let why = down
+                .filter(|(l, _)| **l == id || instance(l) == instance(&id))
+                .map_or("the link went down", |(_, why)| why);
+            self.link_down(&id, why, now, out);
         }
     }
 
@@ -1954,6 +1973,7 @@ impl Router {
         let c = self.contacts.entry(key).or_insert_with(|| Contact {
             link: link.clone(),
             opened_ms: now,
+            logged_open: false,
             hello_sent_ms: 0,
             hello_rcvd_ms: None,
             peer_session: None,
@@ -2113,10 +2133,19 @@ impl Router {
         }
     }
 
-    fn close_contact(&mut self, key: (NodeId, CarrierClass), now: u64) {
-        if self.contacts.remove(&key).is_some() {
-            self.engine.contact_down(key.0, key.1, ts(now));
-            tracing::info!(peer = %hex(key.0), carrier = carrier_name(key.1), "contact closed");
+    /// Close the contact and log why. One whose hellos were never answered was not
+    /// logged as open, so its end is no news either.
+    fn close_contact(&mut self, key: (NodeId, CarrierClass), reason: &str, now: u64) {
+        let Some(c) = self.contacts.remove(&key) else {
+            return;
+        };
+        self.engine.contact_down(key.0, key.1, ts(now));
+        let (peer, carrier) = (hex(key.0), carrier_name(key.1));
+        let last_heard_s = now.saturating_sub(c.last_heard_ms) / 1000;
+        if c.logged_open {
+            tracing::info!(%peer, link = %c.link, carrier, reason, last_heard_s, "contact closed");
+        } else {
+            tracing::debug!(%peer, link = %c.link, carrier, reason, "gave up on a contact that never opened");
         }
     }
 
@@ -2158,6 +2187,7 @@ impl Router {
             Contact {
                 link: link.clone(),
                 opened_ms: now,
+                logged_open: true,
                 hello_sent_ms: now,
                 hello_rcvd_ms: Some(now),
                 peer_session: None,
@@ -2214,7 +2244,7 @@ impl Router {
         self.send(&link, key.0 .0, Body::Hello(wh), None, out);
     }
 
-    fn link_down(&mut self, link: &LinkId, now: u64, out: &mut Vec<Action>) {
+    fn link_down(&mut self, link: &LinkId, reason: &str, now: u64, out: &mut Vec<Action>) {
         let Some(info) = self.links.remove(link) else {
             return;
         };
@@ -2227,7 +2257,7 @@ impl Router {
         for key in affected {
             if self.contacts.get(&key).is_some_and(|c| c.kept) {
                 // A leaf's next frame on another link opens a new one.
-                self.close_contact(key, now);
+                self.close_contact(key, reason, now);
                 continue;
             }
             // Move to another link that reaches the same peer on the same carrier.
@@ -2237,7 +2267,7 @@ impl Router {
                 .filter(|(_, l)| l.carrier == info.carrier && l.peers.contains_key(&key.0))
                 .min_by_key(|(_, l)| rank(l.interface))
                 .map(|(id, _)| id.clone());
-            self.close_contact(key, now);
+            self.close_contact(key, reason, now);
             if let Some(alt) = alt {
                 self.open_contact(key.0, key.1, &alt, now, out);
             }
@@ -2845,6 +2875,7 @@ impl Router {
             c.peer_leaf = wh.leaf;
             c.peer_channels = wh.channels.len();
             if first {
+                c.logged_open = true;
                 tracing::info!(peer = %hex(peer), link = %c.link, carrier = carrier_name(carrier), "contact open");
             }
         }
@@ -3440,11 +3471,11 @@ impl Router {
             if c.kept {
                 // Lasts as long as its link; link_down closes it.
                 if !self.links.contains_key(&c.link) {
-                    self.close_contact(key, now);
+                    self.close_contact(key, "the link went down", now);
                     continue;
                 }
             } else if now.saturating_sub(c.last_heard_ms) > silent_here {
-                self.close_contact(key, now);
+                self.close_contact(key, "nothing heard from the peer for too long", now);
                 continue;
             }
             if c.flight.as_ref().is_some_and(|f| {
@@ -4444,14 +4475,21 @@ impl Forwarder for Router {
         let now = ctx.now_ms;
         self.now_ms = now;
         let mut out = Vec::new();
-        self.sync(ctx, now, &mut out);
+        let down = match &input {
+            ForwarderInput::LinkDown { link, reason } => Some((*link, *reason)),
+            _ => None,
+        };
+        // Takes down the links that are gone, usually before the input below does.
+        self.sync(ctx, down, now, &mut out);
         match input {
             ForwarderInput::Submitted(rec) => out.extend(self.submit(ctx, rec, now)),
             ForwarderInput::Frame { link, data, meta } => {
                 self.frame(link, data, meta, now, &mut out);
             }
             ForwarderInput::LinkUp(link) => self.ident(link, now, &mut out),
-            ForwarderInput::LinkDown(link) => self.link_down(link, now, &mut out),
+            ForwarderInput::LinkDown { link, reason } => {
+                self.link_down(link, reason, now, &mut out);
+            }
             ForwarderInput::Tick => self.tick(now, &mut out),
             ForwarderInput::Refused { link, .. } => self.refused(link, now),
             ForwarderInput::Sent {

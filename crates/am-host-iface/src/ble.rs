@@ -467,7 +467,7 @@ async fn run_peripheral(
                 }
                 LeafAction::Down { central } => {
                     if let Some(id) = links.remove(&central) {
-                        ctx.sink.down(&id).await;
+                        ctx.sink.down_because(&id, "the phone disconnected").await;
                     }
                 }
                 LeafAction::Frame { central, bundle } => {

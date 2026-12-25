@@ -25,3 +25,4 @@ tracing = { workspace = true }
 am-transport-kiss = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 ed25519-dalek = { workspace = true }
+tracing-subscriber = { workspace = true }

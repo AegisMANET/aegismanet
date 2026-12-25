@@ -195,6 +195,8 @@ pub enum LinkEvent {
     Down {
         /// Link id.
         id: LinkId,
+        /// Why, in words for the operator's log.
+        reason: String,
     },
     /// A frame arrived.
     Frame {
@@ -328,9 +330,20 @@ impl LinkSink {
             .await;
     }
 
-    /// Report a link down.
+    /// Report a link down because its driver stopped using it.
     pub async fn down(&self, id: &LinkId) {
-        let _ = self.tx.send(LinkEvent::Down { id: id.clone() }).await;
+        self.down_because(id, "the driver closed the link").await;
+    }
+
+    /// Report a link down, with the reason in words for the operator's log.
+    pub async fn down_because(&self, id: &LinkId, reason: impl Into<String>) {
+        let _ = self
+            .tx
+            .send(LinkEvent::Down {
+                id: id.clone(),
+                reason: reason.into(),
+            })
+            .await;
     }
 
     /// Report a received frame.
