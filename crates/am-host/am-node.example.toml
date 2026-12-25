@@ -133,3 +133,10 @@ profile = "amateur-tnc"
 # allowed = [{ low_hz = 144794000, high_hz = 144990000 }]   # instead of the Frequencies page, for this radio
 # allowed_unattended = [{ low_hz = 144900000, high_hz = 144962500 }]
 # slots_hz = [144812500, 144825000]   # working slots; frequency_hz becomes the calling channel
+
+# The sound input a radio is on, by driver name, to show its receive volume. Choose it on
+# the Frequencies page, which fills this in.
+# [audio.tnc]
+# input = "alsa:CARD=Device,DEV=0"
+# name = "USB Audio Device"
+# auto_gain = false             # let the node adjust the input's gain, slowly

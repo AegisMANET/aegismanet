@@ -341,6 +341,35 @@ Drivers for attached radios exist and are off by default. Before you connect a
 transmitter, read [Radio licensing](design/radio-licensing.md). You are responsible for
 operating legally where you are.
 
+### Set the receive volume
+
+A radio connected through a sound interface needs its volume set by hand each time it is
+turned on. On **Radio**, **Frequencies**, choose the **Sound input** the radio is connected
+to, then turn the radio's volume until the marker is in the green range. With the squelch
+open, the hiss of an empty channel is enough to set it by. The numbers are those of
+Direwolf's `audio level`, and 30 to 70 is the range to aim for. The node only measures the
+volume: it does not keep or send the sound.
+
+**Input gain** is the computer's own setting for that input, and the modem program hears
+the change too. **Adjust the gain automatically** changes it a little at a time, every few
+seconds, while something is heard. It makes up for a volume knob that is somewhat off, not
+for a radio that overloads the input at the lowest gain.
+
+- **Mac:** allow the microphone when macOS asks. macOS counts every sound input as one.
+- **Windows:** the volume is shown, but the gain can only be set in the Windows sound
+  settings.
+- **Linux:** needs the package `alsa-utils`. A sound card opened in the usual way serves one
+  program at a time, so have Direwolf share its input. In `direwolf.conf`, with your card's
+  name from `arecord -l` in place of `Device`:
+
+  ```
+  ADEVICE dsnoop:CARD=Device,DEV=0 plughw:CARD=Device,DEV=0
+  ARATE 48000
+  ```
+
+  Run Direwolf and the node as the same user. This has not been tried with a radio on Linux
+  yet.
+
 ## Run a relay on a server
 
 The Docker image is also meant for a relay on the internet, which connects groups of nodes

@@ -241,6 +241,8 @@ struct Inner {
     /// Link conditions raised to the operator and not yet cleared (issue 72).
     raised: Mutex<std::collections::BTreeSet<(LinkId, &'static str)>>,
     drivers: Mutex<BTreeMap<String, DriverInstance>>,
+    /// Receive volume meters, by driver instance name.
+    audio: Mutex<BTreeMap<String, crate::audio::Monitor>>,
     link_tx: mpsc::Sender<LinkEvent>,
     bus: broadcast::Sender<NodeEvent>,
     cancel: CancellationToken,
@@ -496,6 +498,7 @@ impl Node {
                 radio: Mutex::new(radio),
                 raised: Mutex::new(std::collections::BTreeSet::new()),
                 drivers: Mutex::new(BTreeMap::new()),
+                audio: Mutex::new(BTreeMap::new()),
                 link_tx,
                 bus,
                 cancel: CancellationToken::new(),
@@ -506,6 +509,7 @@ impl Node {
         for d in drivers {
             node.install_driver(d);
         }
+        node.sync_audio();
         tracing::info!(node_id = %node.inner.node_id, "node started");
         Ok(node)
     }
@@ -2860,6 +2864,11 @@ impl Node {
                 Some(_) => {}
             }
         }
+        if old.audio != new.audio {
+            self.inner.cfg.write().expect("lock").audio = new.audio.clone();
+            self.sync_audio();
+            r.applied.push("[audio]".into());
+        }
         self.emit(NodeEvent::Config);
         r
     }
@@ -3051,6 +3060,7 @@ impl Node {
         }
         self.install_driver(cfg);
         self.sync_driver_config();
+        self.sync_audio();
         self.emit(NodeEvent::Config);
         Ok(())
     }
@@ -3078,8 +3088,120 @@ impl Node {
         self.stop_driver(name)
             .ok_or_else(|| HostError::NotFound(format!("driver '{name}'")))?;
         self.sync_driver_config();
+        self.inner.cfg.write().expect("lock").audio.remove(name);
+        self.sync_audio();
         self.emit(NodeEvent::Config);
         Ok(())
+    }
+
+    // ---- receive volume --------------------------------------------------------------
+
+    /// Make the running volume meters match the configuration.
+    fn sync_audio(&self) {
+        let Some(inputs) = self.inner.registry.sound_inputs() else {
+            return;
+        };
+        let mut want = self.inner.cfg.read().expect("lock").audio.clone();
+        {
+            let drivers = self.inner.drivers.lock().expect("lock");
+            want.retain(|name, _| drivers.contains_key(name));
+        }
+        let mut have = self.inner.audio.lock().expect("lock");
+        have.retain(|name, _| want.contains_key(name));
+        for (name, cfg) in want {
+            if let Some(m) = have.get_mut(&name) {
+                if (&m.config().input, &m.config().name) == (&cfg.input, &cfg.name) {
+                    m.set_auto_gain(cfg.auto_gain);
+                    continue;
+                }
+            }
+            let m = crate::audio::Monitor::start(
+                &name,
+                cfg,
+                inputs.clone(),
+                self.inner.cancel.child_token(),
+            );
+            have.insert(name, m);
+        }
+    }
+
+    /// The computer's sound inputs; `None` if this build cannot use them. Blocking.
+    ///
+    /// # Errors
+    /// They cannot be listed.
+    pub fn sound_inputs(&self) -> Result<Option<Vec<crate::audio::SoundInput>>, HostError> {
+        self.inner
+            .registry
+            .sound_inputs()
+            .map(|s| s.list().map_err(HostError::Unsupported))
+            .transpose()
+    }
+
+    /// The receive volume of each radio with a sound input, by driver instance name.
+    #[must_use]
+    pub fn audio(&self) -> BTreeMap<String, crate::audio::AudioView> {
+        self.inner
+            .audio
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|(name, m)| (name.clone(), m.view()))
+            .collect()
+    }
+
+    /// Choose the sound input a radio is on, or none. The radio's link is not restarted.
+    ///
+    /// # Errors
+    /// No such driver, or this build has no access to sound inputs.
+    pub fn set_audio(
+        &self,
+        driver: &str,
+        cfg: Option<crate::audio::AudioConfig>,
+    ) -> Result<(), HostError> {
+        if !self
+            .inner
+            .drivers
+            .lock()
+            .expect("lock")
+            .contains_key(driver)
+        {
+            return Err(HostError::NotFound(format!("driver '{driver}'")));
+        }
+        if cfg.is_some() && self.inner.registry.sound_inputs().is_none() {
+            return Err(HostError::Unsupported(
+                "this build has no access to sound inputs".into(),
+            ));
+        }
+        {
+            let audio = &mut self.inner.cfg.write().expect("lock").audio;
+            match cfg {
+                Some(c) => audio.insert(driver.to_string(), c),
+                None => audio.remove(driver),
+            };
+        }
+        self.sync_audio();
+        self.emit(NodeEvent::Config);
+        Ok(())
+    }
+
+    /// Set the gain (0.0 to 1.0) of the sound input a radio is on. The computer keeps it,
+    /// not the node's configuration, and the modem hears it too. Blocking.
+    ///
+    /// # Errors
+    /// The radio has no sound input, or its gain cannot be set.
+    pub fn set_audio_gain(&self, driver: &str, gain: f32) -> Result<(), HostError> {
+        if !gain.is_finite() {
+            return Err(HostError::Refused("the gain must be a number".into()));
+        }
+        let control = self
+            .inner
+            .audio
+            .lock()
+            .expect("lock")
+            .get(driver)
+            .ok_or_else(|| HostError::NotFound(format!("sound input of '{driver}'")))?
+            .gain_control();
+        control.set(gain).map_err(HostError::Unsupported)
     }
 }
 

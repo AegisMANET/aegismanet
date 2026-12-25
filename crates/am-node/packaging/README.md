@@ -25,6 +25,12 @@ driver starts. Terminal.app and iTerm2 are fine; run it as the launchd agent oth
 Linux add the user to `dialout` (serial); the `ble` driver talks to BlueZ over the system D-Bus, which current BlueZ allows for any local user (older policies want the `bluetooth` group), and the adapter must be powered (`bluetoothctl power on`); on Windows no extra
 setup is expected.
 
+Sound inputs, for the receive volume of a radio: macOS asks for microphone permission, on
+behalf of the same responsible process, when an input is first chosen. The signed binary
+runs under the hardened runtime, which also needs the audio-input entitlement
+(`packaging/macos/am-node.entitlements`). On Linux the node runs `arecord` and `amixer`
+from `alsa-utils`, and its user may need the `audio` group.
+
 ## Installer packages
 
 Building installers is optional and separate from the normal build. Each script

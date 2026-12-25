@@ -54,6 +54,7 @@ fn registry() -> Registry {
     am_host_iface::register(&mut r);
     am_router::register(&mut r);
     am_transport_kiss::register(&mut r);
+    am_audio::register(&mut r);
     r
 }
 
