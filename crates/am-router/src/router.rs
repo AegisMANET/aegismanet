@@ -144,6 +144,10 @@
 //! 30), except the first one it hears of. The map shows what gateways claim; only a
 //! gateway's own map says whose credential checked.
 //!
+//! On the radio links that carry no map, a serving gateway puts only its own area, the
+//! home cell of its record, in its hellos: 8 bytes. A neighbour shows it on its map as
+//! what the gateway says, with no record behind it, and does not pass it on.
+//!
 //! ## Backbone beacons
 //!
 //! The radio mesh carries news of backbone splits across cuts in the internet (see
@@ -625,6 +629,8 @@ struct HeardGateway {
     serving: bool,
     first_heard_ms: u64,
     last_heard_ms: u64,
+    /// The area its last hello gave (on radio links, while it serves).
+    area: Option<am_geo::Cell>,
 }
 
 #[derive(Debug)]
@@ -1920,7 +1926,23 @@ impl Router {
         self.send(link, EVERYONE, body, None, out);
     }
 
-    fn hello_to_wire(&self, h: &dtn_core::Hello<BackboneGossip<()>>, now: u64) -> WireHello {
+    /// This gateway's area for a hello on `link`: only while it serves, as with its
+    /// catalog record, and only on radio links that do not carry the gateway map.
+    fn own_area(&self, link: &LinkId, serving: bool) -> Option<am_geo::Cell> {
+        let l = self.links.get(link)?;
+        if !serving || !self.cfg.gateway || l.names || !crate::radiolog::is_radio(l.carrier) {
+            return None;
+        }
+        let [lat, lng] = self.cfg.position?;
+        am_geo::Cell::from_lat_lng(lat, lng, am_geo::Cell::AREA_RES).ok()
+    }
+
+    fn hello_to_wire(
+        &self,
+        h: &dtn_core::Hello<BackboneGossip<()>>,
+        link: &LinkId,
+        now: u64,
+    ) -> WireHello {
         let (p, gateway) = h.gossip.as_ref().map_or((0.0, false), |g| (g.p, g.gateway));
         WireHello {
             session: self.session,
@@ -1943,6 +1965,7 @@ impl Router {
                 .filter_map(|t| self.tomb_sigs.get(&t.id).copied())
                 .collect(),
             views: self.view_tags(now),
+            area: self.own_area(link, gateway),
         }
     }
 
@@ -2032,7 +2055,7 @@ impl Router {
             retry_base << u32::from(c.hello_tries.saturating_sub(1)).min(6),
             250,
         );
-        let wh = self.hello_to_wire(&hello, now);
+        let wh = self.hello_to_wire(&hello, link, now);
         tracing::debug!(peer = %hex(peer), %link, "contact hello sent");
         self.send(link, peer.0, Body::Hello(wh), None, out);
         self.send_name(link, peer, out);
@@ -2120,7 +2143,7 @@ impl Router {
             let Some(h) = self.engine.refresh_hello(peer, carrier, ts(now)) else {
                 continue;
             };
-            let wh = self.hello_to_wire(&h, now);
+            let wh = self.hello_to_wire(&h, &link, now);
             let Some(l) = self.links.get_mut(&link) else {
                 continue;
             };
@@ -2276,7 +2299,10 @@ impl Router {
         let Some(h) = self.engine.refresh_hello(key.0, key.1, ts(now)) else {
             return;
         };
-        let mut wh = self.hello_to_wire(&h, now);
+        let Some(link) = self.contacts.get(&key).map(|c| c.link.clone()) else {
+            return;
+        };
+        let mut wh = self.hello_to_wire(&h, &link, now);
         if with_key {
             wh.public = Some(self.public);
         }
@@ -2285,7 +2311,6 @@ impl Router {
         };
         c.last_refresh_ms = now;
         c.hello_sent_ms = now;
-        let link = c.link.clone();
         self.send(&link, key.0 .0, Body::Hello(wh), None, out);
     }
 
@@ -2777,7 +2802,7 @@ impl Router {
         now: u64,
         out: &mut Vec<Action>,
     ) {
-        self.note_gateway(peer, carrier, wh.gateway, !wh.out_of_service, now);
+        self.note_gateway(peer, carrier, wh.gateway, !wh.out_of_service, wh.area, now);
         if wh.views.is_empty() {
             self.peer_views.remove(&peer);
         } else {
@@ -3877,7 +3902,7 @@ impl Router {
             });
             h
         };
-        let gateways: Vec<Value> = self
+        let mut gateways: Vec<Value> = self
             .map
             .values()
             .filter(|e| e.record.expires > min)
@@ -3899,6 +3924,29 @@ impl Router {
                 })
             })
             .collect();
+        // Gateways with no record here that gave their area in a hello.
+        let recorded: HashSet<NodeId> = self
+            .map
+            .values()
+            .filter(|e| e.record.expires > min)
+            .map(|e| NodeId(e.record.key[..16].try_into().unwrap_or_default()))
+            .collect();
+        for (id, g) in &self.gateways {
+            let Some(home) = g.area.filter(|_| !recorded.contains(id)) else {
+                continue;
+            };
+            let (lat, lng) = home.center();
+            gateways.push(json!({
+                "node_id": hex(*id),
+                "me": false,
+                "from_hello": true,
+                "last_heard_s": now.saturating_sub(g.last_heard_ms) / 1000,
+                "home": format!("{:x}", home.to_u64()),
+                "center": [round4(lat), round4(lng)],
+                "home_outline": outline(home),
+                "regions": [],
+            }));
+        }
         json!({
             "source": if self.map_is_catalog { "catalog" } else { "neighbours" },
             "gateways": gateways,
@@ -3914,6 +3962,7 @@ impl Router {
         carrier: CarrierClass,
         says: bool,
         serving: bool,
+        area: Option<am_geo::Cell>,
         now: u64,
     ) {
         if !says {
@@ -3922,6 +3971,10 @@ impl Router {
         }
         if let Some(g) = self.gateways.get_mut(&peer) {
             g.last_heard_ms = now;
+            // Hellos on other links do not give the area: that takes nothing back.
+            if area.is_some() || g.carrier == carrier || !serving {
+                g.area = area;
+            }
             g.carrier = carrier;
             if g.serving != serving {
                 tracing::info!(peer = %hex(peer), serving, "internet gateway changed service");
@@ -3947,6 +4000,7 @@ impl Router {
                 serving,
                 first_heard_ms: now,
                 last_heard_ms: now,
+                area,
             },
         );
     }

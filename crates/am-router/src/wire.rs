@@ -47,6 +47,10 @@
 //!   ([`LONG_IDS`]) and carry full 16-byte ids, as in version 2.
 //! - **Hello.** A first hello (not a refresh) carries the sender's public key, so the
 //!   receiver can resolve its short id and check its bundles without the key in each.
+//!   A hello ends with up to [`HELLO_VIEWS`] 4-byte view tags. If the last two are
+//!   [`AREA_TAG`] and a packed cell, they give the sender's area instead (8 bytes). A
+//!   router that predates this reads them as the tags of two views it does not know,
+//!   which has no effect, so it needs no new version.
 //! - **Bundle.** A flag byte says which optional fields follow; numbers are LEB128
 //!   varints; creation is 4 bytes of seconds since the Unix epoch and lifetime is
 //!   seconds; class and tier share no space with JSON any more. The originator's 32-byte
@@ -321,10 +325,35 @@ pub struct WireHello {
     /// Tags of the backbone views whose beacons the sender carries (at most
     /// [`HELLO_VIEWS`]), so that neighbours hand it only beacons of other views.
     pub views: Vec<[u8; 4]>,
+    /// Version 3: the area (a cell at resolution 5, about 17 km across) a serving
+    /// gateway says it is in. It takes the room of two view tags.
+    pub area: Option<am_geo::Cell>,
 }
 
 /// Most view tags in a hello.
 pub const HELLO_VIEWS: usize = 4;
+/// In place of a view tag in a hello: the next and last one is the sender's area.
+pub const AREA_TAG: [u8; 4] = *b"area";
+
+/// The bits of an H3 index that every cell at [`am_geo::Cell::AREA_RES`] shares: mode 1,
+/// resolution 5, and the unused digits 6 to 15 all set.
+const AREA_BITS: u64 = 0x0850_0000_3fff_ffff;
+
+/// A cell at [`am_geo::Cell::AREA_RES`] in 4 bytes: its base cell and five digits (22
+/// bits). `None` at another resolution.
+fn pack_area(c: am_geo::Cell) -> Option<[u8; 4]> {
+    let v = u32::try_from((c.to_u64() & !AREA_BITS) >> 30).ok()?;
+    (c.resolution() == am_geo::Cell::AREA_RES).then(|| v.to_be_bytes())
+}
+
+/// The cell [`pack_area`] packed; `None` if the bytes name none.
+fn unpack_area(b: [u8; 4]) -> Option<am_geo::Cell> {
+    let v = u64::from(u32::from_be_bytes(b));
+    if v >> 22 != 0 {
+        return None;
+    }
+    am_geo::Cell::from_u64(AREA_BITS | v << 30).ok()
+}
 
 /// A node's signed display name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1120,10 +1149,16 @@ impl Frame {
                     w.extend_from_slice(&t.sig);
                 }
                 w.push(h.backbone_p);
-                let nv = h.views.len().min(HELLO_VIEWS);
-                w.push(u8::try_from(nv).unwrap_or(0));
+                let area = h.area.and_then(pack_area);
+                let extra = if area.is_some() { 2 } else { 0 };
+                let nv = h.views.len().min(HELLO_VIEWS - extra);
+                w.push(u8::try_from(nv + extra).unwrap_or(0));
                 for v in &h.views[..nv] {
                     w.extend_from_slice(v);
+                }
+                if let Some(a) = area {
+                    w.extend_from_slice(&AREA_TAG);
+                    w.extend_from_slice(&a);
                 }
             }
             Body::Bundle(b) => {
@@ -1322,7 +1357,13 @@ impl Frame {
                 if nv > HELLO_VIEWS {
                     return None;
                 }
-                let views = (0..nv).map(|_| r.arr()).collect::<Option<Vec<_>>>()?;
+                let mut views = (0..nv).map(|_| r.arr()).collect::<Option<Vec<[u8; 4]>>>()?;
+                let mut area = None;
+                if let [.., AREA_TAG, packed] = views[..] {
+                    // An area that names no cell is dropped, not the hello.
+                    area = unpack_area(packed);
+                    views.truncate(views.len() - 2);
+                }
                 Body::Hello(WireHello {
                     session,
                     public,
@@ -1338,6 +1379,7 @@ impl Frame {
                     channels,
                     tombstones,
                     views,
+                    area,
                 })
             }
             K_BUNDLE => {
@@ -1557,6 +1599,7 @@ impl Frame {
                     out_of_service: flags & 64 != 0,
                     backbone_p,
                     views,
+                    area: None,
                     summary,
                     channels,
                     tombstones,
@@ -2082,6 +2125,53 @@ mod tests {
         let mut bad = e;
         bad[HEADER + 33] = 0xff;
         assert_eq!(Frame::decode(&bad), None);
+    }
+
+    #[test]
+    fn a_hello_carries_the_area_where_older_routers_read_view_tags() {
+        let valencia = am_geo::Cell::from_lat_lng(39.47, -0.38, am_geo::Cell::AREA_RES).unwrap();
+        let hello = |views: Vec<[u8; 4]>, area| Frame {
+            from: [1; 16],
+            to: [9; 16],
+            body: Body::Hello(WireHello {
+                gateway: true,
+                views,
+                area,
+                ..WireHello::default()
+            }),
+        };
+        let plain = hello(vec![[1, 2, 3, 4]], None).encode();
+        let f = hello(vec![[1, 2, 3, 4]], Some(valencia));
+        let e = f.encode();
+        assert_eq!(Frame::decode(&e), Some(f));
+        // The layout before the area: a count of tags, at most HELLO_VIEWS, then the
+        // tags, then nothing.
+        let mut tags = vec![3, 1, 2, 3, 4];
+        tags.extend_from_slice(&AREA_TAG);
+        tags.extend_from_slice(&pack_area(valencia).unwrap());
+        assert_eq!(e[..plain.len() - 5], plain[..plain.len() - 5]);
+        assert_eq!(e[plain.len() - 5..], tags);
+        // The area comes before tags that no longer fit.
+        let full = hello(vec![[7; 4]; HELLO_VIEWS], Some(valencia)).encode();
+        assert_eq!(
+            Frame::decode(&full),
+            Some(hello(vec![[7; 4]; HELLO_VIEWS - 2], Some(valencia)))
+        );
+        // Bytes that name no cell cost the area, not the hello.
+        let mut bad = e;
+        let n = bad.len();
+        bad[n - 4] = 0xff;
+        assert_eq!(Frame::decode(&bad), Some(hello(vec![[1, 2, 3, 4]], None)));
+    }
+
+    #[test]
+    fn areas_pack_into_four_bytes() {
+        for (lat, lng) in [(39.47, -0.38), (-33.9, 151.2), (64.1, -21.9), (0.0, 179.9)] {
+            let c = am_geo::Cell::from_lat_lng(lat, lng, am_geo::Cell::AREA_RES).unwrap();
+            assert_eq!(unpack_area(pack_area(c).unwrap()), Some(c));
+            assert_eq!(pack_area(c.parent(am_geo::Cell::REGION_RES).unwrap()), None);
+        }
+        assert_eq!(unpack_area([0xff; 4]), None);
     }
 
     #[test]
