@@ -226,9 +226,10 @@ On macOS and Linux, Direwolf opens no network port this way, so step 3 isn't nee
 4. On **Radio**, **Drivers**, under **Radios and their TNCs**, set for `tnc`:
    - **TNC type:** **Direwolf**.
    - **Sound card:** **USB Audio Device**. The receive volume uses the same choice.
-   - **Push-to-talk:** the **RTS** line of the Digirig's serial port. To try receiving
-     first, without any chance of transmitting, choose **None**. VOX must be off on
-     the radio.
+   - **Push-to-talk:** the entry that starts with **Likely a Digirig**. If several start
+     with **Could be a Digirig**, unplug the Digirig and reload the page: its entry is the
+     one that is gone. To try receiving first, without any chance of transmitting, choose
+     **None**. VOX must be off on the radio.
 5. Tick **Enabled** for `tnc` and press **Apply and Save**. Allow the microphone if macOS
    asks. What Direwolf prints is in **Radio**, **Event log**.
 6. Go on with part 4 of step 5, then [step 6](#6-set-the-receive-volume).
