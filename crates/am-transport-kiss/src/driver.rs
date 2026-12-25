@@ -401,21 +401,34 @@ impl Card {
 /// Open a pseudo terminal. Its reads and writes run on the blocking pool, through a file
 /// each: a pending read would hold up the writes of a shared one. The read ends when the
 /// program behind the terminal does.
+///
+/// The terminal must carry bytes as they are. Direwolf sees to that before anyone opens it,
+/// but macOS refuses that until then, and opens it in line mode: it waits for whole lines,
+/// changes some bytes, and sends every received packet back to Direwolf as an echo.
 #[cfg(unix)]
 async fn open_pty(path: &std::path::Path) -> std::io::Result<Box<dyn Stream>> {
-    // Never let it become the node's controlling terminal.
-    let flags = i32::try_from(rustix::fs::OFlags::NOCTTY.bits()).unwrap_or(0);
-    let rd = tokio::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)
-        .await?;
-    let wr = tokio::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(flags)
-        .open(path)
-        .await?;
-    Ok(Box::new(tokio::io::join(rd, wr)))
+    use rustix::termios::{tcgetattr, tcsetattr, OptionalActions};
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = path.to_path_buf();
+    let open = move || {
+        // Never let it become the node's controlling terminal.
+        let flags = i32::try_from(rustix::fs::OFlags::NOCTTY.bits()).unwrap_or(0);
+        let mut how = std::fs::OpenOptions::new();
+        how.custom_flags(flags);
+        let rd = how.clone().read(true).open(&path)?;
+        let mut mode = tcgetattr(&rd)?;
+        mode.make_raw();
+        // This also drops what came in before, which may be damaged.
+        tcsetattr(&rd, OptionalActions::Flush, &mode)?;
+        std::io::Result::Ok((rd, how.write(true).open(&path)?))
+    };
+    let (rd, wr) = tokio::task::spawn_blocking(open)
+        .await
+        .map_err(std::io::Error::other)??;
+    Ok(Box::new(tokio::io::join(
+        tokio::fs::File::from_std(rd),
+        tokio::fs::File::from_std(wr),
+    )))
 }
 
 #[cfg(not(unix))]
@@ -964,5 +977,44 @@ impl KissDriver {
             }
         }
         ctx.sink.down(&id).await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pty_tests {
+    use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+    use std::io::{Read as _, Write as _};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// The terminal starts in line mode with echo, which is what macOS gives the node
+    /// whatever Direwolf set before.
+    #[tokio::test]
+    async fn a_terminal_in_line_mode_carries_every_byte_and_no_echo() {
+        let main = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("terminal");
+        grantpt(&main).expect("grant");
+        unlockpt(&main).expect("unlock");
+        let path = ptsname(&main, Vec::new()).expect("name");
+        let mut main = std::fs::File::from(main);
+        let work = async {
+            let path = std::path::PathBuf::from(path.into_string().expect("path"));
+            let mut node = super::open_pty(&path).await.expect("open");
+            let up: Vec<u8> = (0..=255).collect();
+            let down: Vec<u8> = (0..=255).rev().collect();
+            main.write_all(&up).expect("write");
+            let mut got = vec![0; up.len()];
+            node.read_exact(&mut got).await.expect("read");
+            assert_eq!(got, up, "from the program");
+            node.write_all(&down).await.expect("write");
+            node.flush().await.expect("flush");
+            // An echo of the first bytes would come before these.
+            let got = tokio::task::spawn_blocking(move || {
+                let mut got = vec![0; 256];
+                main.read_exact(&mut got).map(|()| got)
+            });
+            assert_eq!(got.await.expect("join").expect("read"), down, "to it");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), work)
+            .await
+            .expect("stuck in line mode");
     }
 }
