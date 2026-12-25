@@ -147,6 +147,17 @@ struct Phone {
 }
 
 impl Phone {
+    /// The link is up. The phone's hello must be the first thing written: without the lock,
+    /// the task in `phone` could answer the node's hello, with waiting messages, before it.
+    fn connect(&self) {
+        let mut events = self.events.lock().unwrap();
+        let s = self.client.connected(ATT_MTU);
+        for w in s.writes {
+            let _ = self.write.send(w);
+        }
+        events.extend(s.events);
+    }
+
     fn apply(&self, s: Step) {
         for w in s.writes {
             let _ = self.write.send(w);
@@ -176,11 +187,13 @@ fn phone() -> (Phone, Air) {
     let events = p.events.clone();
     tokio::spawn(async move {
         while let Some(f) = n_rx.recv().await {
+            // Held until the writes are sent, so that they go out in the client's order.
+            let mut events = events.lock().unwrap();
             let s = client.received(f);
             for w in s.writes {
                 let _ = w_tx.send(w);
             }
-            events.lock().unwrap().extend(s.events);
+            events.extend(s.events);
         }
     });
     (p, (w_rx, n_tx))
@@ -260,7 +273,7 @@ async fn a_message_composed_offline_reaches_a_node_beyond_the_one_in_reach() {
         (open_contacts(&near) >= 1 && open_contacts(&far) >= 1).then_some(())
     })
     .await;
-    p.apply(p.client.connected(ATT_MTU));
+    p.connect();
 
     let got = until("delivery at the far node", || {
         inbox(&far).into_iter().next()
@@ -326,7 +339,7 @@ async fn a_broken_link_requeues_and_the_retry_gets_through() {
     );
     let (p, air) = phone();
     let near = node(&medium, Some(air)).await;
-    p.apply(p.client.connected(ATT_MTU));
+    p.connect();
     until("ready", || {
         p.events
             .lock()
@@ -377,7 +390,7 @@ async fn a_broken_link_requeues_and_the_retry_gets_through() {
     // The phone comes back: the adapter sees a new subscription, the client greets again
     // and resubmits.
     let _ = p.write.send(Vec::new());
-    p.apply(p.client.connected(ATT_MTU));
+    p.connect();
     let got = until("delivery after the retry", || {
         inbox(&near).into_iter().find(|m| m.id.to_string() == mid2)
     })
@@ -429,7 +442,7 @@ async fn a_message_for_the_phone_reaches_it_through_the_node_it_is_on() {
         .unwrap();
 
     // The phone comes on the near node: it says who it is and the message follows.
-    p.apply(p.client.connected(ATT_MTU));
+    p.connect();
     let got = until("message on the phone", || {
         p.events.lock().unwrap().iter().find_map(|e| match e {
             ClientEvent::Message {
@@ -538,7 +551,7 @@ async fn a_phone_labels_its_messages_for_amateur_links() {
             )
             .unwrap();
         p.apply(s);
-        p.apply(p.client.connected(ATT_MTU));
+        p.connect();
         let got = until("delivery", || inbox(&near).into_iter().next()).await;
         assert_eq!(got.label, want);
         near.shutdown();
