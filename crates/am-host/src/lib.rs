@@ -13,6 +13,7 @@
 //!   before it reaches a driver.
 //! - **A forwarder** ([`forwarder`]) is the routing seam. It is sans-IO, like `dtn-core`:
 //!   it receives inputs and returns actions. The builtins are placeholders for tests.
+//! - **Sound inputs** ([`audio`]) measure how loud an attached radio is received.
 //! - **A message store** ([`store`]) and **an authenticator** ([`auth`]).
 //!
 //! Any of these can be replaced while the node runs, through [`Node`]'s methods (and so
@@ -24,6 +25,7 @@
 
 pub mod admins;
 pub mod alerts;
+pub mod audio;
 pub mod auth;
 pub mod callsigns;
 pub mod caps;

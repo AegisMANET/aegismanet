@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::audio::SoundInputs;
 use crate::caps::InterfaceKind;
 use crate::config::DriverConfig;
 use crate::driver::{parse_config, DriverFactory, DriverKind};
@@ -73,6 +74,7 @@ pub struct Registry {
     policies: BTreeMap<&'static str, PolicyFactory>,
     forwarders: BTreeMap<&'static str, ForwarderFactory>,
     stores: BTreeMap<&'static str, StoreFactory>,
+    sound: Option<Arc<dyn SoundInputs>>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -161,6 +163,17 @@ impl Registry {
     /// Register a device detector (usually alongside the driver kind it suggests).
     pub fn add_detector(&mut self, d: Detector) {
         self.detectors.push(d);
+    }
+
+    /// Register access to the computer's sound inputs.
+    pub fn set_sound_inputs(&mut self, s: Arc<dyn SoundInputs>) {
+        self.sound = Some(s);
+    }
+
+    /// The computer's sound inputs, if this build can use them.
+    #[must_use]
+    pub fn sound_inputs(&self) -> Option<Arc<dyn SoundInputs>> {
+        self.sound.clone()
     }
 
     /// Run every detector. Blocking; call it from a blocking thread.

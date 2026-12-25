@@ -840,6 +840,97 @@ function neighbours(r) {
 
 let freqProfile = null; // the profile the Frequencies page shows, kept across reloads of it
 
+// ---- receive volume ----
+// Where a level sits on the bar, in percent. Loudness is logarithmic: even steps on the bar
+// are even steps of the radio's volume.
+const barAt = (level, a) => 100 * Math.min(1, Math.max(0, Math.log(level / a.quiet * 2) / Math.log(a.full / a.quiet * 2)));
+const VOLUME = {
+  quiet: ["muted", "Nothing heard", "Check that the radio is on, its volume is up and its squelch is open. If it still shows nothing, check the cable and the sound input chosen below. On a Mac, also allow the microphone for the program that runs the node."],
+  low: ["warn", "Too quiet", "Turn the radio's volume up slowly until the marker is in the green range."],
+  good: ["ok", "Good", "Leave the radio's volume where it is."],
+  high: ["warn", "Too loud", "Turn the radio's volume down slowly until the marker is in the green range."],
+  clipping: ["bad", "Far too loud", "The sound input is overloaded. Turn the radio's volume down until the marker is in the green range."],
+};
+// One radio's level bar and its sound input settings. These act at once, so that the
+// operator sees the effect while turning the knob; they are not part of the page's changes.
+function volumeMeter(name, ro) {
+  const box = el("div", { class: "volume" });
+  let inputs = null, last = null, busyGain = false, shownFor = null, parts = null;
+  const path = "/audio/" + encodeURIComponent(name);
+  const refresh = async () => { update(await api("GET", "/audio")); };
+  const put = async (body) => { await api("PUT", path, body); await refresh(); };
+  const picker = (r) => {
+    const sel = el("select", { "aria-label": "Sound input of " + name });
+    const known = (inputs || []).some((i) => i.id === r?.input);
+    sel.replaceChildren(...[{ id: "", name: "Not measured" }, ...(r && !known ? [{ id: r.input, name: (r.name || r.input) + (inputs ? " (not connected)" : "") }] : []), ...(inputs || [])].map((i) => {
+      const o = el("option", { value: i.id }, i.name); if (i.id === (r?.input || "")) o.selected = true; return o; }));
+    sel.disabled = ro;
+    sel.addEventListener("change", () => {
+      const i = (inputs || []).find((y) => y.id === sel.value);
+      put(i ? { input: i.id, name: i.name, auto_gain: false } : null).catch(() => {});
+    });
+    return el("label", {}, "Sound input ", sel);
+  };
+  const build = (r, a) => {
+    const zone = (from, to, cls) => { const z = el("div", { class: cls }); z.style.left = barAt(from, a) + "%"; z.style.width = barAt(to, a) - barAt(from, a) + "%"; return z; };
+    const pip = el("div", { class: "pip hidden" }), peak = el("div", { class: "peak hidden" });
+    const bar = el("div", { class: "vbar", role: "meter", "aria-label": "Receive volume of " + name, "aria-valuemin": "0", "aria-valuemax": String(a.full) },
+      zone(a.low, a.high, "zone"), zone(a.high * 2, a.full, "zone over"), peak, pip);
+    const mark = (at) => { const t = el("span", {}, String(at)); t.style.left = barAt(at, a) + "%"; return t; };
+    const word = el("strong"), hint = el("span"), number = el("span", { class: "muted" });
+    const range = el("input", { type: "range", min: "0", max: "100", step: "1", "aria-label": "Input gain of " + name });
+    const gainText = el("span", { class: "muted" });
+    range.addEventListener("input", () => { busyGain = true; gainText.textContent = range.value + "%"; });
+    range.addEventListener("change", async () => {
+      try { await api("PUT", path + "/gain", { gain: Number(range.value) / 100 }); } catch { /* shown by api() */ }
+      busyGain = false; refresh().catch(() => {});
+    });
+    const auto = el("input", { type: "checkbox" }); auto.disabled = ro;
+    auto.addEventListener("change", () => put({ input: last.input, name: last.name, auto_gain: auto.checked }).catch(() => {}));
+    const gain = el("div", { class: "toolbar" }, el("label", {}, "Input gain ", range), gainText,
+      el("label", { title: "The node changes the gain slowly, only while it hears something, to keep the marker in the green range." }, auto, " Adjust the gain automatically"));
+    const noGain = el("p", { class: "muted" }, "The node cannot set a gain on this sound input. Use the radio's volume.");
+    parts = { pip, peak, bar, word, hint, number, range, gainText, auto, gain, noGain };
+    box.replaceChildren(el("p", {}, el("strong", {}, "Receive volume")), el("div", { class: "vscale" }, bar, el("div", { class: "ticks", "aria-hidden": "true" }, mark(a.low), mark(a.high))),
+      el("p", {}, word, " ", number, " ", hint), gain, noGain, el("div", { class: "toolbar" }, picker(r)));
+  };
+  function update(a) {
+    const r = a.radios[name] || null;
+    const key = JSON.stringify([r?.input, r?.name, inputs?.map((i) => i.id)]);
+    if (key !== shownFor) {
+      // Do not pull an open list away from under the operator.
+      if (box.contains(document.activeElement) && document.activeElement.tagName === "SELECT" && r?.input === last?.input) return;
+      shownFor = key;
+      if (r) build(r, a);
+      else {
+        parts = null;
+        box.replaceChildren(...(ro || inputs === null ? [] : [el("p", {}, el("strong", {}, "Receive volume")),
+          el("p", { class: "muted" }, inputs.length ? "To see here how loud the radio comes in, choose the sound input it is connected to. The node only measures the volume. It does not keep the sound." : "This computer has no sound input the node can use."),
+          inputs.length ? el("div", { class: "toolbar" }, picker(null)) : ""]));
+      }
+    }
+    last = r;
+    if (!r) return;
+    const p = parts, on = r.listening && r.level != null;
+    const place = (e, level) => { e.classList.toggle("hidden", !on || level < a.quiet / 2); e.style.left = barAt(Math.max(level || 0, 0.1), a) + "%"; };
+    place(p.pip, r.level); place(p.peak, r.peak);
+    const limit = r.gain == null ? "" : r.gain <= 0.01 && (r.verdict === "high" || r.verdict === "clipping") ? " The input gain is already at its lowest."
+      : r.gain >= 0.99 && r.verdict === "low" ? " The input gain is already at its highest." : "";
+    const [cls, word, hint] = on ? VOLUME[r.verdict] : ["warn", "Not measured", (r.detail[0] || "").toUpperCase() + r.detail.slice(1) + "."];
+    p.word.className = cls; p.word.textContent = word;
+    p.number.textContent = on ? "Level " + Math.round(r.level) + ", aim for " + a.low + " to " + a.high + "." : "";
+    p.hint.textContent = hint + (on ? limit : "");
+    if (on) p.bar.setAttribute("aria-valuenow", String(Math.round(r.level))); else p.bar.removeAttribute("aria-valuenow");
+    p.bar.setAttribute("aria-valuetext", on ? Math.round(r.level) + ", " + word : word);
+    p.gain.classList.toggle("hidden", r.gain == null);
+    p.noGain.classList.toggle("hidden", r.gain != null || !on);
+    p.auto.checked = r.auto_gain;
+    p.range.disabled = ro || r.auto_gain;
+    if (r.gain != null && !busyGain && document.activeElement !== p.range) p.range.value = String(Math.round(r.gain * 100));
+    if (r.gain != null && !busyGain) p.gainText.textContent = Math.round(r.gain * 100) + "%";
+  }
+  return { box, update, setInputs: (list) => { inputs = list; } };
+}
 const views = {
   async status(v) {
     const [s, r] = await Promise.all([api("GET", "/status"), api("GET", "/router").catch(() => null)]);
@@ -1331,6 +1422,9 @@ const views = {
       if (!TYPES.has(x.type)) x.type = "";
       x.chan = matching(x)?.key ?? null;
       x.was = radioKey(x);
+      // A modem program reached over TCP decodes sound from an input of this computer. A
+      // hardware TNC hears the radio itself.
+      x.volume = i.config.link?.type === "tcp" ? volumeMeter(i.name, ro) : null;
       return x;
     });
     // The driver's settings with this radio type and channel. The rest stays as it was.
@@ -1411,7 +1505,8 @@ const views = {
             })),
             auto ? el("p", { class: "muted" }, "The node cannot set the modem. Set it as shown.") : "")
             : el("p", { class: "warn" }, "No channel for this radio is switched on in the mode profile in use, " + (draft.get(f.active)?.title || f.active) + ". Switch on a band that has channels below, or add a range and channels of your own."),
-          set != null && !on ? el("p", { class: "warn" }, "It is set to " + mhz(set) + " MHz, which is not one of these channels. Nodes that follow the channel plan will not hear it there.") : "");
+          set != null && !on ? el("p", { class: "warn" }, "It is set to " + mhz(set) + " MHz, which is not one of these channels. Nodes that follow the channel plan will not hear it there.") : "",
+          x.volume ? x.volume.box : "");
       }));
       if (label) [...radioBoxes.querySelectorAll("[aria-label]")].find((e) => e.getAttribute("aria-label") === label)?.focus();
     };
@@ -1454,6 +1549,20 @@ const views = {
         : el("p", { class: "muted" }, "No attached radio is up."));
     drawLinks(f.radios);
     every(ctx, 3000, () => api("GET", "/frequencies").then((x) => drawLinks(x.radios)));
+    const meters = radios.filter((x) => x.volume).map((x) => x.volume);
+    if (meters.length) (async () => {
+      if (!ro) { const list = (await api("GET", "/audio/inputs").catch(() => ({ inputs: null }))).inputs; for (const m of meters) m.setInputs(list); }
+      // Fast enough to follow the knob; slower where nothing is measured.
+      while (!ctx.stale()) {
+        let live = false;
+        if (!document.hidden) {
+          const a = await api("GET", "/audio").catch(() => null);
+          if (ctx.stale()) return;
+          if (a) { for (const m of meters) m.update(a); live = Object.keys(a.radios).length > 0; }
+        }
+        await sleep(live ? 200 : 2000);
+      }
+    })();
   },
   async messages(v, ctx) {
     if (!formDefs) formDefs = await api("GET", "/forms").catch(() => []);

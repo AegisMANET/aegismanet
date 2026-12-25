@@ -207,6 +207,10 @@ pub fn router(st: AppState) -> Router {
                 .put(h::enable_amateur)
                 .delete(h::disable_amateur),
         )
+        .route("/audio", get(h::audio))
+        .route("/audio/inputs", get(h::audio_inputs))
+        .route("/audio/{driver}", put(h::set_audio))
+        .route("/audio/{driver}/gain", put(h::set_audio_gain))
         .route("/components", get(h::components))
         .route("/components/{which}", put(h::set_component))
         .route("/drivers", get(h::drivers).post(h::add_driver))

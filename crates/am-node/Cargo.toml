@@ -16,6 +16,7 @@ path = "src/main.rs"
 am-host = { workspace = true }
 am-app-api = { workspace = true }
 am-mail = { workspace = true }
+am-audio = { workspace = true }
 am-host-iface = { workspace = true, features = ["backbone", "dht"] }
 am-router = { workspace = true }
 am-transport-kiss = { workspace = true }
@@ -38,6 +39,8 @@ copyright = "AegisMANET contributors"
 section = "net"
 priority = "optional"
 depends = "$auto"
+# arecord and amixer, for the receive volume of radios on a sound card.
+recommends = "alsa-utils"
 extended-description = """\
 Headless AegisMANET node: the node runtime, a localhost web management UI and REST \
 API, and SMTP and IMAP adapters. Runs as a per-user systemd service."""

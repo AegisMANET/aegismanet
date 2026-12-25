@@ -34,6 +34,10 @@ pub struct NodeConfig {
     /// Driver instances.
     #[serde(default)]
     pub drivers: Vec<DriverConfig>,
+    /// The sound input each attached radio is on (`[audio.tnc]`), by driver instance
+    /// name, for its receive volume.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub audio: BTreeMap<String, crate::audio::AudioConfig>,
     /// Credential roots (trust model level 2).
     #[serde(default)]
     pub trust: TrustSection,

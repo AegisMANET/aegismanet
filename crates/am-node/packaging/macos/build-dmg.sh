@@ -68,7 +68,8 @@ cp crates/am-host/am-node.example.toml "$stage/am-node.example.toml"
 chmod 755 "$stage/am-node" "$stage/install.command" "$stage/uninstall.command"
 
 if [[ -n "${AM_CODESIGN_IDENTITY:-}" ]]; then
-  codesign --force --options runtime --timestamp --sign "$AM_CODESIGN_IDENTITY" "$stage/am-node"
+  codesign --force --options runtime --timestamp --entitlements "$here/am-node.entitlements" \
+    --sign "$AM_CODESIGN_IDENTITY" "$stage/am-node"
 else
   codesign --force --sign - "$stage/am-node"
 fi

@@ -83,7 +83,7 @@ microcontrollers.
 | Core (`no_std`) | `am-types` shared types; `dtn-core` routing engine; `am-crypto` keys and signatures; `am-geo` map cells |
 | Identity and content (`no_std`) | `am-identity` people; `am-trust` credentials; `am-forms` emergency forms; `am-catalog` directory of internet gateways; `am-leaf` phone-to-node protocol |
 | Desktop node | `am-node` the program; `am-host` runtime, legal check, store; `am-router` live router; `am-app-api` web page and REST API; `am-mail` SMTP and IMAP; `am-pass` printed boarding passes |
-| Links | `am-host-iface` Ethernet, Wi-Fi, Bluetooth LE and backbone drivers; `am-ble` Bluetooth LE per system; `am-backbone` QUIC between gateways; `am-transport-kiss` attached radios; `am-rig` transceiver control |
+| Links | `am-host-iface` Ethernet, Wi-Fi, Bluetooth LE and backbone drivers; `am-ble` Bluetooth LE per system; `am-backbone` QUIC between gateways; `am-transport-kiss` attached radios; `am-rig` transceiver control; `am-audio` sound inputs, for the receive volume of attached radios |
 | Phones | `am-phone` shared core of the iOS and Android apps |
 | Tools | `am-cli` command-line tool; `disaster-sim` simulator |
 | Placeholders | `am-wire`, `am-platform`, `am-storage-flash`, `am-transport-serial`, `am-transport-udp`, `am-conformance`, `am-scenarios` |

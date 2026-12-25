@@ -8,5 +8,7 @@
 	<string>am-node</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>AegisMANET uses Bluetooth so that phones nearby can hand messages to this node.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>AegisMANET measures how loud your radio comes in on its sound input. It does not record or send the sound.</string>
 </dict>
 </plist>

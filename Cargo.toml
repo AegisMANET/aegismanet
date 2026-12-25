@@ -65,6 +65,7 @@ am-ble = { path = "crates/am-ble", version = "0.1.0" }
 am-leaf = { path = "crates/am-leaf", version = "0.1.0" }
 am-transport-kiss = { path = "crates/am-transport-kiss", version = "0.1.0" }
 am-router = { path = "crates/am-router", version = "0.1.0" }
+am-audio = { path = "crates/am-audio", version = "0.1.0" }
 am-rig = { path = "crates/am-rig", version = "0.1.0" }
 disaster-sim = { path = "crates/disaster-sim", version = "0.1.0", default-features = false }
 

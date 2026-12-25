@@ -663,6 +663,59 @@ pub async fn set_unattended(
     ok()
 }
 
+/// The receive volume of each radio with a sound input, and the range to aim for.
+pub async fn audio(State(st): State<AppState>, h: HeaderMap) -> R {
+    use am_host::audio::{AIM, FULL, HIGH, LOW, QUIET};
+    principal(&st, &h)?;
+    Ok(Json(json!({
+        "quiet": QUIET, "low": LOW, "aim": AIM, "high": HIGH, "full": FULL,
+        "radios": st.node.audio(),
+    })))
+}
+
+/// The computer's sound inputs (admin); `inputs` is null if this build cannot use any.
+pub async fn audio_inputs(State(st): State<AppState>, h: HeaderMap) -> R {
+    admin(&st, &h)?;
+    let node = st.node.clone();
+    let inputs = tokio::task::spawn_blocking(move || node.sound_inputs())
+        .await
+        .map_err(|e| am_host::HostError::Refused(format!("sound inputs: {e}")))??;
+    Ok(Json(json!({ "inputs": inputs })))
+}
+
+/// Choose the sound input a radio is on, and automatic gain (admin). `null`: none.
+pub async fn set_audio(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Path(driver): Path<String>,
+    Json(b): Json<Option<am_host::audio::AudioConfig>>,
+) -> R {
+    admin(&st, &h)?;
+    st.node.set_audio(&driver, b)?;
+    ok()
+}
+
+#[derive(Deserialize)]
+pub struct GainBody {
+    /// 0.0 to 1.0.
+    gain: f32,
+}
+
+/// Set the gain of the sound input a radio is on (admin).
+pub async fn set_audio_gain(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Path(driver): Path<String>,
+    Json(b): Json<GainBody>,
+) -> R {
+    admin(&st, &h)?;
+    let node = st.node.clone();
+    tokio::task::spawn_blocking(move || node.set_audio_gain(&driver, b.gain))
+        .await
+        .map_err(|e| am_host::HostError::Refused(format!("gain: {e}")))??;
+    ok()
+}
+
 #[derive(Deserialize)]
 pub struct ThirdPartyBody {
     /// `emergency`, `always` or `never`.

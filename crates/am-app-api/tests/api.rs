@@ -19,6 +19,10 @@ struct T {
 }
 
 async fn start() -> T {
+    start_with(Registry::with_builtins()).await
+}
+
+async fn start_with(registry: Registry) -> T {
     use am_host::am_identity::archive::{self, Contents, KdfParams};
     let mut cfg = NodeConfig::default();
     cfg.node.state_dir = std::env::temp_dir().join(format!(
@@ -29,9 +33,7 @@ async fn start() -> T {
         kind: "memory".into(),
         config: toml::Table::new(),
     };
-    let node = Node::start(cfg, Registry::with_builtins(), None)
-        .await
-        .unwrap();
+    let node = Node::start(cfg, registry, None).await.unwrap();
     let n = node.clone();
     let (admin, admin_password, user) = tokio::task::spawn_blocking(move || {
         let login = n.ensure_admin().unwrap();
@@ -1368,6 +1370,115 @@ async fn a_callsign_labels_the_persons_messages() {
     let (_, m) = call("POST", "/api/v1/messages", &t.admin, chat).await;
     assert_eq!(m["label"], "amateur");
     t.node.shutdown();
+}
+
+/// A sound input that plays a steady tone, at half scale for a gain of 0.5.
+struct Tone(std::sync::Mutex<f32>);
+
+impl am_host::audio::SoundInputs for Tone {
+    fn list(&self) -> Result<Vec<am_host::audio::SoundInput>, String> {
+        Ok(vec![am_host::audio::SoundInput {
+            id: "fake:usb".into(),
+            name: "USB Audio Device".into(),
+        }])
+    }
+    fn listen(
+        &self,
+        id: &str,
+        stop: &dyn Fn() -> bool,
+        heard: &mut dyn FnMut(&[f32], u32),
+    ) -> Result<(), String> {
+        assert_eq!(id, "fake:usb");
+        while !stop() {
+            let gain = *self.0.lock().unwrap();
+            let tone: Vec<f32> = (0..800u16)
+                .map(|i| gain * (f32::from(i) * 0.7).sin())
+                .collect();
+            heard(&tone, 8_000);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(())
+    }
+    fn gain(&self, _: &str) -> Option<f32> {
+        Some(*self.0.lock().unwrap())
+    }
+    fn set_gain(&self, _: &str, gain: f32) -> Result<(), String> {
+        *self.0.lock().unwrap() = gain;
+        Ok(())
+    }
+}
+
+/// Reads `/audio` until the radio `r` satisfies `ok`.
+async fn audio_until(p: u16, token: &str, ok: impl Fn(&serde_json::Value) -> bool) {
+    let h = format!("127.0.0.1:{p}");
+    let mut last = String::new();
+    for _ in 0..200 {
+        let (code, out) = req(p, "GET", "/api/v1/audio", &h, Some(token), None).await;
+        assert_eq!(code, 200);
+        last = out.split("\r\n\r\n").nth(1).unwrap().to_string();
+        let v: serde_json::Value = serde_json::from_str(&last).unwrap();
+        if ok(&v["radios"]["r"]) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("never got there: {last}");
+}
+
+#[tokio::test]
+async fn receive_volume_and_gain() {
+    let mut reg = Registry::with_builtins();
+    reg.set_sound_inputs(Arc::new(Tone(std::sync::Mutex::new(0.5))));
+    let t = start_with(reg).await;
+    let p = t.port;
+    let h = format!("127.0.0.1:{p}");
+    t.node
+        .add_driver(am_host::config::DriverConfig {
+            name: "r".into(),
+            kind: "sim".into(),
+            enabled: false,
+            config: toml::Table::new(),
+        })
+        .unwrap();
+    let body =
+        |auto| format!(r#"{{"input":"fake:usb","name":"USB Audio Device","auto_gain":{auto}}}"#);
+    let put = async |who: &str, path: &str, b: &str| {
+        let path = format!("/api/v1/audio/{path}");
+        req(p, "PUT", &path, &h, Some(who), Some(b)).await.0
+    };
+    // Only an admin chooses an input, sets the gain or lists the inputs.
+    assert_eq!(put(&t.user, "r", &body(false)).await, 403);
+    assert_eq!(put(&t.user, "r/gain", r#"{"gain":0.1}"#).await, 403);
+    let inputs = "/api/v1/audio/inputs";
+    assert_eq!(req(p, "GET", inputs, &h, Some(&t.user), None).await.0, 403);
+    let (code, out) = req(p, "GET", inputs, &h, Some(&t.admin), None).await;
+    assert!(code == 200 && out.contains("fake:usb"));
+    assert_eq!(put(&t.admin, "nope", &body(false)).await, 404);
+
+    assert_eq!(put(&t.admin, "r", &body(false)).await, 200);
+    assert_eq!(t.node.config().audio["r"].name, "USB Audio Device");
+    audio_until(p, &t.user, |r| {
+        r["verdict"] == "high" && (r["level"].as_f64().unwrap() - 100.0).abs() < 2.0
+    })
+    .await;
+    assert_eq!(put(&t.admin, "r/gain", r#"{"gain":0.25}"#).await, 200);
+    audio_until(p, &t.user, |r| r["verdict"] == "good" && r["gain"] == 0.25).await;
+
+    // Too quiet, and the node brings it back into range by itself.
+    assert_eq!(put(&t.admin, "r/gain", r#"{"gain":0.05}"#).await, 200);
+    assert_eq!(put(&t.admin, "r", &body(true)).await, 200);
+    audio_until(p, &t.user, |r| {
+        r["verdict"] == "good" && r["gain"].as_f64().unwrap() >= 0.15
+    })
+    .await;
+
+    // Without an input, or without the radio, nothing is measured.
+    assert_eq!(put(&t.admin, "r", "null").await, 200);
+    assert!(t.node.audio().is_empty() && t.node.config().audio.is_empty());
+    assert_eq!(put(&t.admin, "r/gain", r#"{"gain":0.5}"#).await, 404);
+    assert_eq!(put(&t.admin, "r", &body(false)).await, 200);
+    t.node.remove_driver("r").unwrap();
+    assert!(t.node.audio().is_empty() && t.node.config().audio.is_empty());
 }
 
 /// One callsign, entered on the person's profile: the station follows its operator's.
