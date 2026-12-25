@@ -77,15 +77,16 @@ function showNodeName(name) {
   document.title = name ? name + " \u00b7 AegisMANET" : "AegisMANET node";
 }
 // Internet gateways ("super nodes"): nodes with a working backbone uplink that carry
-// messages between distant areas. Neighbours only claim it in their hellos until
-// gateway credentials are checked over radio, so every entry says "not verified".
+// messages between distant areas.
 // This node's own role: the operator designates it; it serves (and says so in its
-// hellos) only while the backbone driver has an uplink and a published record.
+// hellos) only while the backbone driver has an uplink and a published record. A reason
+// for not serving is the operator's to act on, so it is a warning.
 function ownRole(r) {
   const b = r.backbone || {};
-  if (b.serving) return "This node serves as an internet gateway. ";
-  if (r.gateway) return "This node is designated a gateway but not serving: " + (b.detail || (b.driver ? "starting" : "no backbone driver configured")) + ". ";
-  return "";
+  if (b.serving) return el("p", {}, "This node serves as an internet gateway.");
+  if (!r.gateway) return null;
+  const why = b.detail || (b.driver ? "" : "no backbone driver configured");
+  return el("p", { class: why ? "warn" : "" }, "This node is set up as a gateway but not serving: " + (why || "starting") + ".");
 }
 // What another gateway needs to list this one under its backbone `peers`: the node key,
 // this node's addresses with the dial-back result, and the block to paste. Addresses the
@@ -133,17 +134,21 @@ function gatewaySummary(r) {
   const last = Math.min(...r.gateways.map((g) => g.last_heard_s));
   return self + n + " heard nearby, last " + dur(last) + " ago";
 }
+// The gateways heard. Nothing here is this operator's to fix, so nothing is a warning:
+// neighbours only claim the role (credentials are not checked over radio yet), and one
+// that does not serve may simply have no internet or no radio now.
 function gatewayTable(r) {
-  const note = el("p", { class: "muted" }, ownRole(r) +
-    "Neighbours that announce an internet uplink. Messages for distant areas reach the backbone through them. " +
-    "Not verified: a neighbour can claim this without a gateway credential.");
-  if (!r.gateways.length) return el("div", {}, note, el("p", { class: "muted" }, "None heard in the last 24 hours."));
-  return el("div", {}, note, table(["Gateway", "Carrier", "Status", "Heard for", "Last heard", "Credential"],
-    r.gateways.map((g) => [nodeRef(g.peer), g.carrier,
-      g.serving === false ? el("span", { class: "warn", title: "Designated a gateway, but no uplink or no published record now." }, "out of service")
-        : el("span", { class: g.in_contact ? "ok" : "muted" }, g.in_contact ? "in contact" : "out of range"),
-      dur(g.first_heard_s - g.last_heard_s), dur(g.last_heard_s) + " ago",
-      el("span", { class: g.verified ? "ok" : "warn", title: "Gateway credentials are not exchanged over radio yet." }, g.verified ? "verified" : "not verified")])));
+  const note = el("p", { class: "muted" }, "Gateways pass messages to distant areas over the internet. " +
+    "These are the neighbours that say they are one. This node cannot check that yet.");
+  if (!r.gateways.length) return el("div", {}, ownRole(r), note, el("p", {}, r.uptime_s < 86400
+    ? "None heard since this node started, " + dur(r.uptime_s) + " ago. On a slow radio channel the first one can take 15 minutes or more to appear."
+    : "None heard in the last 24 hours."));
+  const state = (g) => g.serving === false ? el("span", { class: "muted" }, "on standby")
+    : g.in_contact ? el("span", { class: "ok" }, "in contact") : el("span", { class: "muted" }, "out of range");
+  return el("div", {}, ownRole(r), note, table(["Gateway", "Carrier", "Status", "First heard", "Last heard"],
+    r.gateways.map((g) => [nodeRef(g.peer), g.carrier, state(g), dur(g.first_heard_s) + " ago", dur(g.last_heard_s) + " ago"])),
+    r.gateways.some((g) => g.serving === false) ? el("p", { class: "muted" },
+      "On standby: set up as a gateway, but when last heard it was not passing messages to distant areas, for example because it has no internet connection or no radio. Other messages still go through it as usual.") : null);
 }
 // The gateway map: where backbone gateways are and the regions they say they serve,
 // drawn over a bundled world outline (Natural Earth, public domain; /world.json), with
@@ -1188,14 +1193,22 @@ const views = {
   },
   // Internet gateways: the ones heard nearby, the gateway map, and (on a gateway) what
   // another gateway needs to connect to this one.
-  async gateways(v) {
+  async gateways(v, ctx) {
     const [s, r] = await Promise.all([api("GET", "/status"), api("GET", "/router").catch(() => null)]);
     learnNames(r);
     if (!r) { v.replaceChildren(el("p", {}, "The active forwarder has no status to show. Choose the 'dtn' forwarder on the ", pageLink("router", "Router page"), ".")); return; }
-    v.replaceChildren(el("h3", {}, "Gateways heard nearby"), gatewayTable(r));
+    const heard = el("div", {}, gatewayTable(r));
+    v.replaceChildren(el("h3", {}, "Gateways heard nearby"), heard);
     if (r.backbone && r.backbone.map) v.append(el("h3", {}, "Gateway map"), gatewayMap(r.backbone.map));
     if (r.backbone && r.backbone.driver) v.append(thisGateway(s, r));
     else if (s.gateway) v.append(el("p", { class: "muted" }, "Designated a gateway, but no backbone driver is running: add one on the ", pageLink("drivers", "Drivers page"), " to connect to other gateways. Node key ", el("code", {}, s.node_key), "."));
+    // Only the list: the map may be zoomed and the peer block selected.
+    every(ctx, 5000, async () => {
+      const now = await api("GET", "/router");
+      if (ctx.stale() || !now) return;
+      learnNames(now);
+      heard.replaceChildren(gatewayTable(now));
+    });
   },
   async links(v) {
     const [ls, r] = await Promise.all([api("GET", "/links"), api("GET", "/router").catch(() => null)]);
