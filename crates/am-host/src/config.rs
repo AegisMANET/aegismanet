@@ -398,8 +398,9 @@ pub struct ModeSection {
     /// Extra or overriding profiles (`*.toml`).
     #[serde(default)]
     pub profiles_dir: Option<PathBuf>,
-    /// Where the node operates (`cept` or `americas`): decides which licence-free ranges
-    /// of the Aegis frequency plan start switched on. Without it, only 2.4 GHz does.
+    /// Where the node operates, such as `cept` or `americas`: decides which ranges of the
+    /// Aegis frequency plan start switched on. Without it, 2.4 GHz is the only
+    /// licence-free one that does, and the amateur ones are those common to all regions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<crate::frequencies::Region>,
     /// The operator's changes to each profile's frequency table, by profile id
