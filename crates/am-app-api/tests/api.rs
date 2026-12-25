@@ -1481,6 +1481,33 @@ async fn receive_volume_and_gain() {
     assert!(t.node.audio().is_empty() && t.node.config().audio.is_empty());
 }
 
+/// What a software TNC would be started with, and what it printed, are for admins: the
+/// output shows traffic of other stations.
+#[tokio::test]
+async fn software_tncs_are_for_admins() {
+    let mut reg = Registry::with_builtins();
+    reg.set_tnc_programs(Arc::new(|dir, name| {
+        vec![am_host::registry::TncProgram {
+            id: "direwolf",
+            title: "Direwolf",
+            command: format!("direwolf -c {}/{name}.conf", dir.display()),
+            settings: String::new(),
+            found: None,
+            install: "",
+            pty: true,
+        }]
+    }));
+    let t = start_with(reg).await;
+    let h = format!("127.0.0.1:{}", t.port);
+    for path in ["/api/v1/drivers/r/tnc", "/api/v1/drivers/output"] {
+        let (code, _) = req(t.port, "GET", path, &h, Some(&t.user), None).await;
+        assert_eq!(code, 403, "{path}");
+        let (code, out) = req(t.port, "GET", path, &h, Some(&t.admin), None).await;
+        assert_eq!(code, 200, "{path}");
+        assert!(out.contains("/r.conf") || out.contains(r#""lines":[]"#));
+    }
+}
+
 /// One callsign, entered on the person's profile: the station follows its operator's.
 #[tokio::test]
 async fn the_station_uses_its_operators_callsign() {

@@ -13,8 +13,12 @@
 //! | `reference-node` | licence-free | raw KISS data frames | yes (certified module, licence-free limits enforced on the node) |
 //!
 //! On receive the `amateur-tnc` profile keeps only AX.25 UI frames addressed to
-//! `AEGIS`; other people's traffic is dropped, never logged (see the interception notes
-//! in docs/design/host-radio-drivers.md).
+//! `AEGIS`; other people's traffic is dropped (see the interception notes in
+//! docs/design/host-radio-drivers.md). The event log shows what a software TNC prints,
+//! which includes the packets it hears; those lines are kept in memory only.
+//!
+//! With a `[drivers.config.tnc]` table ([`tnc`]) the driver can start a software TNC
+//! itself, as a separate program ([`program`]), and stop it with the link.
 //!
 //! With a `[drivers.config.rig]` table ([`rig`]), the driver reads the radio back over
 //! `rigctld` or FLRig before it transmits, and holds frames while the dial, mode or
@@ -26,7 +30,9 @@ pub mod ax25;
 pub mod detect;
 pub mod driver;
 pub mod kiss;
+pub mod program;
 pub mod rig;
+pub mod tnc;
 
 pub use driver::{KissConfig, LinkConfig, RadioProfile};
 
@@ -44,4 +50,5 @@ pub fn register(r: &mut Registry) {
         Arc::new(driver::KissDriver::from_config),
     );
     r.add_detector(Arc::new(detect::detect));
+    r.set_tnc_programs(Arc::new(tnc::programs));
 }

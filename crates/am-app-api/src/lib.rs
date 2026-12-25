@@ -215,6 +215,8 @@ pub fn router(st: AppState) -> Router {
         .route("/components/{which}", put(h::set_component))
         .route("/drivers", get(h::drivers).post(h::add_driver))
         .route("/drivers/detect", get(h::detect_drivers))
+        .route("/drivers/output", get(h::program_output))
+        .route("/drivers/{name}/tnc", get(h::tnc_programs))
         .route(
             "/drivers/{name}",
             put(h::replace_driver).delete(h::remove_driver),

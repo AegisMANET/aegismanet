@@ -396,7 +396,7 @@ function signedOut(expired) {
   if (eventsAbort) { eventsAbort.abort(); eventsAbort = null; }
   setPending(null);
   for (const v of document.querySelectorAll(".view")) { v.classList.add("hidden"); if (v.id !== "v-events") v.replaceChildren(); }
-  $("#log").textContent = "";
+  logNode.length = 0; logTnc.length = 0; $("#log").textContent = "";
   $("#tabs").replaceChildren();
   $("#subtabs").replaceChildren(); $("#subtabs").classList.add("hidden");
   $("#who").textContent = "";
@@ -610,6 +610,125 @@ function peerSection(d) {
         await api("PUT", "/drivers/" + encodeURIComponent(n), { ...b, enabled: toggled.has(n) ? toggled.get(n) : b.enabled, config: { ...(b.config || {}), peers: edits.get(n) } });
       }
     },
+  };
+}
+
+// The TNC of each amateur radio: what it is, how a software one is started, and the sound
+// card it uses, which is also the one the receive volume is measured on. Staged with the
+// rest of the Drivers page.
+const TNC_TYPES = [["manual", "Manual: I start it myself"], ["direwolf", "Direwolf: the node starts it"], ["graywolf", "Graywolf: the node starts it"], ["hardware", "Hardware TNC"]];
+const DEFAULT_KISS = "127.0.0.1:8001";
+const runsTnc = (cfg) => ["direwolf", "graywolf"].includes(cfg.tnc?.type);
+async function tncSection(d) {
+  const radios = d.instances.filter((i) => i.kind === "kiss" && i.config.profile === "amateur-tnc");
+  if (!radios.length) return { section: "", dirty: () => false, changed: () => [], check: () => {}, apply: async () => {} };
+  const [audio, inputs, found, ...programs] = await Promise.all([
+    api("GET", "/audio").catch(() => ({ radios: {} })), api("GET", "/audio/inputs").then((x) => x.inputs || []).catch(() => []), api("GET", "/drivers/detect").catch(() => []),
+    ...radios.map((i) => api("GET", "/drivers/" + encodeURIComponent(i.name) + "/tnc").then((x) => x.programs).catch(() => []))]);
+  const ports = found.filter((x) => x.port);
+  const pttKey = (p) => (p ? JSON.stringify([p.line, p.port || ""]) : "");
+  const drafts = radios.map((i, n) => {
+    const c = i.config, link = c.link || {}, t = c.tnc || {};
+    const x = { name: i.name, enabled: i.enabled, config: c, programs: new Map(programs[n].map((p) => [p.id, p])),
+      type: t.type || (link.type === "serial" || link.type === "ble" ? "hardware" : "manual"),
+      address: link.type === "tcp" ? link.address : DEFAULT_KISS, path: link.path || "", baud: String(link.baud || 9600),
+      card: audio.radios[i.name]?.input || "", cardName: audio.radios[i.name]?.name || "", ptt: pttKey(t.ptt), commands: {} };
+    for (const p of x.programs.values()) x.commands[p.id] = p.command;
+    if (t.command && t.type in x.commands) x.commands[t.type] = t.command;
+    x.was = key(x); x.cardWas = x.card;
+    return x;
+  });
+  function key(x) {
+    return JSON.stringify([x.type, x.type === "hardware" ? [x.path, x.baud] : x.type === "direwolf" ? [x.ptt, x.commands.direwolf] : [x.address, x.commands[x.type]]]);
+  }
+  const linkChanged = (x) => key(x) !== x.was, cardChanged = (x) => x.type in x.commands && x.card !== x.cardWas;
+  const changed = () => drafts.filter((x) => linkChanged(x) || cardChanged(x)).map((x) => x.name);
+  // The driver's settings with this TNC. The rest stays as it was.
+  const configOf = (x) => {
+    const fail = (what) => new Error("Radio '" + x.name + "': " + what);
+    const cfg = structuredClone(x.config), was = cfg.link || {}, p = x.programs.get(x.type);
+    const address = () => { if (!/^\S+:\d+$/.test(x.address.trim())) throw fail("enter the TNC's address and port, such as " + DEFAULT_KISS + "."); return { type: "tcp", address: x.address.trim() }; };
+    cfg.tnc = { type: x.type };
+    if (x.type === "hardware") {
+      if (x.path || was.type !== "ble") {
+        if (!x.path) throw fail("choose the port the TNC is on.");
+        if (!(Number(x.baud) > 0)) throw fail("enter the speed of the port.");
+        cfg.link = { type: "serial", path: x.path, baud: Number(x.baud) };
+      }
+    } else if (x.type === "direwolf") cfg.link = !p?.pty || (runsTnc(x.config) && was.type === "tcp" && x.config.tnc.type === "direwolf") ? address() : { type: "pty" };
+    else cfg.link = address();
+    if (p) {
+      const c = x.commands[x.type].trim();
+      if (c && c !== p.command) cfg.tnc.command = c;
+      if (x.type === "direwolf" && x.ptt) { const [line, port] = JSON.parse(x.ptt); cfg.tnc.ptt = port ? { line, port } : { line }; }
+    }
+    return cfg;
+  };
+  const pick = (what, value, options, set) => {
+    const s = el("select", { "aria-label": what }, options.map(([k, t]) => { const o = el("option", { value: k }, t); if (k === value) o.selected = true; return o; }));
+    s.addEventListener("change", () => { set(s.value); updateBar(); });
+    return s;
+  };
+  const text = (what, value, attrs, set) => { const i = el("input", { "aria-label": what, spellcheck: "false", ...attrs }); i.value = value; i.addEventListener("input", () => { set(i.value); updateBar(); }); return i; };
+  const boxes = drafts.map((x) => {
+    const box = el("fieldset", {}, el("legend", {}, x.name + (x.enabled ? "" : " (disabled)")));
+    const fields = el("div");
+    const draw = () => {
+      const p = x.programs.get(x.type), of = " of " + x.name, rows = [];
+      const row = (label, field, note) => rows.push(el("span", {}, label), el("div", {}, field, note ? el("div", { class: "muted" }, note) : ""));
+      const address = (note) => row("KISS address", text("KISS address" + of, x.address, { size: 24 }, (v) => { x.address = v; }), note);
+      if (x.type === "manual") address("Where the TNC program you run accepts KISS connections, or a TNC on the network.");
+      if (x.type === "hardware") {
+        const known = ports.some((o) => o.port === x.path);
+        row("Port", pick("Port" + of, x.path, [["", x.config.link?.type === "ble" ? "Bluetooth: " + x.config.link.device : "Choose"], ...(x.path && !known ? [[x.path, x.path + " (not connected)"]] : []), ...ports.map((o) => [o.port, o.label + ", " + o.port])], (v) => { x.path = v; }),
+          "A TNC box, or one built into the radio, on USB, a serial port or a paired Bluetooth serial port. It has its own modem, so there is no sound card to choose.");
+        row("Speed (baud)", text("Speed" + of, x.baud, { size: 8, inputmode: "numeric" }, (v) => { x.baud = v; }), "Most USB devices ignore it.");
+      }
+      if (p) {
+        const known = inputs.some((i) => i.id === x.card);
+        row("Sound card", pick("Sound card" + of, x.card, [["", "Not chosen"], ...(x.card && !known ? [[x.card, (x.cardName || x.card) + " (not connected)"]] : []), ...inputs.map((i) => [i.id, i.name])],
+          (v) => { x.card = v; x.cardName = inputs.find((i) => i.id === v)?.name || x.cardName; }),
+        "The one the radio is connected to. The receive volume on the Frequencies page uses the same choice." + (x.type === "graywolf" ? " Choose the same card in Graywolf." : ""));
+        if (x.type === "direwolf") {
+          const lines = [["", "None: receive only, or the radio keys itself (VOX)"], ...["rts", "dtr"].flatMap((l) => ports.map((o) => [pttKey({ line: l, port: o.port }), l.toUpperCase() + " of " + o.label + ", " + o.port])), [pttKey({ line: "cm108" }), "The sound card's own pin (CM108)"]];
+          if (!lines.some(([k]) => k === x.ptt)) { const [l, port] = JSON.parse(x.ptt); lines.splice(1, 0, [x.ptt, l.toUpperCase() + " of " + port + " (not connected)"]); }
+          row("Push-to-talk", pick("Push-to-talk" + of, x.ptt, lines, (v) => { x.ptt = v; }), "What puts the radio in transmit. Most interface cables, the Digirig included, use RTS.");
+        }
+        if (x.type === "graywolf") address("Where Graywolf accepts KISS connections once you have set that up.");
+        const reset = el("button", { class: "act", type: "button", on: { click: () => { x.commands[x.type] = p.command; draw(); updateBar(); } } }, "Default");
+        const cmd = text("Startup command" + of, x.commands[x.type], { style: "width: min(44rem, 100%); box-sizing: border-box; font-family: ui-monospace, monospace; font-size: .85rem" }, (v) => { x.commands[x.type] = v; });
+        row("Startup command", [cmd, " ", reset], "The node starts this program with its own rights, stops it with the radio, and starts it again if it ends. No shell reads the command.");
+        const install = /^https:/.test(p.install) ? el("a", { href: p.install, target: "_blank", rel: "noreferrer" }, p.install) : el("code", {}, p.install);
+        row(p.title, p.found ? el("span", { class: "ok" }, "found: " + p.found) : [el("span", { class: "warn" }, "not found on this computer. "), "Install it: ", install]);
+        if (x.type === "direwolf") {
+          row("Settings file", el("code", {}, p.settings), "Made when Direwolf first starts. The sound card and push-to-talk above go into its marked lines. Add anything else to the file, or name your own file in the command.");
+          if (!p.pty) row("Network", el("span", { class: "warn" }, "Direwolf accepts connections from other computers on port " + x.address.split(":").pop() + ". Block that port in this computer's firewall, or others on your network can transmit through your radio."));
+        } else row("First time", el("div", {}, "Open Graywolf's own page, ", el("a", { href: "http://127.0.0.1:8080", target: "_blank", rel: "noreferrer" }, "http://127.0.0.1:8080"), ", on the node's computer. Set up its sound card, push-to-talk and channel there, then add a TCP KISS interface on the port above, limited to this computer. It keeps these in ", el("code", {}, p.settings), "."));
+        rows.push(el("span"), el("div", { class: "muted" }, "On a Mac, allow the microphone when asked. The microphone indicator stays on while the program runs. What it prints is in the ", pageLink("events", "Event log"), "."));
+      }
+      fields.replaceChildren(el("div", { class: "formgrid" }, rows));
+    };
+    draw();
+    box.append(el("div", { class: "toolbar" }, el("label", {}, "TNC type ", pick("TNC type of " + x.name, x.type, TNC_TYPES, (v) => { x.type = v; draw(); }))), fields);
+    return box;
+  });
+  return {
+    section: el("div", {}, el("h3", {}, "Radios and their TNCs"), el("p", { class: "muted" }, "A TNC turns messages into sound for the radio and back. Applying a change here restarts the radio's link."), boxes),
+    changed,
+    dirty: () => changed().length > 0,
+    check: (edited) => {
+      for (const n of changed()) if (edited && edited.name === n) throw new Error("Radio '" + n + "' has TNC changes and is open in the editor: apply one, then the other.");
+      for (const x of drafts) if (linkChanged(x)) configOf(x);
+    },
+    apply: async (toggled, removed) => {
+      for (const x of drafts) {
+        if (removed.has(x.name)) continue;
+        const path = encodeURIComponent(x.name);
+        if (cardChanged(x)) { await api("PUT", "/audio/" + path, x.card ? { input: x.card, name: x.cardName, auto_gain: false } : null); x.cardWas = x.card; }
+        if (linkChanged(x)) { await api("PUT", "/drivers/" + path, { name: x.name, kind: "kiss", enabled: toggled.has(x.name) ? toggled.get(x.name) : x.enabled, config: configOf(x) }); x.was = key(x); }
+      }
+    },
+    handled: () => drafts.filter(linkChanged).map((x) => x.name),
   };
 }
 
@@ -1075,17 +1194,18 @@ const views = {
       });
       return tr;
     });
-    const peers = peerSection(d);
+    const peers = peerSection(d), tncs = me.admin ? await tncSection(d) : null;
     if (ctx.stale()) return;
     if (me.admin) setPending({
-      dirty: () => toggled.size > 0 || removed.size > 0 || ta.value !== loaded || peers.dirty(),
+      dirty: () => toggled.size > 0 || removed.size > 0 || ta.value !== loaded || peers.dirty() || tncs.dirty(),
       apply: async () => {
         let edited = null;
         if (ta.value !== loaded) {
           try { edited = JSON.parse(ta.value); } catch (e) { throw new Error("Driver editor: not valid JSON: " + e.message); }
         }
         peers.check(edited);
-        const viaPeers = new Set(peers.changed());
+        tncs.check(edited);
+        const viaPeers = new Set([...peers.changed(), ...tncs.handled()]);
         for (const n of removed) await api("DELETE", "/drivers/" + encodeURIComponent(n));
         for (const [n, en] of toggled) {
           if (removed.has(n) || viaPeers.has(n) || (edited && edited.name === n)) continue;
@@ -1096,6 +1216,7 @@ const views = {
           else await api("POST", "/drivers", edited);
         }
         await peers.apply(body, toggled, removed);
+        await tncs.apply(toggled, removed);
       },
     });
     // Attached-device detection: Use puts a suggestion in the editor as a new driver.
@@ -1111,10 +1232,12 @@ const views = {
     };
     v.replaceChildren(
       table(["Instance", "Kind", "Enabled", "State", "Detail", ""], rows),
+      me.admin ? tncs.section : "",
       me.admin ? peers.section : "",
       me.admin ? el("fieldset", {}, legend, ta, el("button", { class: "act", on: { click: () => load(null, blank, true) } }, "Clear editor")) : "",
       me.admin ? el("fieldset", {}, el("legend", {}, "Attached radios and TNCs"),
-        el("button", { class: "act", on: { click: detect } }, "Detect"), found) : "",
+        el("button", { class: "act", on: { click: detect } }, "Detect"), " ",
+        el("button", { class: "act", on: { click: () => open(null, JSON.stringify({ name: d.instances.some((i) => i.name === "tnc") ? "tnc-2" : "tnc", kind: "kiss", enabled: false, config: { link: { type: "tcp", address: DEFAULT_KISS }, profile: "amateur-tnc" } }, null, 2), false) } }, "Add a radio with a TNC"), found) : "",
       el("h3", {}, "Driver kinds in this build"),
       table(["Kind", "Interface", ""], d.kinds.map((k) => [k.kind, k.interface, k.summary])));
     if (me.admin) v.append(...hostHardware(await api("GET", "/interfaces"), d.instances, open));
@@ -1478,7 +1601,7 @@ const views = {
       x.was = radioKey(x);
       // A modem program reached over TCP decodes sound from an input of this computer. A
       // hardware TNC hears the radio itself.
-      x.volume = i.config.link?.type === "tcp" ? volumeMeter(i.name, ro) : null;
+      x.volume = i.config.link?.type === "tcp" || runsTnc(i.config) ? volumeMeter(i.name, ro) : null;
       return x;
     });
     // The driver's settings with this radio type and channel. The rest stays as it was.
@@ -1557,7 +1680,7 @@ const views = {
               return [b, el("strong", {}, mhz(c.dial)), c.mode || (modem ? "" : "\u2013"), [c.modulation, c.speed == null ? "" : c.speed + " bit/s", c.coding, khz(c.width) + " kHz wide"].filter(Boolean).join(", "),
                 [c.band + ": " + c.name, c.calling ? el("span", { class: "muted" }, " calling channel") : "", toCheck(c), c.note ? el("div", { class: "note muted" }, c.note) : ""]];
             })),
-            auto ? el("p", { class: "muted" }, "The node cannot set the modem. Set it as shown.") : "")
+            auto && x.config.tnc?.type !== "direwolf" ? el("p", { class: "muted" }, "The node cannot set the modem. Set it as shown.") : "")
             : el("p", { class: "warn" }, "No channel for this radio is switched on in the mode profile in use, " + (draft.get(f.active)?.title || f.active) + ". Switch on a band that has channels below, or add a range and channels of your own."),
           set != null && !on ? el("p", { class: "warn" }, "It is set to " + mhz(set) + " MHz, which is not one of these channels. Nodes that follow the channel plan will not hear it there.") : "",
           x.volume ? x.volume.box : "");
@@ -1936,7 +2059,7 @@ const views = {
       el("p", {}, "Find someone's full address from their name. People listed at any node appear once a gateway has heard of them. A node that is not a gateway asks the gateways over the mesh."),
       q, " ", el("button", { class: "act", on: { click: find } }, "Look up"), out);
   },
-  async events() {},
+  async events() { drawLog(); },
 };
 
 // ---- menu and navigation -----------------------------------------------------------
@@ -2039,8 +2162,28 @@ function onEvent(data) {
   if ((kind === "message" || kind === "message-state") && pageCtx && pageCtx.onMessage) {
     const f = pageCtx.onMessage; clearTimeout(msgTimer); msgTimer = setTimeout(f, 300);
   }
-  const log = $("#log"); log.textContent = new Date().toLocaleTimeString() + " " + data + "\n" + log.textContent.slice(0, 20000);
+  if (kind === "program-output") logProgram(ev, Date.now());
+  else { logNode.unshift([Date.now(), data]); logNode.length = Math.min(logNode.length, 300); }
+  logChanged();
 }
+// The Event log: the node's own events, and what software TNCs print. Each has its own
+// room, so a busy channel cannot push the node's events out. Newest first.
+const logNode = [], logTnc = [];
+let logTimer = null;
+function logProgram(l, at) {
+  // The same line can come from the stream and from what was kept.
+  const id = l.at_ms + "/" + l.seq;
+  if (logTnc.some((x) => x[2] === id)) return;
+  logTnc.unshift([at, "[" + l.name + ": " + l.program + "] " + l.line, id]); logTnc.length = Math.min(logTnc.length, 300);
+}
+function logChanged() {
+  if (current === "events" && !logTimer) logTimer = setTimeout(() => { logTimer = null; drawLog(); }, 250);
+}
+function drawLog() {
+  const all = $("#log-tnc").checked ? [...logNode, ...logTnc].sort((a, b) => b[0] - a[0]) : logNode;
+  $("#log").textContent = all.map(([at, t]) => new Date(at).toLocaleTimeString() + " " + t).join("\n");
+}
+$("#log-tnc").addEventListener("change", drawLog);
 async function events() {
   // EventSource cannot send an Authorization header, so read the SSE stream with fetch.
   const sent = token;
@@ -2051,6 +2194,8 @@ async function events() {
       if (r.status === 401) { if (sent === token) signedOut(true); return; }
       if (!r.ok) throw new Error("HTTP " + r.status);
       $("#conn").classList.add("hidden");
+      // What was printed before this page was open, such as why a TNC did not start.
+      if (me.admin) api("GET", "/drivers/output").then((o) => { for (const l of o.lines) logProgram(l, l.at_ms); logTnc.sort((a, b) => b[0] - a[0]); logChanged(); }).catch(() => {});
       delay = 2000;
       const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
       for (;;) {

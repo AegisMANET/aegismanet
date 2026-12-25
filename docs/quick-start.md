@@ -338,6 +338,31 @@ Drivers for attached radios exist and are off by default. Before you connect a
 transmitter, read [Radio licensing](design/radio-licensing.md). You are responsible for
 operating legally where you are.
 
+### Let the node start the TNC program
+
+A radio on a sound card needs a program that turns messages into sound and back, called a
+software TNC. On **Radio**, **Drivers**, each radio has a **TNC type**:
+
+| Type | What it is |
+| --- | --- |
+| Manual | A program you start yourself, or a TNC on the network. You give its address |
+| Direwolf | The node starts [Direwolf](https://github.com/wb2osz/direwolf), which you install first |
+| Graywolf | The node starts [Graywolf](https://github.com/chrissnell/graywolf), which you install first and set up on its own page |
+| Hardware TNC | A TNC box, or one built into the radio, on a serial or USB port |
+
+For Direwolf, choose the sound card and the push-to-talk line. The node makes a settings
+file for it in its data folder when it first starts it, and changes only the marked lines in
+it after that. If you edit those lines too, the node leaves the whole file alone. The
+**Startup command** can name a file of your own instead. Any administrator of the node can
+change that command, and it runs with the node's rights.
+
+Except on Windows, the node reaches Direwolf in a way that other computers cannot. A
+Direwolf that you start yourself, or any on Windows, accepts connections from the whole
+network on its KISS port: block that port in the computer's firewall.
+
+What the program prints is in the **Event log**, kept in memory only. That includes the
+packets it hears from other stations.
+
 ### Set the receive volume
 
 A radio connected through a sound interface needs its volume set by hand each time it is
@@ -356,8 +381,9 @@ for a radio that overloads the input at the lowest gain.
 - **Windows:** the volume is shown, but the gain can only be set in the Windows sound
   settings.
 - **Linux:** needs the package `alsa-utils`. A sound card opened in the usual way serves one
-  program at a time, so have Direwolf share its input. In `direwolf.conf`, with your card's
-  name from `arecord -l` in place of `Device`:
+  program at a time, so have Direwolf share its input. The settings file that the node
+  makes does this. In a `direwolf.conf` of your own, with your card's name from
+  `arecord -l` in place of `Device`:
 
   ```
   ADEVICE dsnoop:CARD=Device,DEV=0 plughw:CARD=Device,DEV=0
