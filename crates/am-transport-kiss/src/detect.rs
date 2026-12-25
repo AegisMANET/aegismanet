@@ -57,8 +57,7 @@ pub fn classify(port: &PortInfo) -> Option<DetectedDevice> {
     {
         return None;
     }
-    const KISS_MENU: &str =
-        "Turn on the radio's KISS mode in its menu first, and set your callsign.";
+    const KISS_MENU: &str = "Turn on the radio's KISS mode in its menu first.";
     let (label, confidence, note, suggest) = match &port.attach {
         Attach::Usb {
             vid,
@@ -108,12 +107,7 @@ pub fn classify(port: &PortInfo) -> Option<DetectedDevice> {
                     || text.contains("mobilinkd")
                     || text.contains("nino") =>
                 {
-                    (
-                        named,
-                        Confidence::Likely,
-                        Some("Set your callsign.".into()),
-                        true,
-                    )
+                    (named, Confidence::Likely, None, true)
                 }
                 (0x0403, _) | (0x10c4, _) | (0x1a86, _) | (0x067b, _) | (0x04d8, 0x00dd) => {
                     let chip = match vid {
@@ -238,7 +232,7 @@ pub fn detect() -> Vec<DetectedDevice> {
             label: "KISS over TCP (Direwolf's default port)".into(),
             detail: DIREWOLF_KISS.into(),
             confidence: Confidence::Likely,
-            note: Some("Set your callsign.".into()),
+            note: None,
             driver: Some(tcp_driver(DIREWOLF_KISS)),
         });
     }

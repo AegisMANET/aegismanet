@@ -390,8 +390,8 @@ fn chat() -> am_host::Submission {
     .unwrap()
 }
 
-/// Issue 75: the on-air callsign is the operator's, with the driver's SSID; a driver
-/// callsign that is not the operator's stops the link transmitting.
+/// Issue 75: the on-air callsign is the operator's, with the driver's SSID. A callsign in
+/// the driver's own settings, from an earlier version, gives only its SSID.
 #[tokio::test]
 async fn the_operator_callsign_goes_on_air() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -411,11 +411,11 @@ async fn the_operator_callsign_goes_on_air() {
     assert!(got.iter().all(|(src, _)| src == "EA4XX-7"), "{got:?}");
     n.shutdown();
 
-    // A driver callsign of another station: nothing goes out, and the operator is told.
+    // A driver callsign from before the operator's changed.
     let n = node_with(
         port,
         "amateur-tnc",
-        Some("EA4YY"),
+        Some("EA4YY-3"),
         "frequency_hz = 144_800_000\n",
     )
     .await;
@@ -425,9 +425,9 @@ async fn the_operator_callsign_goes_on_air() {
     wait_link(&n).await;
     n.submit(&am_host::Principal::user("u"), chat(), None)
         .unwrap();
-    assert!(tnc_frames(&mut tnc, 1000).await.is_empty());
-    let d = n.drivers()[0].status.detail.clone();
-    assert!(d.contains("not the operator's"), "{d}");
+    let got = tnc_frames(&mut tnc, 1500).await;
+    assert!(!got.is_empty());
+    assert!(got.iter().all(|(src, _)| src == "EA4XX-3"), "{got:?}");
     n.shutdown();
 }
 
@@ -451,6 +451,13 @@ async fn a_portable_callsign_is_sent_in_an_id_frame() {
         1,
         "one ID frame, not one per frame"
     );
+
+    // The operator changes the callsign: the next transmission identifies with the new one.
+    n.enable_amateur("EA8/W1ABC/P", true, "licensed").unwrap();
+    n.submit(&am_host::Principal::user("u"), chat(), None)
+        .unwrap();
+    let got = tnc_frames(&mut tnc, 2500).await;
+    assert_eq!(got[0], ("W1ABC".to_string(), b"DE EA8/W1ABC/P".to_vec()));
     n.shutdown();
 }
 
