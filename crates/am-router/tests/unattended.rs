@@ -37,6 +37,13 @@ async fn ham_node(medium: &str, unattended: UnattendedMode) -> Node {
     n
 }
 
+/// Bring the link up again. A node introduces itself when a link comes up, and here the
+/// first time may have been before amateur mode was on, when it could not transmit.
+fn link_up_again(n: &Node) {
+    let d = n.config().drivers[0].clone();
+    n.replace_driver("air", d).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_respond_only_node_sends_nothing_unprompted() {
     let m = format!(
@@ -45,10 +52,12 @@ async fn a_respond_only_node_sends_nothing_unprompted() {
     );
     // b: unattended, respond-only.
     let b = ham_node(&m, UnattendedMode::RespondOnly).await;
+    link_up_again(&b);
     tokio::time::sleep(Duration::from_millis(100)).await;
     // a: attended, sending as usual.
     let a = ham_node(&m, UnattendedMode::Off).await;
     a.set_attended(true);
+    link_up_again(&a);
     tokio::time::sleep(Duration::from_millis(3_000)).await;
 
     let link = &b.links()[0];
