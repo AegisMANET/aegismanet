@@ -32,7 +32,8 @@ Not tested yet:
 - receiving a packet through these radios (only the hiss of an empty channel was heard);
 - long packets (the node sends up to 240 bytes in one);
 - messages between two nodes over the radio;
-- range.
+- range;
+- the CHIRP file for the UV-5RM Plus, on a real radio.
 
 `am-node` can also use other TNCs that speak the KISS protocol, over TCP or a serial port.
 They get a page here once someone has used them on the air. If you do,
