@@ -827,6 +827,8 @@ pub async fn amateur_info(State(st): State<AppState>, h: HeaderMap) -> R {
     let op = st.node.config().operator;
     Ok(Json(json!({
         "enabled": op.licensed(),
+        // The part that packet radio (AX.25) addresses carry.
+        "home_call": op.callsign.as_deref().map(am_host::station_id::home_call),
         "callsign": op.callsign,
         // The caller is the operator: the station's callsign follows their profile's.
         "own": p.person.is_some_and(|x| st.node.is_station_operator(&x.identity_id)),

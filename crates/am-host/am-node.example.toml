@@ -126,6 +126,7 @@ enabled = false
 [drivers.config]
 link = { type = "tcp", address = "127.0.0.1:8001" }   # Direwolf; or { type = "serial", path = "/dev/ttyUSB0", baud = 9600 }
 profile = "amateur-tnc"
+# ssid = 1                  # optional, 1 to 15: with several radios on the air under one callsign
 # frequency_hz = 144800000
 # [drivers.config.rig]        # read the radio back before transmitting (rigctld or FLRig)
 # kind = "rigctld"

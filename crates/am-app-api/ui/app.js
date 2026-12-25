@@ -14,6 +14,29 @@ function el(tag, attrs = {}, ...kids) {
   for (const k of kids.flat(Infinity)) if (k != null) e.append(k instanceof Node ? k : String(k));
   return e;
 }
+// A circled question mark that explains something in a popup: on hover, and on a click, tap
+// or key press, which keep it open until the next one, Escape, or a move elsewhere.
+let tips = 0;
+function helpTip(about, ...paragraphs) {
+  const id = "tip-" + ++tips;
+  const tip = el("div", { class: "tip hidden", role: "tooltip", id }, paragraphs.map((t) => el("p", {}, t)));
+  const btn = el("button", { type: "button", "aria-label": about, "aria-describedby": id }, "?");
+  const box = el("span", { class: "help" }, btn, tip);
+  let pinned = false;
+  const open = (on) => {
+    tip.classList.toggle("hidden", !on);
+    tip.style.left = "0";
+    // Keep it inside a narrow window.
+    if (on) tip.style.left = Math.min(0, document.documentElement.clientWidth - 8 - tip.getBoundingClientRect().right) + "px";
+  };
+  const close = () => { pinned = false; open(false); };
+  btn.addEventListener("click", () => { pinned = !pinned; open(pinned); btn.focus(); });
+  btn.addEventListener("blur", close);
+  box.addEventListener("mouseenter", () => open(true));
+  box.addEventListener("mouseleave", () => { if (!pinned) open(false); });
+  box.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  return box;
+}
 function table(head, rows) {
   return el("table", {}, el("tr", {}, head.map((h) => el("th", {}, h))), rows.map((r) => el("tr", {}, r.map((c) => el("td", {}, c)))));
 }
@@ -1075,7 +1098,7 @@ const views = {
   },
   // Radio Policy: the mode profile, emergencies, amateur mode and unattended operation.
   async policy(v, ctx) {
-    const [p, op, s, am, self] = await Promise.all([api("GET", "/profiles"), api("GET", "/operator"), api("GET", "/status"), api("GET", "/amateur"), api("GET", "/persons/me/identity")]);
+    const [p, op, s, am, self, drv] = await Promise.all([api("GET", "/profiles"), api("GET", "/operator"), api("GET", "/status"), api("GET", "/amateur"), api("GET", "/persons/me/identity"), api("GET", "/drivers")]);
     if (ctx.stale()) return;
     // Everyone sees the settings; only an admin can change them.
     const ro = !me.admin;
@@ -1142,9 +1165,41 @@ const views = {
       : am.own && self.callsign === am.callsign ? [el("p", {}, "This is your callsign. ", pageLink("me", "Change it on My identity"), ".")]
       : self.callsign ? [el("p", {}, (am.own ? "The callsign on your profile is now " : "Your own callsign is ") + self.callsign + ". ", pageLink("me", "Change it on My identity"), "."), ...useMine()]
       : [el("p", {}, "To use your own callsign here, ", pageLink("me", "enter it on My identity"), " first.")];
+    // The SSID is each packet radio's own, so that several nodes can use one callsign. It is
+    // kept in the radio's driver settings; older ones may have it at the end of `callsign`.
+    const ssids = drv.instances.filter((i) => i.kind === "kiss" && i.config.profile === "amateur-tnc").map((i) => {
+      const was = Number(i.config.ssid ?? /-(\d+)$/.exec(i.config.callsign || "")?.[1] ?? 0);
+      const pick = el("select", { "aria-label": "SSID of " + i.name }, Array.from({ length: 16 }, (_, n) => {
+        const o = el("option", { value: String(n) }, n ? String(n) : "None"); if (n === was) o.selected = true; return o; }));
+      pick.disabled = ro;
+      const sent = el("strong");
+      const show = () => { sent.textContent = am.home_call + (pick.value === "0" ? "" : "-" + pick.value); };
+      show();
+      const x = { i, pick, sent, changed: () => Number(pick.value) !== was };
+      pick.addEventListener("change", () => { pick.classList.toggle("changed", x.changed()); show(); updateBar(); });
+      return x;
+    });
+    const applySsid = ({ i, pick }) => {
+      const config = { ...i.config };
+      delete config.callsign; delete config.ssid; // the driver no longer uses a callsign of its own
+      if (pick.value !== "0") config.ssid = Number(pick.value);
+      return api("PUT", "/drivers/" + encodeURIComponent(i.name), { name: i.name, kind: i.kind, enabled: i.enabled, config });
+    };
+    const ssidHelp = () => helpTip("What is the SSID?",
+      "The SSID is a number from 1 to 15 sent after your callsign, as in " + (am.home_call || "N0CALL") + "-1. It shows which of your radios sent a packet.",
+      "Use it if you have more than one radio on the air under the same callsign, whether on separate nodes or on one computer. Give each radio a different number.",
+      "It is optional. If you have only one radio on the air, leave it at None. Nodes tell each other apart without it.");
+    const onAirCall = ["On. The callsign on air is ", el("strong", {}, am.callsign)];
+    const declared = "Declared " + new Date(am.declared_ms).toLocaleString() + ".";
+    const station = ssids.length === 1
+      ? [el("div", { class: "toolbar" }, el("span", {}, onAirCall), el("span", {}, el("label", {}, "SSID ", ssids[0].pick), " ", ssidHelp())),
+        el("p", { class: "muted" }, "Packets are sent as ", ssids[0].sent, ". " + declared)]
+      : [el("p", {}, onAirCall, ". " + declared),
+        ssids.length ? table(["Radio", ["SSID ", ssidHelp()], "Packets are sent as"], ssids.map((x) => [x.i.name + (x.i.enabled ? "" : " (off)"), x.pick, x.sent]))
+          : el("p", { class: "muted" }, "An SSID can be added here once a packet radio is set up on the ", me.admin ? pageLink("drivers", "Drivers page") : "Drivers page", ". ", ssidHelp())];
     const amateur = am.enabled
       ? el("fieldset", {}, el("legend", {}, "Amateur mode"),
-          el("p", {}, "On. The callsign on air is ", el("strong", {}, am.callsign), ", declared " + new Date(am.declared_ms).toLocaleString() + "."),
+          ...station,
           ...stationCall,
           ro ? "" : el("button", { class: "act", on: { click: () => amateurAct("DELETE") } }, "Turn amateur mode off"))
       : el("fieldset", {}, el("legend", {}, "Amateur mode"),
@@ -1178,10 +1233,11 @@ const views = {
     sel.addEventListener("change", () => { sel.classList.toggle("changed", sel.value !== p.active); describe(); updateBar(); });
     const changed = () => unattended.filter((u) => u.sel.value !== u.was);
     setPending({
-      dirty: () => sel.value !== p.active || carry.value !== op.third_party || changed().length > 0,
+      dirty: () => sel.value !== p.active || carry.value !== op.third_party || changed().length > 0 || ssids.some((x) => x.changed()),
       apply: async () => {
         for (const u of changed()) await api("PUT", "/operator/unattended", { link: u.link, mode: u.sel.value });
         if (carry.value !== op.third_party) await api("PUT", "/operator/third-party", { carry: carry.value });
+        for (const x of ssids) if (x.changed()) await applySsid(x);
         if (sel.value !== p.active) await api("PUT", "/profile", { id: sel.value });
       },
     });

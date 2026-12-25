@@ -70,6 +70,10 @@
   .vbar .peak { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: CanvasText; opacity: .45; }
   .volume .hidden { display: none; }
   .volume .ticks { position: relative; height: 1.2rem; font-size: .8rem; opacity: .7; } .volume .ticks span { position: absolute; transform: translateX(-50%); }
+  .help { position: relative; display: inline-block; }
+  .help button { width: 1.4rem; height: 1.4rem; padding: 0; border: 1px solid currentColor; border-radius: 50%; background: none; color: inherit; font: 600 .85rem/1 system-ui, sans-serif; cursor: help; }
+  .help .tip { position: absolute; z-index: 5; top: calc(100% + .4rem); left: 0; width: max-content; max-width: min(24rem, 85vw); padding: .3rem .8rem; background: Canvas; color: CanvasText; border: 1px solid GrayText; border-radius: 6px; box-shadow: 0 4px 16px #0006; font-size: .9rem; font-weight: normal; text-align: left; white-space: normal; }
+  .help .tip.hidden { display: none; } .help .tip p { margin: .5rem 0; }
   .toolbar .about { flex: 1 1 20rem; max-width: 46rem; margin: 0; }
   .toolbar { display: flex; flex-wrap: wrap; gap: .4rem 1.5rem; align-items: center; margin: .5rem 0; }
   .formgrid { display: grid; grid-template-columns: max-content 1fr; gap: .3rem .6rem; align-items: start; margin: .5rem 0; }
