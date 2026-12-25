@@ -14,7 +14,8 @@ point: your radios, distances and people are different, so change whatever doesn
 >
 > <!-- Update this line once two nodes have exchanged messages by radio. -->
 > **Step A below is not proven yet:** no message has crossed between two of our nodes by
-> radio. We are testing that now.
+> radio. We are testing that now. See [what has been
+> tested](radios/index.md#what-has-been-tested).
 
 ## What the node does, and what people do
 
@@ -45,8 +46,8 @@ each node was last heard under **Network**, **Nodes in contact**.
 
 If a radio link is already running, step A starts by itself. These points are easy to miss:
 
-- **Set up and test the radio now.** See [Add a radio](quick-start.md#5-add-a-radio). Every
-  station needs the same channel settings.
+- **Set up and test the radio now.** [Tested radios and TNCs](radios/index.md) has the
+  settings for the hardware we have used. Every station needs the same channel settings.
 - **Decide what the radio does when nobody is there.** Amateur links don't transmit in
   unattended operation until the operator allows it, under **Radio**, **Radio Policy**.
 - **Decide whose messages amateur links carry.** By default, messages from people without a
