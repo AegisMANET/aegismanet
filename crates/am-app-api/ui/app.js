@@ -228,16 +228,20 @@ function cellInfo(c, g, source) {
     ["Record expires in", g.expires_in_min + " min"]);
   return el("div", {}, ...parts, table(["", ""], rows));
 }
-function gatewayMap(map) {
+function gatewayMap(map, heard) {
   const gws = map.gateways || [];
+  // Off a gateway the map comes only from local links, so one heard over radio is missing.
+  const off = map.source === "catalog" ? [] : heard.filter((g) => !gws.some((m) => m.node_id === g.peer));
+  const unplaced = off.length ? el("p", {}, "Not on the map: ", off.map((g, i) => [i ? ", " : "", nodeRef(g.peer)]),
+    ". This node does not know where " + (off.length > 1 ? "they are" : "it is") + ": gateways send their location only while they serve, and only over local links, not long-range radio.") : null;
   const intro = el("p", { class: "muted" },
     (map.source === "catalog"
       ? "From this gateway's backbone catalog. Colours are organisations whose gateway credential this gateway checked; grey has none. "
       : "Learned from neighbours on local links (LAN, Wi-Fi, BLE), never over long-range radio. Each record is signed by its gateway, but credentials are checked only on gateways, so all are grey here. ") +
     "Small hexagons are where each gateway is, to about 17 km; large ones are the regions it says it serves. That is a claim, not measured radio coverage.");
-  if (!gws.length) return el("div", {}, intro, el("p", { class: "muted" }, map.source === "catalog"
+  if (!gws.length) return el("div", {}, intro, unplaced || el("p", { class: "muted" }, map.source === "catalog"
     ? "The catalog is empty: no other gateway is connected yet."
-    : "No gateways known yet. They appear once a neighbour on a local link has the map, or this node is near a gateway."));
+    : "No gateways known yet. They appear once this node hears of them over a local link."));
   const out = map.outlines || {};
   const lat0 = gws.reduce((a, g) => a + g.center[0], 0) / gws.length;
   const k = Math.cos(lat0 * Math.PI / 180);
@@ -338,7 +342,7 @@ function gatewayMap(map) {
     el("span", {}, el("span", { style: "color: " + orgColour(g.org) }, "\u2b22 "), nodeRef(g.node_id), g.me ? " (this gateway)" : ""),
     egressText(g.egress), g.regions.length, g.org ? el("code", {}, g.org) : el("span", { class: "muted" }, map.source === "catalog" ? "none" : "not checked here"),
     g.expires_in_min + " min"]);
-  return el("div", {}, intro, map_,
+  return el("div", {}, intro, unplaced, map_,
     el("div", {}, el("button", { class: "act", on: { click: () => { vb = fit.slice(); apply(); } } }, "Fit gateways"),
       el("span", { class: "muted" }, " Scroll to zoom, drag to move, click for cells and details.")),
     info,
@@ -1199,15 +1203,19 @@ const views = {
     if (!r) { v.replaceChildren(el("p", {}, "The active forwarder has no status to show. Choose the 'dtn' forwarder on the ", pageLink("router", "Router page"), ".")); return; }
     const heard = el("div", {}, gatewayTable(r));
     v.replaceChildren(el("h3", {}, "Gateways heard nearby"), heard);
-    if (r.backbone && r.backbone.map) v.append(el("h3", {}, "Gateway map"), gatewayMap(r.backbone.map));
+    const map = el("div", {});
+    const drawMap = (x) => { if (x.backbone && x.backbone.map) map.replaceChildren(el("h3", {}, "Gateway map"), gatewayMap(x.backbone.map, x.gateways)); };
+    drawMap(r); v.append(map);
     if (r.backbone && r.backbone.driver) v.append(thisGateway(s, r));
     else if (s.gateway) v.append(el("p", { class: "muted" }, "Designated a gateway, but no backbone driver is running: add one on the ", pageLink("drivers", "Drivers page"), " to connect to other gateways. Node key ", el("code", {}, s.node_key), "."));
-    // Only the list: the map may be zoomed and the peer block selected.
+    // The list, and the map until it is drawn: then it may be zoomed. The peer block may
+    // be selected, so it stays.
     every(ctx, 5000, async () => {
       const now = await api("GET", "/router");
       if (ctx.stale() || !now) return;
       learnNames(now);
       heard.replaceChildren(gatewayTable(now));
+      if (!map.querySelector("svg")) drawMap(now);
     });
   },
   async links(v) {
