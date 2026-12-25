@@ -117,9 +117,10 @@ On the node's web page, <http://127.0.0.1:8470/>:
 3. **Radio**, **Drivers:** a new node lists the driver `tnc`, switched off. Tick
    **Enabled** and press **Apply and Save**. The state changes to `running`.
 
-   If there is no `tnc`, press **Detect** and then **Use** beside **KISS over TCP
-   (Direwolf's default port)**, and **Apply and Save**. Don't use an entry called **USB
-   serial adapter (Silicon Labs)**: that is the Digirig's transmit switch, not a TNC.
+   If there is no `tnc`, go to **Add a driver** on the same page. Press **Find what is
+   plugged in** and then **Use** beside **KISS over TCP (Direwolf's default port)**, and
+   **Apply and Save**. Don't use an entry called **USB serial adapter (Silicon Labs)**:
+   that is the Digirig's transmit switch, not a TNC.
 4. **Radio**, **Frequencies:** for `tnc`, set **Radio type** to **VHF/UHF**, choose the
    channel your radio is tuned to, and press **Apply and Save**. For 2 m that is
    144.9375 MHz, **AFSK mesh**.
@@ -223,7 +224,8 @@ On macOS and Linux, Direwolf opens no network port this way, so step 3 isn't nee
    need a `direwolf.conf`.
 2. If Direwolf is already running in a terminal, stop it with Ctrl-C.
 3. Do parts 1 and 2 of [step 5](#5-configure-am-node), for your callsign and amateur mode.
-4. On **Radio**, **Drivers**, under **Radios and their TNCs**, set for `tnc`:
+4. On **Radio**, **Drivers**, under **Radios and their TNCs**, set the following for `tnc`.
+   If there is no `tnc`, press **Add a radio with a TNC** further down and then **Apply**.
    - **TNC type:** **Direwolf**.
    - **Sound card:** **USB Audio Device**. The receive volume uses the same choice.
    - **Push-to-talk:** the entry that starts with **Likely a Digirig**. If several start

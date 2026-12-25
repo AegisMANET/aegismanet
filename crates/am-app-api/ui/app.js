@@ -551,6 +551,7 @@ function hostHardware(p, instances, open) {
   const ble = p.ble || {};
   return [
     el("h3", {}, "This computer's network hardware"),
+    el("p", { class: "muted" }, "Use fills in the form to add a driver for that interface."),
     table(["", ""], [
       ["Operating system", p.os || "unknown"],
       ["Bluetooth LE", ble.backend && ble.backend !== "none"
@@ -1233,11 +1234,15 @@ const views = {
     let editing = null, loaded = blank;
     const ta = el("textarea", { rows: 10, spellcheck: "false" }); ta.value = blank;
     const legend = el("legend", {});
-    const label = () => { legend.textContent = editing ? "Edit driver '" + editing + "' (JSON)" : "Add a driver (JSON)"; };
+    // The form for a new driver, or for one from the table. Out of sight until it is needed.
+    const form = el("fieldset", { class: "hidden" }, legend,
+      el("p", { class: "muted" }, "Check the name and the settings, then press Apply or Apply and Save at the bottom of the page."), ta,
+      el("button", { class: "act", type: "button", on: { click: () => { load(null, blank, true); form.classList.add("hidden"); } } }, "Cancel"));
+    const label = () => { legend.textContent = editing ? "Edit driver '" + editing + "' (JSON)" : "New driver (JSON)"; };
     const load = (name, text, fresh) => { editing = name; ta.value = text; loaded = fresh ? text : blank; label(); updateBar(); };
     const open = (name, text, fresh) => {
       if (ta.value !== loaded && !confirm("Discard the edits in the driver editor?")) return;
-      load(name, text, fresh); ta.scrollIntoView({ block: "center", behavior: "smooth" }); ta.focus();
+      load(name, text, fresh); form.classList.remove("hidden"); ta.setSelectionRange(0, 0); ta.scrollTop = 0; ta.scrollIntoView({ block: "center", behavior: "smooth" }); ta.focus();
     };
     ta.addEventListener("input", updateBar);
     label();
@@ -1290,20 +1295,31 @@ const views = {
     const detect = async () => {
       found.replaceChildren(el("p", { class: "muted" }, "Looking…"));
       const ds = await api("GET", "/drivers/detect");
-      if (!ds.length) { found.replaceChildren(el("p", { class: "muted" }, "Nothing found. Plug the radio or TNC in, or start Direwolf, and try again.")); return; }
+      if (!ds.length) { found.replaceChildren(el("p", { class: "muted" }, "Nothing found. Plug the radio or TNC in and try again.")); return; }
+      // What a driver from the table already has: its port, its push-to-talk line or its address.
+      const usedBy = (x) => d.instances.find((i) => { const c = i.config || {}; return [c.link?.path, c.link?.address, c.tnc?.ptt?.port].includes(x.port || x.detail); });
       const cls = { likely: "ok", possible: "warn", unlikely: "muted" };
       found.replaceChildren(table(["Device", "Where", "Match", "Note", ""], ds.map((x) => [x.label, x.detail,
         el("span", { class: cls[x.confidence] }, x.confidence), x.note || "",
-        x.driver ? el("button", { class: "act", on: { click: () => open(null, JSON.stringify(x.driver, null, 2), false) } }, "Use") : ""])));
+        usedBy(x) ? el("span", { class: "muted" }, "used by " + usedBy(x).name) : x.driver ? el("button", { class: "act", on: { click: () => open(null, JSON.stringify(x.driver, null, 2), false) } }, "Use") : ""])));
     };
+    const names = new Set(d.instances.map((i) => i.name));
+    let radio = "tnc"; for (let n = 2; names.has(radio); n++) radio = "tnc-" + n;
+    const way = (name, f, ...when) => [el("div", {}, el("button", { class: "act", type: "button", on: { click: f } }, name)), el("div", {}, when)];
+    const addSection = el("fieldset", {}, el("legend", {}, "Add a driver"),
+      el("p", {}, "A driver connects this node to one radio or one network. Those in the table at the top of this page are set up already and need nothing from here."),
+      el("p", {}, "To add another, choose how to start. Each way fills in a form for you to check, and nothing is added until you press Apply."),
+      el("div", { class: "formgrid" },
+        way("Find what is plugged in", detect, "For a TNC, or a radio with one built in, that is connected to this computer. It looks at the USB and serial ports, and for a Direwolf that you started yourself.", found),
+        way("Add a radio with a TNC", () => open(null, JSON.stringify({ name: radio, kind: "kiss", enabled: false, config: { link: { type: "tcp", address: DEFAULT_KISS }, profile: "amateur-tnc" } }, null, 2), false),
+          "For a radio on a sound card, such as with a Digirig, or a TNC on the network. The radio is added switched off. After you press Apply, choose its TNC type under Radios and their TNCs, then enable it."),
+        way("Write it by hand", () => open(null, blank, true), "For anything else, if you know the driver's settings. The form starts with a simulated radio as an example. For a network interface, press Use beside it under This computer's network hardware instead.")));
     v.replaceChildren(
       table(["Instance", "Kind", "Enabled", "State", "Detail", ""], rows),
       me.admin ? tncs.section : "",
       me.admin ? peers.section : "",
-      me.admin ? el("fieldset", {}, legend, ta, el("button", { class: "act", on: { click: () => load(null, blank, true) } }, "Clear editor")) : "",
-      me.admin ? el("fieldset", {}, el("legend", {}, "Attached radios and TNCs"),
-        el("button", { class: "act", on: { click: detect } }, "Detect"), " ",
-        el("button", { class: "act", on: { click: () => open(null, JSON.stringify({ name: d.instances.some((i) => i.name === "tnc") ? "tnc-2" : "tnc", kind: "kiss", enabled: false, config: { link: { type: "tcp", address: DEFAULT_KISS }, profile: "amateur-tnc" } }, null, 2), false) } }, "Add a radio with a TNC"), found) : "",
+      me.admin ? addSection : "",
+      me.admin ? form : "",
       el("h3", {}, "Driver kinds in this build"),
       table(["Kind", "Interface", ""], d.kinds.map((k) => [k.kind, k.interface, k.summary])));
     if (me.admin) v.append(...hostHardware(await api("GET", "/interfaces"), d.instances, open));
