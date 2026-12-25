@@ -42,6 +42,12 @@
 //! every frame names its sender, and a router that overhears a frame addressed to
 //! another node learns of the sender as if it had heard an `Ident`.
 //!
+//! A station whose link or node restarts loses its side of a contact, and its neighbour
+//! goes on sending it bundles with short ids. It finds the sender among the keys it
+//! still holds and greets it. If it holds none (the node restarted), it sends an
+//! `Ident` out of turn, at most every eighth of the interval, and the neighbour's next
+//! hello to everyone then carries its key.
+//!
 //! Simulation backs these choices (aegis-docs `docs/testing/discovery-beacons.md`):
 //! with this budget and suppression, discovery uses under 0.1 % of airtime, misses
 //! under 1 % of contacts, and delivers within 1 to 2 points of instant discovery.
@@ -383,10 +389,16 @@ struct LinkInfo {
     hello_every_ms: Option<u64>,
     /// When the next refresh hello to everyone is due.
     next_hello_ms: u64,
+    /// The next refresh hello to everyone carries our key, for a neighbour that has
+    /// forgotten our short id.
+    hello_with_key: bool,
     /// Size of the last refresh hello sent here, bytes.
     hello_bytes: usize,
     /// This round's ident interval, with jitter.
     ident_wait_ms: u64,
+    /// When to send an ident out of turn, to a station that wrote to us and that we
+    /// cannot place.
+    ident_due_ms: Option<u64>,
 }
 
 /// Most short ids remembered per link.
@@ -448,7 +460,17 @@ struct LinkDir<'a> {
 
 impl crate::wire::Directory for LinkDir<'_> {
     fn node(&self, short: u32) -> Option<[u8; 16]> {
-        self.shorts?.get(&short).and_then(|(n, _)| n.map(|n| n.0))
+        if let Some((n, _)) = self.shorts?.get(&short) {
+            return n.map(|n| n.0);
+        }
+        // Not heard with its key since this link came up, for example because its
+        // driver was restarted. A neighbour does not notice that and goes on with short
+        // ids, so look among all the stations known.
+        let mut known = self
+            .keys
+            .keys()
+            .filter(|n| crate::wire::short_id(&n.0) == short);
+        known.next().filter(|_| known.next().is_none()).map(|n| n.0)
     }
     fn key(&self, node: &[u8; 16]) -> Option<[u8; 32]> {
         self.keys.get(&NodeId(*node)).copied()
@@ -1626,8 +1648,10 @@ impl Router {
             called_by: BTreeMap::new(),
             hello_every_ms: None,
             next_hello_ms: 0,
+            hello_with_key: false,
             hello_bytes: HELLO_BYTES_GUESS,
             ident_wait_ms: 0,
+            ident_due_ms: None,
         });
         info.queue = l.queue;
         info.duty_permille = l.envelope.duty_cycle_cap_permille.clamp(1, 1000);
@@ -1884,6 +1908,7 @@ impl Router {
         if let Some(info) = self.links.get_mut(link) {
             info.last_ident_ms = now;
             info.ident_wait_ms = 0;
+            info.ident_due_ms = None;
             if info.leaf {
                 return;
             }
@@ -2111,6 +2136,10 @@ impl Router {
             .sum::<usize>()
             .max(1)
                 + SIGNED_SEAL_BYTES;
+            let mut wh = wh;
+            if std::mem::take(&mut l.hello_with_key) {
+                wh.public = Some(self.public);
+            }
             l.next_hello_ms = now + jitter(l.hello_every_ms.unwrap_or(IDENT_MAX_MS), 250);
             for key in open {
                 if let Some(c) = self.contacts.get_mut(&key) {
@@ -2125,11 +2154,27 @@ impl Router {
     }
 
     /// Bring the next refresh hello to everyone on `link` forward to within the answer
-    /// window, for a neighbour that may have lost its side of the contact.
+    /// window, for a neighbour that may have lost its side of the contact, and with it
+    /// our short id: that hello carries our key.
     fn hello_soon(&mut self, link: &LinkId, now: u64) {
         let soon = now + random_below(self.answer_window_ms(link));
         if let Some(l) = self.links.get_mut(link) {
             l.next_hello_ms = l.next_hello_ms.min(soon);
+            l.hello_with_key = true;
+        }
+    }
+
+    /// Send an ident on a radio channel within the answer window, unless one went out a
+    /// short while ago.
+    fn ident_soon(&mut self, link: &LinkId, now: u64) {
+        let soon = now + random_below(self.answer_window_ms(link));
+        if let Some(l) = self.links.get_mut(link) {
+            let Some(every) = l.ident_every_ms else {
+                return;
+            };
+            if now.saturating_sub(l.last_ident_ms) >= (every / 8).max(IDENT_MIN_MS) {
+                l.ident_due_ms.get_or_insert(soon);
+            }
         }
     }
 
@@ -2367,8 +2412,13 @@ impl Router {
         self.learn_station(link, &f, now);
         if crate::wire::is_unresolved(&f.from) {
             // A version 3 frame from a station whose short id we cannot place: it has
-            // not been heard with its key here yet. It will ident.
+            // not been heard with its key here yet. It will ident, but on a radio
+            // channel that can take long. If it wrote to us, it has a contact with us
+            // that we have lost: our ident makes it say hello with its key.
             self.stats.unresolved_frames += 1;
+            if f.to == self.me.0 {
+                self.ident_soon(link, now);
+            }
             return;
         }
         let overheard = f.to != EVERYONE && f.to != self.me.0;
@@ -2545,7 +2595,11 @@ impl Router {
                     out,
                 );
             }
-            Body::Bundle(b) => self.on_bundle(peer, carrier, link, *b, now, out),
+            Body::Bundle(b) => {
+                // It has a contact with us that we have lost: open ours again.
+                self.overheard(peer, link, now, out);
+                self.on_bundle(peer, carrier, link, *b, now, out);
+            }
             Body::Ack {
                 src,
                 seq,
@@ -3569,7 +3623,9 @@ impl Router {
                 None if busy => (IDENT_BUSY_MS, false),
                 None => (IDENT_IDLE_MS, false),
             };
-            if now.saturating_sub(l.last_ident_ms) >= every {
+            if l.ident_due_ms.is_some_and(|t| now >= t) {
+                self.ident(&id, now, out);
+            } else if now.saturating_sub(l.last_ident_ms) >= every {
                 if suppress {
                     // A recent frame already told neighbours we are here.
                     l.last_ident_ms = now;

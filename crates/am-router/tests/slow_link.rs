@@ -27,6 +27,7 @@ use tokio::net::TcpListener;
 const BPS: u64 = 1200;
 const MTU: usize = 240;
 const TXDELAY_MS: u64 = 300;
+const K_IDENT: u8 = 1;
 const K_HELLO: u8 = 2;
 const K_ACK: u8 = 4;
 const K_FRAG: u8 = 5;
@@ -98,6 +99,13 @@ fn random_loss(percent: u64) -> Loss {
     })
 }
 
+fn registry() -> Registry {
+    let mut reg = Registry::with_builtins();
+    am_transport_kiss::register(&mut reg);
+    am_router::register(&mut reg);
+    reg
+}
+
 async fn node_at(tnc_port: u16, extra: &str, bps: u64) -> Node {
     let mut cfg = NodeConfig::default();
     cfg.node.state_dir = std::env::temp_dir().join(format!(
@@ -123,10 +131,7 @@ async fn node_at(tnc_port: u16, extra: &str, bps: u64) -> Node {
         enabled: true,
         config,
     });
-    let mut reg = Registry::with_builtins();
-    am_transport_kiss::register(&mut reg);
-    am_router::register(&mut reg);
-    Node::start(cfg, reg, None).await.unwrap()
+    Node::start(cfg, registry(), None).await.unwrap()
 }
 
 /// Start `n` nodes on one simulated channel.
@@ -909,4 +914,101 @@ async fn five_idle_nodes_at_9600_bit_s_use_little_of_the_channel() {
     for n in &ns {
         n.shutdown();
     }
+}
+
+/// A TNC that the node can leave and come back to: the port for the node, and the stream
+/// for the simulated channel.
+async fn lasting_tnc() -> (u16, tokio::net::TcpStream) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let inner = tokio::net::TcpStream::connect(l.local_addr().unwrap());
+    let mut inner = inner.await.unwrap();
+    let channel = l.accept().await.unwrap().0;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut node, _)) = l.accept().await {
+            let (mut node_rd, mut node_wr) = node.split();
+            let (mut rd, mut wr) = inner.split();
+            tokio::select! {
+                _ = tokio::io::copy(&mut node_rd, &mut wr) => {}
+                _ = tokio::io::copy(&mut rd, &mut node_wr) => {}
+            }
+        }
+    });
+    (port, channel)
+}
+
+/// Node 1 loses its side of the contact in a restart, of the whole node or only of its
+/// radio's driver, while node 0 still counts the contact as open. With `ident_lost`,
+/// node 0 misses the ident that node 1 sends when it is back. A message from node 0 must
+/// get through all the same, and node 0 must hear that it did.
+async fn delivered_after_a_restart(whole_node: bool, ident_lost: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (port_a, tnc_a) = lasting_tnc().await;
+    let (port_b, tnc_b) = lasting_tnc().await;
+    let losing = Arc::new(AtomicBool::new(false));
+    let lose = losing.clone();
+    let loss: Loss = Arc::new(move |from, kind, _, _| {
+        if from == 1 && kind == K_IDENT && lose.load(Ordering::Relaxed) {
+            Fate::Lost
+        } else {
+            Fate::Arrives
+        }
+    });
+    let log = Arc::new(Mutex::new(Vec::new()));
+    air(vec![tnc_a, tnc_b], log, loss, SLOW);
+    let a = node_at(port_a, "", BPS).await;
+    let mut b = node_at(port_b, "", BPS).await;
+    until("contacts", 60, || {
+        (open_contacts(&a) == 1 && open_contacts(&b) == 1).then_some(())
+    })
+    .await;
+    // Let the frames still on their way arrive.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    losing.store(ident_lost, Ordering::Relaxed);
+    if whole_node {
+        b.shutdown();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        b = Node::start(b.config(), registry(), None).await.unwrap();
+    } else {
+        let mut tnc = b.drivers()[0].config.clone();
+        tnc.enabled = false;
+        b.replace_driver("tnc", tnc.clone()).unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        tnc.enabled = true;
+        b.replace_driver("tnc", tnc).unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    losing.store(false, Ordering::Relaxed);
+    assert_eq!(open_contacts(&a), 1, "node 0 noticed nothing");
+
+    let rec = a
+        .submit(&Principal::user("u"), chat(&b, 100), None)
+        .unwrap();
+    until("delivered and acked", 180, || {
+        (received(&b, 100) && a.message(&rec.id)?.state == Lifecycle::Delivered).then_some(())
+    })
+    .await;
+    until("node 1's contact", 60, || {
+        (open_contacts(&b) == 1).then_some(())
+    })
+    .await;
+    a.shutdown();
+    b.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_radio_still_knows_its_neighbours() {
+    delivered_after_a_restart(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_nodes_ident_is_answered_with_a_key() {
+    delivered_after_a_restart(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_node_idents_again_when_an_unknown_station_writes_to_it() {
+    delivered_after_a_restart(true, true).await;
 }
