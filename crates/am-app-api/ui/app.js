@@ -2142,15 +2142,17 @@ const views = {
 };
 
 // ---- menu and navigation -----------------------------------------------------------
+// In emergency mode the screen is kept to what most people need.
+const settingsShown = () => !emergency || me.admin;
+
 // Two levels: a few sections, each with its pages. The page is in the address (#/router),
 // so reloading keeps it and Back goes to the previous page.
 const MENU = [
   { id: "me", label: "My identity", pages: [["me", "My identity"]], when: () => !!me.person },
   { id: "messages", label: "Messages", pages: [["messages", "Inbox and send"], ["directory", "Find people"]] },
-  { id: "setup", label: "Communications", pages: [["drivers", "Drivers"], ["policy", "Radio Policy"], ["frequencies", "Frequencies"]],
-    // In emergency mode the screen is kept to what most people need.
-    when: () => !emergency || me.admin },
-  { id: "network", label: "Network", pages: [["status", "Overview"], ["gateways", "Gateways"], ["router", "Router"], ["radio", "Radio log", () => hasRadio], ["links", "Links"]] },
+  { id: "setup", label: "Communications",
+    pages: [["drivers", "Drivers", settingsShown], ["policy", "Radio Policy", settingsShown], ["frequencies", "Frequencies", settingsShown], ["radio", "Radio log", () => hasRadio]] },
+  { id: "network", label: "Network", pages: [["status", "Overview"], ["gateways", "Gateways"], ["router", "Router"], ["links", "Links"]] },
   { id: "people", label: "People", pages: [["users", "People"]], when: () => me.admin },
   { id: "events", label: "Event log", pages: [["events", "Event log"]], when: () => me.admin },
 ];
