@@ -1523,7 +1523,9 @@ async fn the_station_uses_its_operators_callsign() {
     call("PUT", me, &t.user, r#"{"callsign":"N1CALL"}"#).await;
     assert_eq!(on_air(), ("EA/N0CALL".into(), true));
     assert_eq!(call("GET", am, &t.user, "").await.1["own"], false);
-    assert_eq!(call("GET", am, &t.admin, "").await.1["own"], true);
+    let info = call("GET", am, &t.admin, "").await.1;
+    assert_eq!(info["own"], true);
+    assert_eq!(info["home_call"], "N0CALL", "of EA/N0CALL");
     assert_eq!(call("PUT", am, &t.user, declare).await.0, 403);
 
     // Another administrator takes over, without leaving the profile in use.

@@ -77,9 +77,10 @@ async fn relay(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn radioless_gateways_meet_through_peer_exchange() {
+    // Not adjacent: each driver also binds the port after its own (ticket requests).
     let (a, _) = node(61, 47_311, MADRID, None).await;
-    let (b, b_dir) = node(62, 47_312, MADRID, Some((61, 47_311))).await;
-    let (c, _) = node(63, 47_313, TOLEDO, Some((61, 47_311))).await;
+    let (b, b_dir) = node(62, 47_313, MADRID, Some((61, 47_311))).await;
+    let (c, _) = node(63, 47_315, TOLEDO, Some((61, 47_311))).await;
     let t0 = tokio::time::Instant::now();
     // B ends up with two links: A, and C found through A.
     while b.links().len() < 2 || c.links().len() < 2 {
