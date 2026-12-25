@@ -43,6 +43,7 @@ pub mod node;
 pub mod persons;
 pub mod policy;
 pub mod profile;
+pub mod proposal;
 pub mod qr;
 pub mod radio_controls;
 pub mod registry;

@@ -213,6 +213,7 @@ pub fn router(st: AppState) -> Router {
         .route("/audio/{driver}/gain", put(h::set_audio_gain))
         .route("/components", get(h::components))
         .route("/components/{which}", put(h::set_component))
+        .route("/transmit-check", axum::routing::post(h::transmit_check))
         .route("/drivers", get(h::drivers).post(h::add_driver))
         .route("/drivers/detect", get(h::detect_drivers))
         .route("/drivers/output", get(h::program_output))

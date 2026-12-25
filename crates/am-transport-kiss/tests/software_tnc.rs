@@ -277,3 +277,73 @@ async fn graywolf_is_reached_over_tcp_unless_the_port_is_taken() {
     }
     panic!("stopped {} times: {:?}", r.stops(), r.node.program_output());
 }
+
+/// The node says which radios a change would put on the air, before it is applied.
+#[tokio::test]
+async fn a_change_that_starts_a_transmitter_is_known_beforehand() {
+    let r = Rig::start().await;
+    let starts = |change: serde_json::Value| -> Vec<String> {
+        let change = serde_json::from_value(change).unwrap();
+        let list = r.node.would_start_transmitting(change).unwrap();
+        list.into_iter().map(|s| s.name).collect()
+    };
+    let conf = r.settings().display().to_string();
+    let with_ptt = r.driver("{ type = 'pty' }", "direwolf", &format!("-c \"{conf}\""));
+    let mut listens = with_ptt.clone();
+    let tnc = listens.config["tnc"].as_table_mut().unwrap();
+    tnc.remove("ptt");
+    let mut off = with_ptt.clone();
+    off.enabled = false;
+    let card = serde_json::json!({ "r": { "input": "alsa:CARD=One,DEV=0", "name": "One" } });
+    let driver = |d: &DriverConfig| serde_json::json!({ "drivers": { "r": d } });
+    let both = |d: &DriverConfig| serde_json::json!({ "drivers": { "r": d }, "audio": card });
+
+    // Without a sound card or push-to-talk it stays silent, and so does a disabled one.
+    assert!(starts(driver(&with_ptt)).is_empty());
+    assert!(starts(both(&listens)).is_empty());
+    assert!(starts(both(&off)).is_empty());
+    assert_eq!(starts(both(&with_ptt)), ["r"]);
+    // The rest of the same change counts too.
+    let mut quiet = both(&with_ptt);
+    quiet["policy"] = serde_json::json!({ "kind": "receive-only" });
+    assert!(starts(quiet).is_empty());
+
+    // Listening only, then given a push-to-talk line.
+    r.node.add_driver(listens.clone()).unwrap();
+    r.sound("One");
+    r.until("listening", running).await;
+    assert_eq!(starts(driver(&with_ptt)), ["r"]);
+    assert!(starts(serde_json::json!({})).is_empty());
+
+    // On the air already: another edit does not ask again, but one after it was off does.
+    r.node.replace_driver("r", with_ptt.clone()).unwrap();
+    r.until("running", running).await;
+    assert!(starts(driver(&with_ptt)).is_empty());
+    r.node.replace_driver("r", off.clone()).unwrap();
+    assert_eq!(starts(driver(&with_ptt)), ["r"]);
+
+    // Set to transmit, but its TNC is not there: only a change to that radio asks.
+    let far = r.driver("{ type = 'tcp', address = '127.0.0.1:9' }", "manual", "");
+    r.node.replace_driver("r", far.clone()).unwrap();
+    assert!(starts(serde_json::json!({ "region": { "region": null } })).is_empty());
+    assert_eq!(starts(driver(&with_ptt)), ["r"]);
+
+    // Held silent by the policy or the forwarder until that changes.
+    r.node.replace_driver("r", with_ptt).unwrap();
+    r.until("running once more", running).await;
+    let kind = |k: &str| ComponentRef {
+        kind: k.into(),
+        config: toml::Table::new(),
+    };
+    r.node.set_policy(kind("receive-only")).unwrap();
+    let baseline = serde_json::json!({ "policy": { "kind": "baseline" } });
+    assert_eq!(starts(baseline.clone()), ["r"]);
+    r.node.set_forwarder(kind("local-only")).unwrap();
+    assert!(starts(baseline).is_empty());
+    r.node.set_policy(kind("baseline")).unwrap();
+    assert_eq!(
+        starts(serde_json::json!({ "forwarder": { "kind": "flood-test" } })),
+        ["r"]
+    );
+    r.node.shutdown();
+}

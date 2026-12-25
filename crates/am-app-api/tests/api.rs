@@ -1508,6 +1508,43 @@ async fn software_tncs_are_for_admins() {
     }
 }
 
+/// The web page asks which radios its changes would start before it applies them.
+#[tokio::test]
+async fn the_transmit_check_is_for_admins_and_changes_nothing() {
+    let t = start().await;
+    let h = format!("127.0.0.1:{}", t.port);
+    let ask = |who: String, body: &'static str| {
+        let h = h.clone();
+        async move {
+            req(
+                t.port,
+                "POST",
+                "/api/v1/transmit-check",
+                &h,
+                Some(&who),
+                Some(body),
+            )
+            .await
+        }
+    };
+    let change = r#"{"region":{"region":"cept"},"components":{}}"#;
+    let (code, _) = ask(t.admin.clone(), change).await;
+    assert_eq!(code, 422, "unknown changes are not ignored");
+    let change = r#"{"region":{"region":"cept"},"policy":{"kind":"receive-only"}}"#;
+    let (code, _) = ask(t.user.clone(), change).await;
+    assert_eq!(code, 403);
+    let before = t.node.config();
+    let (code, out) = ask(t.admin.clone(), change).await;
+    assert_eq!(
+        (code, out.contains(r#""starting":[]"#)),
+        (200, true),
+        "{out}"
+    );
+    let after = t.node.config();
+    assert_eq!(before.mode.region, after.mode.region);
+    assert_eq!(before.components.policy.kind, after.components.policy.kind);
+}
+
 /// One callsign, entered on the person's profile: the station follows its operator's.
 #[tokio::test]
 async fn the_station_uses_its_operators_callsign() {

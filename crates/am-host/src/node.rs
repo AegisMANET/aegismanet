@@ -1836,18 +1836,29 @@ impl Node {
         caps: &crate::caps::LinkCapabilities,
     ) -> crate::policy::Envelope {
         let cfg = self.inner.cfg.read().expect("lock");
-        let profile = self.active_profile();
-        let ranges = allowed_ranges(&cfg, &profile);
+        let policy = self.inner.policy.read().expect("lock").clone();
+        self.envelope_with(&cfg, &self.active_profile(), policy.as_ref(), id, caps)
+    }
+
+    /// The envelope a link has, or would have, with these settings.
+    fn envelope_with(
+        &self,
+        cfg: &NodeConfig,
+        profile: &ModeProfile,
+        policy: &dyn PolicyProvider,
+        id: &str,
+        caps: &crate::caps::LinkCapabilities,
+    ) -> crate::policy::Envelope {
+        let ranges = allowed_ranges(cfg, profile);
         let ctx = PolicyContext {
             ranges: &ranges,
-            profile: &profile,
+            profile,
             callsign: cfg.operator.callsign.as_deref().filter(|c| !c.is_empty()),
             attended: cfg.operator.attended,
             licence_declared: cfg.operator.licensed(),
             unattended: cfg.operator.unattended_for(id),
             third_party: cfg.operator.third_party,
         };
-        let policy = self.inner.policy.read().expect("lock").clone();
         let mut env = policy.envelope(&ctx, caps);
         // The operator's own controls come on top of the policy (issue 72).
         if let Some(why) = self.inner.radio.lock().expect("lock").holds(id, caps) {
@@ -1855,6 +1866,114 @@ impl Node {
             env.reasons.push(why.to_string());
         }
         env
+    }
+
+    /// The radios that would go from silent to transmitting if these changes were applied,
+    /// so that the operator can be warned first. Changes nothing.
+    ///
+    /// A radio counts as silent now if its link is down, may not transmit or has no
+    /// push-to-talk. One that could transmit but is not connected is only reported if its
+    /// own settings change.
+    ///
+    /// # Errors
+    /// The changes name something unknown or are not valid.
+    pub fn would_start_transmitting(
+        &self,
+        change: crate::proposal::Proposal,
+    ) -> Result<Vec<crate::proposal::StartingRadio>, HostError> {
+        let reg = &self.inner.registry;
+        let dir = &self.inner.state_dir;
+        let now = self.config();
+        let (profile, policy) = (
+            self.active_profile(),
+            self.inner.policy.read().expect("lock").clone(),
+        );
+        let touched: std::collections::BTreeSet<String> = change
+            .drivers
+            .keys()
+            .chain(change.audio.keys())
+            .cloned()
+            .collect();
+
+        let mut next = now.clone();
+        for (name, d) in change.drivers {
+            next.drivers.retain(|x| x.name != name);
+            next.drivers.extend(d.map(|d| DriverConfig { name, ..d }));
+        }
+        for (name, a) in change.audio {
+            match a {
+                Some(a) => next.audio.insert(name, a),
+                None => next.audio.remove(&name),
+            };
+        }
+        let next_profile = match change.profile {
+            Some(id) => {
+                let profiles = self.inner.profiles.read().expect("lock");
+                let p = profiles.get(&id).cloned();
+                Arc::new(p.ok_or_else(|| HostError::NotFound(format!("profile '{id}'")))?)
+            }
+            None => profile.clone(),
+        };
+        if let Some(r) = change.region {
+            next.mode.region = r.region;
+        }
+        for (id, f) in change.frequencies {
+            next.mode.frequencies.insert(id, f.normalised()?);
+        }
+        for u in change.unattended {
+            match u.link {
+                Some(l) => {
+                    next.operator.unattended_links.insert(l, u.mode);
+                }
+                None => next.operator.unattended = u.mode,
+            }
+        }
+        let next_policy = match change.policy {
+            Some(c) => {
+                let ctx = ComponentCtx {
+                    state_dir: dir.clone(),
+                    config: &c.config,
+                };
+                reg.policy(&c.kind, &ctx)?
+            }
+            None => policy.clone(),
+        };
+        if let Some(f) = change.forwarder {
+            next.components.forwarder = f;
+        }
+
+        // The radio a driver transmits with under these settings, once it is running.
+        let on_air =
+            |cfg: &NodeConfig, profile: &ModeProfile, policy: &dyn PolicyProvider, name: &str| {
+                let d = cfg.drivers.iter().find(|d| d.name == name && d.enabled)?;
+                let radio = reg.radio_link(dir, d, cfg.audio.get(name))?;
+                // This forwarder never sends anything.
+                let sends = cfg.components.forwarder.kind != "local-only";
+                (sends
+                    && self
+                        .envelope_with(cfg, profile, policy, &radio.link, &radio.caps)
+                        .may_transmit)
+                    .then_some(radio)
+            };
+        Ok(next
+            .drivers
+            .iter()
+            .filter_map(|d| {
+                let radio = on_air(&next, &next_profile, next_policy.as_ref(), &d.name)?;
+                let could = on_air(&now, &profile, policy.as_ref(), &d.name).is_some();
+                let up = self
+                    .inner
+                    .links
+                    .read()
+                    .expect("lock")
+                    .contains_key(&radio.link);
+                let already = could && (up || !touched.contains(&d.name));
+                (!already).then(|| crate::proposal::StartingRadio {
+                    name: d.name.clone(),
+                    frequency_hz: radio.caps.frequencies.first().map(|f| f.low_hz),
+                })
+            })
+            .collect())
     }
 
     fn recompute_envelopes(&self) {

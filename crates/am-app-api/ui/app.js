@@ -419,7 +419,7 @@ $("#sign-out").addEventListener("click", signOut);
 // ---- pending changes ---------------------------------------------------------------
 // A page with settings stages edits and registers how to apply them; nothing changes on the
 // node until Apply. Applied-but-unsaved state comes from the node (status.config_unsaved).
-let pending = null; // { dirty: () => bool, apply: async () => void }
+let pending = null; // { dirty: () => bool, plan: () => [{ method, path, body, done, keep }] }
 let current = null;
 function setPending(p) { pending = p; updateBar(); }
 function updateBar() { $("#applybar").classList.toggle("hidden", !(pending && pending.dirty())); }
@@ -436,16 +436,73 @@ async function saveFile() {
   showOk("Saved to " + r.saved);
   refreshSaved();
 }
+// A page's staged edits as the requests that apply them, in order. A request's `done` runs
+// once it has succeeded.
+let applying = false;
 async function applyPending(save) {
-  if (!isDirty()) return;
-  try { await pending.apply(); } catch (e) {
-    if (e && e.message) showErr(e.message);
-    // `keep`: nothing was lost on the node's side, so leave the edits to be corrected.
-    if (!(e && e.keep)) show(current, true);
-    refreshSaved(); return;
+  if (!isDirty() || applying) return;
+  applying = true;
+  const page = pending;
+  try {
+    let plan;
+    // Nothing is sent before the plan is complete and the operator is ready, so a failure
+    // here leaves the edits to be corrected.
+    try {
+      plan = page.plan();
+      if (!(await readyToTransmit(plan)) || page !== pending) return;
+    } catch (e) { if (e && e.message) showErr(e.message); return; }
+    try {
+      for (const c of plan) {
+        try { await api(c.method, c.path, c.body); } catch (e) { e.keep = c.keep; throw e; }
+        if (c.done) c.done();
+      }
+    } catch (e) {
+      if (e && e.message) showErr(e.message);
+      // `keep`: nothing was lost on the node's side, so leave the edits to be corrected.
+      if (!(e && e.keep)) show(current, true);
+      refreshSaved(); return;
+    }
+    if (save) await saveFile(); else { showOk("Applied"); refreshSaved(); }
+    show(current, true);
+  } finally { applying = false; }
+}
+// Ask the node which radios these requests would take from silent to transmitting, and if
+// there are any, ask the operator before anything is sent.
+async function readyToTransmit(plan) {
+  const p = { drivers: {}, audio: {}, frequencies: {}, unattended: [] };
+  let any = false;
+  for (const c of plan) {
+    const [, what, id] = c.path.split("/"), name = decodeURIComponent(id || "");
+    if (what === "drivers") p.drivers[name || c.body.name] = c.method === "DELETE" ? null : c.body;
+    else if (what === "audio") p.audio[name] = c.body;
+    else if (what === "frequencies") p.frequencies[name] = c.body;
+    else if (what === "components") p[name] = c.body;
+    else if (what === "region") p.region = c.body;
+    else if (what === "profile") p.profile = c.body.id;
+    else if (c.path === "/operator/unattended") p.unattended.push(c.body);
+    else continue;
+    any = true;
   }
-  if (save) await saveFile(); else { showOk("Applied"); refreshSaved(); }
-  show(current, true);
+  if (!any) return true;
+  const { starting } = await api("POST", "/transmit-check", p);
+  return !starting.length || askReady(starting);
+}
+function askReady(radios) {
+  return new Promise((answer) => {
+    const say = (yes) => () => { answer(yes); box.close(); };
+    const box = el("dialog", { role: "alertdialog", "aria-labelledby": "ready-title", "aria-describedby": "ready-text" },
+      el("h3", { id: "ready-title" }, "The radio is about to transmit"),
+      el("div", { id: "ready-text" },
+        el("p", {}, "Ensure your radio is properly tuned and configured for transmitting. Transmissions will begin when you click READY in this dialog. Use CANCEL to return without activating the radio."),
+        el("p", {}, radios.length > 1 ? "Radios: " : "Radio: ", el("strong", {}, radios.map((r) => r.name + (r.frequency_hz ? " (" + r.frequency_hz / 1e6 + " MHz)" : "")).join(", ")))),
+      el("div", { class: "toolbar" },
+        el("button", { class: "act", type: "button", autofocus: "", on: { click: say(false) } }, "CANCEL"),
+        el("button", { class: "act", type: "button", on: { click: say(true) } }, "READY")));
+    // Escape closes it too, which is a no.
+    box.addEventListener("close", () => { answer(false); box.remove(); });
+    document.body.append(box);
+    box.showModal();
+  });
 }
 $("#apply").addEventListener("click", () => applyPending(false));
 $("#apply-save").addEventListener("click", () => applyPending(true));
@@ -598,18 +655,11 @@ function peerSection(d) {
     check: (edited) => {
       for (const n of changed()) if (edited && edited.name === n) throw new Error("Driver '" + n + "' has peer changes and is open in the editor: apply one, then the other.");
     },
-    apply: async (body, toggled, removed) => {
-      for (const n of changed()) {
-        if (removed.has(n)) continue;
-        if (n === NEW) {
-          await api("POST", "/drivers", { name: newName, kind: "lan-udp", enabled: true, config: { discovery: false, peers: edits.get(NEW) } });
-          continue;
-        }
-        const i = d.instances.find((x) => x.name === n);
-        const b = body(i);
-        await api("PUT", "/drivers/" + encodeURIComponent(n), { ...b, enabled: toggled.has(n) ? toggled.get(n) : b.enabled, config: { ...(b.config || {}), peers: edits.get(n) } });
-      }
-    },
+    plan: (body, toggled, removed) => changed().filter((n) => !removed.has(n)).map((n) => {
+      if (n === NEW) return { method: "POST", path: "/drivers", body: { name: newName, kind: "lan-udp", enabled: true, config: { discovery: false, peers: edits.get(NEW) } } };
+      const b = body(d.instances.find((x) => x.name === n));
+      return { method: "PUT", path: "/drivers/" + encodeURIComponent(n), body: { ...b, enabled: toggled.has(n) ? toggled.get(n) : b.enabled, config: { ...(b.config || {}), peers: edits.get(n) } } };
+    }),
   };
 }
 
@@ -626,7 +676,7 @@ const pttHelp = () => helpTip("What is push-to-talk?",
   "With None, the computer does not switch the radio to transmit. That is a safe way to try receiving first, as long as VOX is off on the radio.");
 async function tncSection(d) {
   const radios = d.instances.filter((i) => i.kind === "kiss" && i.config.profile === "amateur-tnc");
-  if (!radios.length) return { section: "", dirty: () => false, changed: () => [], check: () => {}, apply: async () => {} };
+  if (!radios.length) return { section: "", dirty: () => false, handled: () => [], check: () => {}, plan: () => [] };
   const [audio, inputs, found, ...programs] = await Promise.all([
     api("GET", "/audio").catch(() => ({ radios: {} })), api("GET", "/audio/inputs").then((x) => x.inputs || []).catch(() => []), api("GET", "/drivers/detect").catch(() => []),
     ...radios.map((i) => api("GET", "/drivers/" + encodeURIComponent(i.name) + "/tnc").then((x) => x.programs).catch(() => []))]);
@@ -738,14 +788,12 @@ async function tncSection(d) {
       for (const n of changed()) if (edited && edited.name === n) throw new Error("Radio '" + n + "' has TNC changes and is open in the editor: apply one, then the other.");
       for (const x of drafts) if (linkChanged(x)) configOf(x);
     },
-    apply: async (toggled, removed) => {
-      for (const x of drafts) {
-        if (removed.has(x.name)) continue;
-        const path = encodeURIComponent(x.name);
-        if (cardChanged(x)) { await api("PUT", "/audio/" + path, x.card ? { input: x.card, name: x.cardName, auto_gain: false } : null); x.cardWas = x.card; }
-        if (linkChanged(x)) { await api("PUT", "/drivers/" + path, { name: x.name, kind: "kiss", enabled: toggled.has(x.name) ? toggled.get(x.name) : x.enabled, config: configOf(x) }); x.was = key(x); }
-      }
-    },
+    plan: (toggled, removed) => drafts.filter((x) => !removed.has(x.name)).flatMap((x) => {
+      const path = encodeURIComponent(x.name), out = [];
+      if (cardChanged(x)) out.push({ method: "PUT", path: "/audio/" + path, body: x.card ? { input: x.card, name: x.cardName, auto_gain: false } : null, done: () => { x.cardWas = x.card; } });
+      if (linkChanged(x)) out.push({ method: "PUT", path: "/drivers/" + path, body: { name: x.name, kind: "kiss", enabled: toggled.has(x.name) ? toggled.get(x.name) : x.enabled, config: configOf(x) }, done: () => { x.was = key(x); } });
+      return out;
+    }),
     handled: () => drafts.filter(linkChanged).map((x) => x.name),
   };
 }
@@ -1216,7 +1264,8 @@ const views = {
     if (ctx.stale()) return;
     if (me.admin) setPending({
       dirty: () => toggled.size > 0 || removed.size > 0 || ta.value !== loaded || peers.dirty() || tncs.dirty(),
-      apply: async () => {
+      plan: () => {
+        const plan = [];
         let edited = null;
         if (ta.value !== loaded) {
           try { edited = JSON.parse(ta.value); } catch (e) { throw new Error("Driver editor: not valid JSON: " + e.message); }
@@ -1224,17 +1273,16 @@ const views = {
         peers.check(edited);
         tncs.check(edited);
         const viaPeers = new Set([...peers.changed(), ...tncs.handled()]);
-        for (const n of removed) await api("DELETE", "/drivers/" + encodeURIComponent(n));
+        for (const n of removed) plan.push({ method: "DELETE", path: "/drivers/" + encodeURIComponent(n) });
         for (const [n, en] of toggled) {
           if (removed.has(n) || viaPeers.has(n) || (edited && edited.name === n)) continue;
-          await api("PUT", "/drivers/" + encodeURIComponent(n), { ...body(d.instances.find((i) => i.name === n)), enabled: en });
+          plan.push({ method: "PUT", path: "/drivers/" + encodeURIComponent(n), body: { ...body(d.instances.find((i) => i.name === n)), enabled: en } });
         }
         if (edited) {
-          if (editing && editing === edited.name) await api("PUT", "/drivers/" + encodeURIComponent(editing), edited);
-          else await api("POST", "/drivers", edited);
+          if (editing && editing === edited.name) plan.push({ method: "PUT", path: "/drivers/" + encodeURIComponent(editing), body: edited });
+          else plan.push({ method: "POST", path: "/drivers", body: edited });
         }
-        await peers.apply(body, toggled, removed);
-        await tncs.apply(toggled, removed);
+        return [...plan, ...peers.plan(body, toggled, removed), ...tncs.plan(toggled, removed)];
       },
     });
     // Attached-device detection: Use puts a suggestion in the editor as a new driver.
@@ -1374,11 +1422,11 @@ const views = {
     const changed = () => unattended.filter((u) => u.sel.value !== u.was);
     setPending({
       dirty: () => sel.value !== p.active || carry.value !== op.third_party || changed().length > 0,
-      apply: async () => {
-        for (const u of changed()) await api("PUT", "/operator/unattended", { link: u.link, mode: u.sel.value });
-        if (carry.value !== op.third_party) await api("PUT", "/operator/third-party", { carry: carry.value });
-        if (sel.value !== p.active) await api("PUT", "/profile", { id: sel.value });
-      },
+      plan: () => [
+        ...changed().map((u) => ({ method: "PUT", path: "/operator/unattended", body: { link: u.link, mode: u.sel.value } })),
+        ...(carry.value !== op.third_party ? [{ method: "PUT", path: "/operator/third-party", body: { carry: carry.value } }] : []),
+        ...(sel.value !== p.active ? [{ method: "PUT", path: "/profile", body: { id: sel.value } }] : []),
+      ],
     });
     v.replaceChildren(
       ro ? el("p", { class: "muted" }, "Only an administrator of this node can change these settings.") : "",
@@ -1724,17 +1772,14 @@ const views = {
       tbl);
     setPending({
       dirty: () => region !== regionWas || [...draft.values()].some(isChanged) || radios.some(radioChanged),
-      apply: async () => {
-        const todo = [...draft.values()].filter(isChanged).map((p) => [p, body(p)]);
-        const retuned = radios.filter(radioChanged).map((x) => [x, radioBody(x)]);
-        if (region !== regionWas) { await api("PUT", "/region", { region: region || null }); regionWas = region; }
-        for (const [p, b] of todo) {
-          try { await api("PUT", "/frequencies/" + encodeURIComponent(p.id), b); } catch (e) { e.keep = true; throw e; }
+      plan: () => [
+        ...(region !== regionWas ? [{ method: "PUT", path: "/region", body: { region: region || null }, done: () => { regionWas = region; } }] : []),
+        ...[...draft.values()].filter(isChanged).map((p) => ({ method: "PUT", path: "/frequencies/" + encodeURIComponent(p.id), body: body(p), keep: true, done: () => {
           for (const r of p.aegis) { r.was = r.choice; for (const c of r.channels) c.was = c.enabled; }
           loaded.set(p.id, userKey(p));
-        }
-        for (const [x, b] of retuned) { await api("PUT", "/drivers/" + encodeURIComponent(x.name), b); x.was = radioKey(x); }
-      },
+        } })),
+        ...radios.filter(radioChanged).map((x) => ({ method: "PUT", path: "/drivers/" + encodeURIComponent(x.name), body: radioBody(x), done: () => { x.was = radioKey(x); } })),
+      ],
     });
     draw();
     const drawLinks = (links) => linkTable.replaceChildren(links.length ? table(["Link", "Type", "Frequency", "Limits from", "May transmit now"], links.map((r) => [r.link, CARRIER[r.carrier],
@@ -1900,7 +1945,7 @@ const views = {
     const changed = () => Object.keys(picks).filter((w) => picks[w].value !== c.active[w].kind);
     setPending({
       dirty: () => changed().length > 0,
-      apply: async () => { for (const w of changed()) await api("PUT", "/components/" + w, { kind: picks[w].value, config: {} }); },
+      plan: () => changed().map((w) => ({ method: "PUT", path: "/components/" + w, body: { kind: picks[w].value, config: {} } })),
     });
     const live = el("div");
     v.replaceChildren(el("fieldset", {}, el("legend", {}, "Components"),
