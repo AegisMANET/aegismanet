@@ -175,6 +175,11 @@ async fn run(cli: &Cli) -> Result<(), String> {
     }
 }
 
+/// One `peer-info` line. Values start in the same column whatever the label's length.
+fn row(label: &str, value: impl std::fmt::Display) {
+    println!("{label:<11}  {value}");
+}
+
 fn peer_info(cfg: &NodeConfig) -> Result<(), String> {
     use am_host_iface::backbone::{local_endpoints, peer_block, ticket_text, BackboneConfig};
     let key = am_host::identity::load(&cfg.node.state_dir)
@@ -198,8 +203,8 @@ fn peer_info(cfg: &NodeConfig) -> Result<(), String> {
                 .map_err(|e| format!("driver '{}': {e}", d.name))
         })
         .transpose()?;
-    println!("node key\t{key_hex}");
-    println!("node id\t{}", am_host::util::hex(&key.node_id()));
+    row("node key", &key_hex);
+    row("node id", am_host::util::hex(&key.node_id()));
     let Some((enabled, bcfg)) = backbone else {
         println!();
         println!(
@@ -209,20 +214,23 @@ fn peer_info(cfg: &NodeConfig) -> Result<(), String> {
         return Ok(());
     };
     if !enabled {
-        println!("warning\tthe backbone driver is disabled in the configuration");
+        row(
+            "warning",
+            "the backbone driver is disabled in the configuration",
+        );
     }
     let eps = local_endpoints(&bcfg);
-    println!("port\t{} (UDP)", bcfg.port);
+    row("port", format_args!("{} (UDP)", bcfg.port));
     for e in &eps {
-        println!("endpoint\t{e}");
+        row("endpoint", e);
     }
     let ticket = ticket_text(&key.seed(), &eps);
     if let Some(t) = &ticket {
-        println!("ticket\t{t}");
+        row("ticket", t);
     }
-    println!(
-        "fingerprint\t{}",
-        am_host_iface::gwticket::fingerprint(&key.public())
+    row(
+        "fingerprint",
+        am_host_iface::gwticket::fingerprint(&key.public()),
     );
     println!();
     println!("# On the other gateway, add this under its backbone driver:");
