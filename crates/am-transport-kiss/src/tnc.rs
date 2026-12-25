@@ -372,9 +372,9 @@ pub fn new_settings(block: &str) -> String {
         "# Direwolf settings for this node's radio. The node made this file and never\n\
          # replaces it. Add your own lines at the end: Direwolf's User Guide has them all.\n\
          #\n\
-         # The marked lines follow the choices on the node's web page (Radio, Drivers). If\n\
-         # you edit them, the node leaves them alone from then on. Delete this file to have\n\
-         # a new one made.\n\n{}\nARATE 48000\nTXDELAY 40\nTXTAIL 10\n",
+         # The marked lines follow the choices on the node's web page (Communications,\n\
+         # Drivers). If you edit them, the node leaves them alone from then on. Delete this\n\
+         # file to have a new one made.\n\n{}\nARATE 48000\nTXDELAY 40\nTXTAIL 10\n",
         wrap(block)
     )
 }

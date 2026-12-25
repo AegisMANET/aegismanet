@@ -152,7 +152,7 @@ profile = "amateur-tnc"
 # slots_hz = [144812500, 144825000]   # working slots; frequency_hz becomes the calling channel
 
 # The sound input a radio is on, by driver name, to show its receive volume and
-# for the software TNC the node starts. Choose it on the Frequencies or the Drivers page.
+# for the software TNC the node starts. Choose it on the Drivers page.
 # [audio.tnc]
 # input = "alsa:CARD=Device,DEV=0"
 # name = "USB Audio Device"

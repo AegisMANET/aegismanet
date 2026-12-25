@@ -43,7 +43,7 @@ const RETRY: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioConfig {
-    /// The sound input's id, as the Frequencies page lists it.
+    /// The sound input's id, as the Drivers page lists it.
     pub input: String,
     /// Its name when it was chosen. If the id is gone (a USB sound card moved to another
     /// port), the only input of this name is used.
