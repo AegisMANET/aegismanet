@@ -165,11 +165,27 @@ A radio whose driver settings list their own `allowed` or `allowed_unattended` s
 those instead of the table. If a radio has no configured frequency, the node can't check it
 against the table.
 
-**The region** at the top of the page decides which license-free Aegis rows start switched on:
-the European or the American ones. Until you choose a region, only the worldwide 2.4 GHz band
-is on, so an attached radio on another license-free band doesn't transmit. Changing the region
-doesn't touch user rows or the rows that you switched yourself. Countries within a region can
-differ, so check the rows against your national rules.
+**The region** at the top of the page is a group of countries with similar rules. It decides
+which Aegis rows start switched on, and which amateur rows unattended operation may use:
+
+| Region | License-free below 1 GHz | Amateur rows that differ from Europe |
+| --- | --- | --- |
+| Europe (CEPT) | 433, 868 and 869 MHz | |
+| United States, Canada, Mexico | 902-928 MHz | 6 m to 54 MHz, 2 m to 148 MHz, 33 cm. Unattended also on 7.100-7.105, 10.140-10.150 and 50.6-50.8 MHz |
+| Argentina, Chile, Colombia, Ecuador, Peru | 915-928 MHz | 6 m to 54 MHz, 2 m to 148 MHz. Unattended also on 7.047-7.050 and 50.6-50.8 MHz |
+| Brazil | 902-907.5 and 915-928 MHz | 6 m to 54 MHz, 2 m to 148 MHz, 33 cm. Unattended also on 50.6-50.8 MHz |
+| Australia, New Zealand | 433 and 915-928 MHz | 6 m to 54 MHz, 2 m to 148 MHz |
+| Indonesia, Malaysia, Singapore, Thailand, Vietnam | 920-923 MHz | |
+| Japan | none: 920.5-922.3 MHz starts off, because it needs a radio that listens before it sends | Rows of its own on 80 m, 6 m, 2 m and 70 cm |
+| Taiwan | 920-925 MHz | No unattended operation on HF |
+| India | none: 865-868 MHz starts off, because it needs power control | 70 cm is 434-435 MHz only |
+| Other Asia-Pacific | none | |
+
+The worldwide 2.4 GHz band is on everywhere. Until you choose a region, it's the only
+license-free band that is, so an attached radio on another one doesn't transmit. Changing the
+region doesn't touch user rows or the rows that you switched yourself. The page lists the rows
+of other regions when you ask for them. Countries within a region can differ, so check the rows
+against your national rules.
 
 ## License-free bands
 
@@ -185,11 +201,10 @@ transmitting time in any hour, following the sub-bands of CEPT ERC Recommendatio
 
 ## What the software does not check
 
-- **Your country.** There are no regional tables yet. A crate for them (`am-regulatory`) is
-  planned.
+- **Your country.** The region only chooses where the table starts, for a group of countries.
 - **Transmit power and antenna gain,** on any band.
-- **Duty cycle or dwell time outside 863 to 870 MHz,** for example in the US 902 to 928 MHz
-  band, unless the driver's configuration sets a limit.
+- **Duty cycle or dwell time outside 863 to 870 MHz,** for example the 1% of each hour in
+  South-East Asia's 920 to 923 MHz band, unless the driver's configuration sets a limit.
 - **Your license class** and the bands, modes and power that it allows.
 - **Whether a person who enters a callsign holds a license.**
 - **What a message says.** For example, amateur bands may not carry business traffic.

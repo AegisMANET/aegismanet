@@ -8,6 +8,10 @@
 # `enabled = false`: off until the operator switches it on.
 # `regions`: starts switched on only where the operator has chosen one of these regions.
 # Without it, a row starts the same in every region, and when none is chosen.
+# `off_in`: starts switched off in these regions, where the range lies outside the band.
+# `unattended_in`, `attended_in`: regions where `unattended` is the other way round.
+# A region is a group of countries, so a row can start on where one of them does not allow
+# all of it. The note or the channel says so.
 # `power_mw` is left out where the plan gives no limit. Do not fill in a guess: the
 # operator sees an empty field and knows to check.
 
@@ -101,18 +105,118 @@ low_hz = 902_000_000
 high_hz = 928_000_000
 power_mw = 1000
 power_basis = "conducted"
-note = "The Americas only. Full power needs 500 kHz channels or hopping."
+note = "United States, Canada and Mexico. Needs signals at least 500 kHz wide, or hopping. Stay near 500 mW: at 1 W a 500 kHz LoRa signal is at the limit of 8 dBm in any 3 kHz."
+
+[[range]]
+id = "lf-am-915"
+regions = ["americas-915", "brazil"]
+name = "Americas 915-928 MHz"
+carrier = "licence-free"
+low_hz = 915_000_000
+high_hz = 928_000_000
+power_mw = 500
+power_basis = "eirp"
+note = "For the countries that do not open 902-915 MHz. This is Chile's limit; most others allow 1 W. Brazil needs signals at least 500 kHz wide, or hopping."
+
+[[range]]
+id = "lf-br-902"
+regions = ["brazil"]
+name = "Brazil 902-907.5 MHz"
+carrier = "licence-free"
+low_hz = 902_000_000
+high_hz = 907_500_000
+power_mw = 1000
+power_basis = "conducted"
+note = "Brazil only. Needs signals at least 500 kHz wide, or hopping."
+
+[[range]]
+id = "lf-anz-915"
+regions = ["australia-nz"]
+name = "Australia and New Zealand 915-928 MHz"
+carrier = "licence-free"
+low_hz = 915_000_000
+high_hz = 928_000_000
+power_mw = 1000
+power_basis = "eirp"
+note = "Australia allows at most 25 mW in any 3 kHz."
+
+[[range]]
+id = "lf-anz-433"
+regions = ["australia-nz"]
+name = "Australia and New Zealand 433 MHz"
+carrier = "licence-free"
+low_hz = 433_050_000
+high_hz = 434_790_000
+power_mw = 25
+power_basis = "eirp"
+
+[[range]]
+id = "lf-sea-920"
+regions = ["south-east-asia"]
+name = "South-East Asia 920-923 MHz"
+carrier = "licence-free"
+low_hz = 920_000_000
+high_hz = 923_000_000
+power_mw = 25
+power_basis = "erp"
+note = "1 % duty cycle, up to 250 kHz wide. The strictest limits of Singapore, Thailand, Vietnam, Malaysia and Indonesia, so some allow more. Malaysia and Indonesia were not checked against the regulator's final text."
+
+[[range]]
+id = "lf-tw-920"
+regions = ["taiwan"]
+name = "Taiwan 920-925 MHz"
+carrier = "licence-free"
+low_hz = 920_000_000
+high_hz = 925_000_000
+power_mw = 500
+power_basis = "conducted"
+note = "Needs signals at least 500 kHz wide, or hopping. 1 W is allowed in some places."
+
+[[range]]
+id = "lf-jp-920"
+regions = ["japan"]
+name = "Japan 920.5-922.3 MHz"
+carrier = "licence-free"
+low_hz = 920_500_000
+high_hz = 922_300_000
+power_mw = 20
+power_basis = "conducted"
+enabled = false
+note = "The radio must listen for 5 ms before it sends, stop within 4 s and then pause for 50 ms. Off because the software does not do this yet. Antenna gain up to 3 dBi."
+
+[[range]]
+id = "lf-in-865"
+regions = ["india"]
+name = "India 865-868 MHz"
+carrier = "licence-free"
+low_hz = 865_000_000
+high_hz = 868_000_000
+power_mw = 500
+power_basis = "erp"
+enabled = false
+note = "2.5 % duty cycle, up to 200 kHz wide, for tracking and data collection. Off because it needs power control, and it is not clear that a message mesh counts."
 
 # ---- amateur, HF (section 4.2) ----
 
 [[range]]
 id = "am-80m"
+off_in = ["japan"]
+attended_in = ["taiwan"]
 name = "80 m"
 carrier = "amateur"
 low_hz = 3_590_000
 high_hz = 3_600_000
 unattended = true
 note = "Up to 500 Hz wide."
+
+[[range]]
+id = "am-jp-80m"
+regions = ["japan"]
+name = "80 m, Japan"
+carrier = "amateur"
+low_hz = 3_530_000
+high_hz = 3_580_000
+note = "Up to 3 kHz wide. Japan has no amateur band at 3.580-3.599 MHz."
 
 [[range]]
 id = "am-60m"
@@ -131,10 +235,31 @@ name = "40 m"
 carrier = "amateur"
 low_hz = 7_040_000
 high_hz = 7_060_000
-note = "Region 1 data segment. No segment is common to all regions for unattended operation."
+note = "Data segment in Regions 1 and 2. No segment is common to all regions for unattended operation."
+
+[[range]]
+id = "am-us-40m-auto"
+regions = ["americas"]
+name = "40 m, unattended (US)"
+carrier = "amateur"
+low_hz = 7_100_000
+high_hz = 7_105_000
+unattended = true
+note = "The only 40 m segment where the US allows unattended stations to start a contact. Up to 2.8 kHz wide."
+
+[[range]]
+id = "am-r2-40m-auto"
+regions = ["americas-915"]
+name = "40 m, unattended (Region 2)"
+carrier = "amateur"
+low_hz = 7_047_000
+high_hz = 7_050_000
+unattended = true
+note = "The Region 2 plan's segment for automatic stations. Up to 500 Hz wide."
 
 [[range]]
 id = "am-30m"
+unattended_in = ["americas"]
 name = "30 m"
 carrier = "amateur"
 low_hz = 10_140_000
@@ -143,6 +268,7 @@ note = "Up to 500 Hz wide. The US allows unattended operation here; the Region 1
 
 [[range]]
 id = "am-20m-narrow"
+attended_in = ["taiwan"]
 name = "20 m, narrow"
 carrier = "amateur"
 low_hz = 14_095_000
@@ -152,6 +278,7 @@ note = "Up to 500 Hz wide."
 
 [[range]]
 id = "am-20m"
+attended_in = ["taiwan"]
 name = "20 m"
 carrier = "amateur"
 low_hz = 14_101_000
@@ -161,6 +288,7 @@ note = "Up to 2.7 kHz wide. The best common HF channel."
 
 [[range]]
 id = "am-17m"
+attended_in = ["taiwan"]
 name = "17 m"
 carrier = "amateur"
 low_hz = 18_105_000
@@ -170,6 +298,7 @@ note = "Up to 500 Hz wide."
 
 [[range]]
 id = "am-15m"
+attended_in = ["taiwan"]
 name = "15 m"
 carrier = "amateur"
 low_hz = 21_090_000
@@ -179,6 +308,7 @@ note = "Up to 500 Hz wide."
 
 [[range]]
 id = "am-12m"
+attended_in = ["taiwan"]
 name = "12 m"
 carrier = "amateur"
 low_hz = 24_925_000
@@ -188,6 +318,7 @@ note = "Up to 500 Hz wide."
 
 [[range]]
 id = "am-10m"
+attended_in = ["taiwan"]
 name = "10 m"
 carrier = "amateur"
 low_hz = 28_120_000
@@ -195,33 +326,103 @@ high_hz = 28_150_000
 unattended = true
 note = "Up to 500 Hz wide."
 
-# ---- amateur, VHF and up (section 4.3): the range common to Regions 1 and 2 ----
+# ---- amateur, VHF and up (section 4.3): the range common to all regions, then the rest ----
+# The first 100 kHz of 6 m and 2 m are left out: they are for Morse and weak signals.
 
 [[range]]
 id = "am-6m"
+off_in = ["japan"]
 name = "6 m"
 carrier = "amateur"
-low_hz = 50_000_000
+low_hz = 50_100_000
 high_hz = 52_000_000
-note = "Region 1 data: 50.6-50.7 MHz."
+note = "Data: 50.6-50.7 MHz in Region 1, 50.6-50.8 MHz in Region 2. Singapore has no amateur band here."
+
+[[range]]
+id = "am-r2-6m-data"
+regions = ["americas", "americas-915", "brazil"]
+name = "6 m, unattended data"
+carrier = "amateur"
+low_hz = 50_600_000
+high_hz = 50_800_000
+unattended = true
+note = "The Region 2 plan's segment for automatic stations. Up to 12 kHz wide."
+
+[[range]]
+id = "am-6m-high"
+regions = ["americas", "americas-915", "brazil", "australia-nz"]
+name = "6 m, 52-54 MHz"
+carrier = "amateur"
+low_hz = 52_000_000
+high_hz = 54_000_000
+note = "Not in Region 1, nor in every Asian country."
+
+[[range]]
+id = "am-jp-6m"
+regions = ["japan"]
+name = "6 m, Japan"
+carrier = "amateur"
+low_hz = 51_000_000
+high_hz = 52_900_000
+note = "Below 51 MHz, Japan allows only signals up to 3 kHz wide."
 
 [[range]]
 id = "am-2m"
+off_in = ["japan"]
 name = "2 m"
 carrier = "amateur"
-low_hz = 144_000_000
+low_hz = 144_100_000
 high_hz = 146_000_000
 unattended = true
-note = "APRS uses 144.800 (Region 1) and 144.390 (US)."
+note = "APRS uses 144.800 (Region 1), 144.390 (the Americas and South-East Asia) and 144.640 (China, Taiwan and Hong Kong)."
+
+[[range]]
+id = "am-2m-high"
+regions = ["americas", "americas-915", "brazil", "australia-nz"]
+name = "2 m, 146-148 MHz"
+carrier = "amateur"
+low_hz = 146_000_000
+high_hz = 148_000_000
+note = "Mostly FM voice and repeaters. The Region 2 plan has no data segment here."
+
+[[range]]
+id = "am-jp-2m-a"
+regions = ["japan"]
+name = "2 m, Japan, 144.6 MHz"
+carrier = "amateur"
+low_hz = 144_600_000
+high_hz = 144_700_000
+note = "FM data segment. Packet and APRS are here too."
+
+[[range]]
+id = "am-jp-2m-b"
+regions = ["japan"]
+name = "2 m, Japan, 145.7 MHz"
+carrier = "amateur"
+low_hz = 145_650_000
+high_hz = 145_800_000
+note = "All modes, shared with internet voice gateways."
+
+[[range]]
+id = "am-125cm"
+regions = ["americas", "brazil"]
+name = "1.25 m"
+carrier = "amateur"
+low_hz = 222_000_000
+high_hz = 225_000_000
+enabled = false
+unattended = true
+note = "United States, Canada and Brazil; not checked for Mexico. Up to 100 kHz wide."
 
 [[range]]
 id = "am-70cm-low"
+off_in = ["japan", "india"]
 name = "70 cm, 430-436 MHz"
 carrier = "amateur"
 low_hz = 430_000_000
 high_hz = 436_000_000
 unattended = true
-note = "LoRa APRS uses 433.775 MHz. The US limits spread spectrum (LoRa) to 10 W PEP."
+note = "LoRa APRS uses 433.775 MHz. The US limits spread spectrum (LoRa) to 10 W PEP. In Regions 2 and 3 the satellite segment starts at 435 MHz."
 
 [[range]]
 id = "am-70cm-sat"
@@ -234,12 +435,60 @@ note = "The Region 1 plan allows no fixed nodes or gateways here."
 
 [[range]]
 id = "am-70cm-high"
+off_in = ["japan", "india"]
 name = "70 cm, 438-440 MHz"
 carrier = "amateur"
 low_hz = 438_000_000
 high_hz = 440_000_000
 unattended = true
 note = "Region 1 digital channels: 438.025-438.175 MHz."
+
+[[range]]
+id = "am-70cm-top"
+regions = ["americas", "australia-nz"]
+name = "70 cm, 440-450 MHz"
+carrier = "amateur"
+low_hz = 440_000_000
+high_hz = 450_000_000
+enabled = false
+note = "United States, Canada and Australia only. Mostly repeaters."
+
+[[range]]
+id = "am-jp-70cm-a"
+regions = ["japan"]
+name = "70 cm, Japan, 431 MHz"
+carrier = "amateur"
+low_hz = 431_000_000
+high_hz = 431_400_000
+note = "FM data segment."
+
+[[range]]
+id = "am-jp-70cm-b"
+regions = ["japan"]
+name = "70 cm, Japan, 438 MHz"
+carrier = "amateur"
+low_hz = 438_000_000
+high_hz = 439_000_000
+note = "All modes, shared with internet voice gateways."
+
+[[range]]
+id = "am-in-70cm"
+regions = ["india"]
+name = "70 cm, India"
+carrier = "amateur"
+low_hz = 434_000_000
+high_hz = 435_000_000
+note = "India's band is 434-438 MHz, and satellites use it from 435 MHz."
+
+[[range]]
+id = "am-33cm"
+regions = ["americas", "brazil"]
+name = "33 cm"
+carrier = "amateur"
+low_hz = 902_000_000
+high_hz = 928_000_000
+unattended = true
+note = "Shared with licence-free devices. The US limits spread spectrum (LoRa) to 10 W PEP."
 
 [[range]]
 id = "am-23cm"

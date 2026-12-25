@@ -15,9 +15,10 @@
 # `radio_mode`: what the radio is set to; left out for modems that have none.
 # `unconfirmed`: only where a setting is still to be chosen, or a country is known not to
 # allow the channel. Says which, in a few words; the operator sees it.
+# `unconfirmed_in`: the regions it concerns; left out: all. With no region chosen it shows.
 
 # Raise the version when a channel changes. Ids are never reused.
-version = 2
+version = 3
 
 # ---- amateur, HF: codec2 datac3 on a 1500 Hz audio tone, upper sideband ----
 
@@ -123,6 +124,8 @@ bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
 role = "calling"
+unconfirmed = "Not legal in every country. Chile, for example, ends the band at 10.125 MHz."
+unconfirmed_in = ["americas-915"]
 
 [[channel]]
 id = "am-30m-2"
@@ -135,6 +138,8 @@ modulation = "OFDM"
 bandwidth_hz = 500
 bitrate_bps = 321
 coding = "codec2 datac3"
+unconfirmed = "Not legal in every country. Chile, for example, ends the band at 10.125 MHz."
+unconfirmed_in = ["americas-915"]
 
 [[channel]]
 id = "am-20m-1"
@@ -275,7 +280,8 @@ bandwidth_hz = 12_000
 bitrate_bps = 1_200
 coding = "AX.25"
 role = "calling"
-unconfirmed = "Not legal in every country. Russia, for example, allows only 50.08-50.28 MHz."
+unconfirmed = "Not legal in every country. Russia, for example, allows only 50.08-50.28 MHz, and Singapore nothing here."
+unconfirmed_in = ["cept", "south-east-asia"]
 
 [[channel]]
 id = "am-2m-afsk"
@@ -288,6 +294,8 @@ bandwidth_hz = 12_000
 bitrate_bps = 1_200
 coding = "AX.25"
 role = "calling"
+unconfirmed = "Argentina does not allow message systems on 144.9-145.0 MHz."
+unconfirmed_in = ["americas-915"]
 note = "Any radio with narrow FM can send it."
 
 [[channel]]
@@ -301,7 +309,7 @@ bitrate_bps = 4_800
 coding = "IL2P"
 role = "calling"
 unconfirmed = "The deviation is still to be chosen."
-note = "The software cannot send this yet."
+note = "The software cannot send this yet. Argentina does not allow message systems on 144.9-145.0 MHz."
 
 [[channel]]
 id = "am-70cm-g3ruh"
@@ -314,6 +322,8 @@ bandwidth_hz = 20_000
 bitrate_bps = 9_600
 coding = "AX.25"
 role = "calling"
+unconfirmed = "Not legal in every country. Argentina, for example, lists no data on 433-435 MHz."
+unconfirmed_in = ["americas-915"]
 note = "Needs a radio with a data (flat audio) port. In the US, ask the local coordinator: this is a link segment."
 
 [[channel]]
@@ -325,7 +335,7 @@ modulation = "LoRa"
 bandwidth_hz = 125_000
 coding = "SF10, CR 4/5"
 role = "calling"
-unconfirmed = "Sync word and preamble are still to be chosen."
+unconfirmed = "Not legal in every country. Argentina, Brazil and Taiwan, for example, do not allow it. Sync word and preamble are still to be chosen."
 note = "The software cannot send this yet."
 
 # ---- licence-free ----
@@ -351,7 +361,91 @@ modulation = "LoRa"
 bandwidth_hz = 500_000
 coding = "SF9, CR 4/5"
 role = "calling"
-unconfirmed = "Not legal in every country. Argentina, Chile, Colombia and Peru, for example, allow only 915-928 MHz. Sync word and preamble are still to be chosen."
+unconfirmed = "Sync word and preamble are still to be chosen."
+note = "The software cannot send this yet."
+
+[[channel]]
+id = "lf-br-902-1"
+range = "lf-br-902"
+name = "LoRa mesh"
+center_hz = 903_000_000
+modulation = "LoRa"
+bandwidth_hz = 500_000
+coding = "SF9, CR 4/5"
+role = "calling"
+unconfirmed = "Sync word and preamble are still to be chosen."
+note = "The software cannot send this yet. The same as in the United States, Canada and Mexico."
+
+[[channel]]
+id = "lf-am-915-1"
+range = "lf-am-915"
+name = "LoRa mesh"
+center_hz = 926_900_000
+modulation = "LoRa"
+bandwidth_hz = 500_000
+coding = "SF9, CR 4/5"
+role = "calling"
+unconfirmed = "Sync word and preamble are still to be chosen."
+note = "The software cannot send this yet. LoRaWAN gateways send here too."
+
+[[channel]]
+id = "lf-anz-915-1"
+range = "lf-anz-915"
+name = "LoRa mesh"
+center_hz = 918_300_000
+modulation = "LoRa"
+bandwidth_hz = 500_000
+coding = "SF9, CR 4/5"
+role = "calling"
+unconfirmed = "Sync word and preamble are still to be chosen."
+note = "The software cannot send this yet."
+
+[[channel]]
+id = "lf-sea-920-1"
+range = "lf-sea-920"
+name = "LoRa mesh"
+center_hz = 921_000_000
+modulation = "LoRa"
+bandwidth_hz = 125_000
+coding = "SF10, CR 4/5"
+role = "calling"
+unconfirmed = "Sync word and preamble are still to be chosen."
+note = "The software cannot send this yet."
+
+[[channel]]
+id = "lf-tw-920-1"
+range = "lf-tw-920"
+name = "LoRa mesh"
+center_hz = 921_500_000
+modulation = "LoRa"
+bandwidth_hz = 500_000
+coding = "SF9, CR 4/5"
+role = "calling"
+unconfirmed = "Sync word and preamble are still to be chosen."
+note = "The software cannot send this yet."
+
+[[channel]]
+id = "lf-jp-920-1"
+range = "lf-jp-920"
+name = "LoRa mesh"
+center_hz = 921_000_000
+modulation = "LoRa"
+bandwidth_hz = 125_000
+coding = "SF10, CR 4/5"
+role = "calling"
+unconfirmed = "Sync word and preamble are still to be chosen."
+note = "The software cannot send this yet."
+
+[[channel]]
+id = "lf-in-865-1"
+range = "lf-in-865"
+name = "LoRa mesh"
+center_hz = 867_200_000
+modulation = "LoRa"
+bandwidth_hz = 125_000
+coding = "SF10, CR 4/5"
+role = "calling"
+unconfirmed = "It is not clear that a message mesh may use this band. Sync word and preamble are still to be chosen."
 note = "The software cannot send this yet."
 
 [[channel]]

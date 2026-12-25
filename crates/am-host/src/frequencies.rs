@@ -6,8 +6,9 @@
 //! off, and can add rows of their own; both are kept per profile under
 //! `[mode.frequencies.<profile>]` in the configuration file ([`ProfileFrequencies`]).
 //! The region the operator chose (`[mode] region`, [`Region`]) decides only which plan
-//! rows start switched on. Until there is one, the only licence-free row that does is
-//! the worldwide 2.4 GHz band.
+//! rows start switched on, and which of the amateur ones unattended operation may use.
+//! Until there is one, the only licence-free row that starts on is the worldwide 2.4 GHz
+//! band, and the amateur rows that do are those common to all regions.
 //! A profile's table lists only the carrier classes the profile permits.
 //!
 //! **Channels.** Inside each range are the exact settings stations use ([`Channel`]),
@@ -57,20 +58,54 @@ pub enum PowerBasis {
     Eirp,
 }
 
-/// Where the node operates, as the operator chose.
+/// Where the node operates, as the operator chose. Each is a group of countries whose
+/// rules are close enough to share a set of plan rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Region {
     /// Europe: the countries that follow the CEPT recommendations.
     Cept,
-    /// The Americas.
+    /// The countries of the Americas that open 902-928 MHz.
     Americas,
+    /// The countries of the Americas that open only 915-928 MHz.
+    #[serde(rename = "americas-915")]
+    Americas915,
+    /// Brazil: 915-928 MHz, and 902-907.5 MHz as well.
+    Brazil,
+    /// Australia and New Zealand.
+    AustraliaNz,
+    /// The countries of South-East Asia that share 920-923 MHz.
+    SouthEastAsia,
+    /// Japan.
+    Japan,
+    /// Taiwan.
+    Taiwan,
+    /// India.
+    India,
+    /// The rest of Asia-Pacific: only the rows common to all regions.
+    AsiaPacific,
 }
 
 impl Region {
     /// Every region, with its name for people.
-    pub const ALL: [(Self, &'static str); 2] =
-        [(Self::Cept, "Europe (CEPT)"), (Self::Americas, "Americas")];
+    pub const ALL: [(Self, &'static str); 10] = [
+        (Self::Cept, "Europe (CEPT)"),
+        (Self::Americas, "United States, Canada, Mexico"),
+        (
+            Self::Americas915,
+            "Argentina, Chile, Colombia, Ecuador, Peru",
+        ),
+        (Self::Brazil, "Brazil"),
+        (Self::AustraliaNz, "Australia, New Zealand"),
+        (
+            Self::SouthEastAsia,
+            "Indonesia, Malaysia, Singapore, Thailand, Vietnam",
+        ),
+        (Self::Japan, "Japan"),
+        (Self::Taiwan, "Taiwan"),
+        (Self::India, "India"),
+        (Self::AsiaPacific, "Other Asia-Pacific"),
+    ];
 }
 
 /// What kind of radio a link has, as the operator chose: which channels it can use, and
@@ -345,11 +380,43 @@ impl Band {
     }
 }
 
+/// How a plan row differs between regions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByRegion {
+    /// Starts switched on only in these regions; empty: any, and when none is chosen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<Region>,
+    /// Starts switched off in these regions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off_in: Vec<Region>,
+    /// Open to unattended operation in these regions, though not elsewhere.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unattended_in: Vec<Region>,
+    /// Not open to unattended operation in these regions, though it is elsewhere.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attended_in: Vec<Region>,
+}
+
+impl ByRegion {
+    /// The row belongs to `region`'s starting table.
+    fn applies(&self, region: Option<Region>) -> bool {
+        let has = |v: &[Region]| region.is_some_and(|r| v.contains(&r));
+        (self.regions.is_empty() || has(&self.regions)) && !has(&self.off_in)
+    }
+
+    /// Whether unattended operation may use the row in `region`; `plan` is the answer
+    /// where no region is named.
+    fn unattended(&self, plan: bool, region: Option<Region>) -> bool {
+        let has = |v: &[Region]| region.is_some_and(|r| v.contains(&r));
+        (plan || has(&self.unattended_in)) && !has(&self.attended_in)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct PlanBand {
     id: String,
-    #[serde(default)]
-    regions: Vec<Region>,
+    #[serde(flatten)]
+    by_region: ByRegion,
     #[serde(default)]
     note: String,
     name: String,
@@ -387,6 +454,8 @@ struct PlanChannel {
     range: String,
     #[serde(default)]
     unconfirmed: String,
+    #[serde(default)]
+    unconfirmed_in: Vec<Region>,
     #[serde(default)]
     note: String,
     #[serde(flatten)]
@@ -503,6 +572,9 @@ pub struct ChannelRow {
     /// everywhere; empty: nothing.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub unconfirmed: String,
+    /// The regions `unconfirmed` concerns; empty: all. It also holds where none is chosen.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed_in: Vec<Region>,
     /// Aegis channels: how the plan has it, before the operator's choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_enabled: Option<bool>,
@@ -527,9 +599,12 @@ pub struct Row {
     /// Plan rows: how the plan has it, before the region and the operator's choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_enabled: Option<bool>,
-    /// Plan rows: the regions it starts switched on in; empty: any.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub regions: Vec<Region>,
+    /// Plan rows: whether unattended operation may use it, before the region.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_unattended: Option<bool>,
+    /// Plan rows: how it differs between regions.
+    #[serde(flatten)]
+    pub by_region: ByRegion,
     /// Plan rows: the operator's own choice, if they made one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub choice: Option<bool>,
@@ -543,8 +618,6 @@ pub fn table(
     changes: Option<&ProfileFrequencies>,
 ) -> Vec<Row> {
     let choice = |id: &str| changes.and_then(|c| c.aegis.get(id).copied());
-    let here =
-        |p: &PlanBand| p.regions.is_empty() || region.is_some_and(|r| p.regions.contains(&r));
     let aegis = plan().iter().map(|p| Row {
         source: Source::Aegis,
         id: Some(p.id.clone()),
@@ -553,8 +626,8 @@ pub fn table(
             carrier: p.carrier,
             low_hz: p.low_hz,
             high_hz: p.high_hz,
-            enabled: choice(&p.id).unwrap_or(p.enabled && here(p)),
-            unattended: p.unattended,
+            enabled: choice(&p.id).unwrap_or(p.enabled && p.by_region.applies(region)),
+            unattended: p.by_region.unattended(p.unattended, region),
             power_mw: p.power_mw,
             unattended_power_mw: p.unattended_power_mw,
             power_basis: p.power_basis,
@@ -574,12 +647,14 @@ pub fn table(
                 },
                 note: c.note.clone(),
                 unconfirmed: c.unconfirmed.clone(),
+                unconfirmed_in: c.unconfirmed_in.clone(),
                 plan_enabled: Some(c.channel.enabled),
             })
             .collect(),
         note: p.note.clone(),
         plan_enabled: Some(p.enabled),
-        regions: p.regions.clone(),
+        plan_unattended: Some(p.unattended),
+        by_region: p.by_region.clone(),
         choice: choice(&p.id),
     });
     let user = changes.into_iter().flat_map(|c| &c.user).map(|b| Row {
@@ -597,12 +672,14 @@ pub fn table(
                 channel: c.clone(),
                 note: String::new(),
                 unconfirmed: String::new(),
+                unconfirmed_in: Vec::new(),
                 plan_enabled: None,
             })
             .collect(),
         note: String::new(),
         plan_enabled: None,
-        regions: Vec::new(),
+        plan_unattended: None,
+        by_region: ByRegion::default(),
         choice: None,
     });
     aegis
@@ -820,8 +897,15 @@ mod tests {
             .unwrap();
         assert!(two.band.enabled && !two.channel_rows[0].channel.enabled);
         // Only a channel with something open carries a remark about it.
-        assert!(two.channel_rows[0].unconfirmed.is_empty());
+        assert_eq!(
+            two.channel_rows[0].unconfirmed_in,
+            [Region::Americas915],
+            "Argentina"
+        );
         assert!(!two.channel_rows[1].unconfirmed.is_empty());
+        assert!(two.channel_rows[1].unconfirmed_in.is_empty());
+        let forty = rows.iter().find(|r| r.id.as_deref() == Some("am-40m"));
+        assert!(forty.unwrap().channel_rows[0].unconfirmed.is_empty());
         assert_eq!(
             rows.last().unwrap().channel_rows[0].channel.name,
             "mine",
@@ -897,10 +981,74 @@ mod tests {
             on(Some(Region::Cept), Some(&c)),
             ["lf-2g4", "lf-eu-869p", "lf-eu-433", "lf-us-915"]
         );
-        // Amateur rows do not depend on the region.
+    }
+
+    #[test]
+    fn licence_free_rows_follow_the_country_groups() {
+        let set = ProfileSet::builtin();
+        let free = set.get("unlicensed").unwrap();
+        // Every signal on the air is where the region allows it: one channel, on or off.
+        let on = |region, hz: u64| {
+            inside(
+                &AllowedRanges::new(free, Some(region), None).licence_free,
+                hz,
+            )
+        };
+        assert!(on(Region::Americas, 903_000_000));
+        assert!(!on(Region::Americas915, 903_000_000) && on(Region::Americas915, 926_900_000));
+        assert!(on(Region::Brazil, 903_000_000) && on(Region::Brazil, 926_900_000));
+        assert!(
+            !on(Region::Brazil, 910_000_000),
+            "between Brazil's two ranges"
+        );
+        assert!(on(Region::AustraliaNz, 918_300_000) && !on(Region::AustraliaNz, 903_000_000));
+        assert!(on(Region::SouthEastAsia, 921_000_000) && !on(Region::SouthEastAsia, 924_000_000));
+        assert!(on(Region::Taiwan, 921_500_000));
+        // These wait for the operator.
+        assert!(!on(Region::Japan, 921_000_000) && !on(Region::India, 867_200_000));
+        assert!(on(Region::AsiaPacific, 2_423_500_000) && !on(Region::AsiaPacific, 921_000_000));
+        // A region reads back from the configuration by the id the page sends.
+        for (r, _) in Region::ALL {
+            let id = serde_json::to_value(r).unwrap();
+            assert_eq!(serde_json::from_value::<Region>(id).unwrap(), r);
+        }
+        assert_eq!(
+            serde_json::to_value(Region::Americas915).unwrap(),
+            "americas-915"
+        );
+    }
+
+    #[test]
+    fn amateur_rows_follow_the_region() {
+        let set = ProfileSet::builtin();
         let ham = set.get("licensed").unwrap();
-        let ranges = |r| AllowedRanges::new(ham, r, None).amateur;
-        assert_eq!(ranges(None), ranges(Some(Region::Americas)));
+        let ranges = |r| AllowedRanges::new(ham, r, None);
+        let (none, eu) = (ranges(None), ranges(Some(Region::Cept)));
+        assert_eq!(none.amateur, eu.amateur);
+        assert_eq!(none.amateur_unattended, eu.amateur_unattended);
+        let us = ranges(Some(Region::Americas));
+        assert!(!inside(&eu.amateur, 147_000_000) && inside(&us.amateur, 147_000_000));
+        assert!(!inside(&us.amateur_unattended, 147_000_000));
+        assert!(inside(&us.amateur_unattended, 7_102_000));
+        assert!(!inside(&eu.amateur_unattended, 10_144_000));
+        assert!(inside(&us.amateur_unattended, 10_144_000));
+        assert!(inside(&us.amateur_unattended, 50_650_000));
+        let tw = ranges(Some(Region::Taiwan));
+        assert!(inside(&tw.amateur, 14_109_500));
+        assert!(!inside(&tw.amateur_unattended, 14_109_500));
+        assert!(inside(&tw.amateur_unattended, 144_937_500));
+        // Outside Japan's bands or its data segments.
+        let jp = ranges(Some(Region::Japan)).amateur;
+        for hz in [3_591_500, 50_650_000, 144_937_500, 433_650_000] {
+            assert!(inside(&none.amateur, hz) && !inside(&jp, hz), "{hz}");
+        }
+        assert!(inside(&jp, 7_044_500) && inside(&jp, 144_650_000));
+        // The shared calling channels stay as they are everywhere else.
+        for (r, _) in Region::ALL {
+            let a = ranges(Some(r)).amateur;
+            assert!(inside(&a, 7_044_500) && inside(&a, 14_109_500));
+            assert!(r == Region::Japan || inside(&a, 144_937_500), "{r:?}");
+        }
     }
 
     #[test]
@@ -916,11 +1064,11 @@ mod tests {
         .unwrap();
         let a = AllowedRanges::new(ham, None, Some(&c));
         assert!(!inside(&a.amateur, 14_105_000));
-        // The plan's 144-146 and the user's 146-148 are one range.
+        // The plan's row up to 146 and the user's 146-148 are one range.
         assert!(a
             .amateur
             .iter()
-            .any(|r| (r.low_hz, r.high_hz) == (144_000_000, 148_000_000)));
+            .any(|r| (r.low_hz, r.high_hz) == (144_100_000, 148_000_000)));
         assert!(!inside(&a.amateur_unattended, 147_000_000));
         assert_eq!(
             table(ham, None, Some(&c)).last().unwrap().source,

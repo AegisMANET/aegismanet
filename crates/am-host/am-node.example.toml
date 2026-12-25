@@ -42,8 +42,16 @@ domain = "aegis.mesh"
 profile = "unlicensed"      # built in: unlicensed, licensed, emergency, licensed-emergency
 # profiles_dir = "profiles" # extra or overriding *.toml profiles
 
-# Where the node operates: "cept" (Europe) or "americas". Decides which licence-free ranges
-# start switched on; without it, only 2.4 GHz does. Also on the web UI's Frequencies page.
+# Where the node operates. Decides which ranges start switched on; without it, 2.4 GHz is
+# the only licence-free one that does. Also on the web UI's Frequencies page.
+#   "cept"             Europe
+#   "americas"         United States, Canada, Mexico
+#   "americas-915"     Argentina, Chile, Colombia, Ecuador, Peru
+#   "brazil"
+#   "australia-nz"     Australia, New Zealand
+#   "south-east-asia"  Indonesia, Malaysia, Singapore, Thailand, Vietnam
+#   "japan", "taiwan", "india"
+#   "asia-pacific"     the rest of Asia-Pacific
 # region = "cept"
 
 # Changes to a mode profile's frequency table, normally made on the web UI's Frequencies
