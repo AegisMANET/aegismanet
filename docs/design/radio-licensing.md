@@ -60,10 +60,11 @@ and the station sends their callsign on air. When they change it, it changes on 
 they remove it, amateur mode turns off, because the station can't identify itself. Another
 administrator can put their own callsign on air from the **Radio Policy** page.
 
-**An SSID can be added next to the callsign** on the **Radio Policy** page, for each packet
-radio. It is a number from 1 to 15 at the end of the callsign in every packet (`W1ABC-1`),
-and tells apart several radios on the air under one callsign, on separate nodes or on one
-computer. It is optional, and nodes recognise each other without it.
+**An SSID can be set next to the callsign** on the operator's **My identity** page, for each
+packet radio of the node. It is a number from 1 to 15 at the end of the callsign in every
+packet (`W1ABC-1`), and tells apart several radios on the air under one callsign, on separate
+nodes or on one computer. It is optional, and nodes recognise each other without it. It is
+kept on the node, not with the person.
 
 On amateur links:
 

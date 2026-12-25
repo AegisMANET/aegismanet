@@ -861,6 +861,33 @@ function neighbours(r) {
     el("p", { class: "muted" }, "Names come from each node's admin, at discovery on LAN, Wi-Fi, BLE and backbone links. A node met only over long-range radio shows its id."));
 }
 
+// ---- packet radio SSIDs ----
+// The SSID is each packet radio's own, kept in its driver settings, so that several nodes
+// can use one callsign. Older settings may have it at the end of an unused `callsign`.
+const packetRadios = (drv) => drv.instances.filter((i) => i.kind === "kiss" && i.config.profile === "amateur-tnc")
+  .map((i) => ({ name: i.name, driver: i, ssid: Number(i.config.ssid ?? /-(\d+)$/.exec(i.config.callsign || "")?.[1] ?? 0) }));
+const packetAddress = (am, ssid) => am.home_call + (ssid ? "-" + ssid : "");
+function ssidPicker(x, label) {
+  const pick = el("select", label, Array.from({ length: 16 }, (_, n) => {
+    const o = el("option", { value: String(n) }, n ? String(n) : "None"); if (n === x.ssid) o.selected = true; return o; }));
+  // Restarts the radio's link, so only where it changed. Returns whether it did.
+  const save = async () => {
+    const ssid = Number(pick.value), i = x.driver;
+    if (ssid === x.ssid) return false;
+    const config = { ...i.config };
+    delete config.callsign; delete config.ssid;
+    if (ssid) config.ssid = ssid;
+    await api("PUT", "/drivers/" + encodeURIComponent(i.name), { name: i.name, kind: i.kind, enabled: i.enabled, config });
+    return true;
+  };
+  return { pick, save };
+}
+const ssidHelp = () => helpTip("What is the SSID?",
+  "The SSID is a number from 1 to 15 sent after your callsign, as in N0CALL-1. It shows which of your radios sent a packet.",
+  "Use it if you have more than one radio on the air under the same callsign, whether on separate nodes or on one computer. Give each radio a different number.",
+  "It is optional. If you have only one radio on the air, leave it at None. Nodes tell each other apart without it.",
+  "It is kept on this node and does not go with you to other nodes.");
+
 let freqProfile = null; // the profile the Frequencies page shows, kept across reloads of it
 
 // ---- receive volume ----
@@ -1162,44 +1189,16 @@ const views = {
       el("p", { class: "muted" }, "By using your callsign you declare: " + am.declaration),
       el("p", {}, el("button", { class: "act", on: { click: () => amateurAct("PUT", { declaration: true }) } }, "Use my callsign, " + self.callsign))];
     const stationCall = ro ? []
-      : am.own && self.callsign === am.callsign ? [el("p", {}, "This is your callsign. ", pageLink("me", "Change it on My identity"), ".")]
+      : am.own && self.callsign === am.callsign ? [el("p", {}, "This is your callsign. ", pageLink("me", "Change it or the SSID on My identity"), ".")]
       : self.callsign ? [el("p", {}, (am.own ? "The callsign on your profile is now " : "Your own callsign is ") + self.callsign + ". ", pageLink("me", "Change it on My identity"), "."), ...useMine()]
       : [el("p", {}, "To use your own callsign here, ", pageLink("me", "enter it on My identity"), " first.")];
-    // The SSID is each packet radio's own, so that several nodes can use one callsign. It is
-    // kept in the radio's driver settings; older ones may have it at the end of `callsign`.
-    const ssids = drv.instances.filter((i) => i.kind === "kiss" && i.config.profile === "amateur-tnc").map((i) => {
-      const was = Number(i.config.ssid ?? /-(\d+)$/.exec(i.config.callsign || "")?.[1] ?? 0);
-      const pick = el("select", { "aria-label": "SSID of " + i.name }, Array.from({ length: 16 }, (_, n) => {
-        const o = el("option", { value: String(n) }, n ? String(n) : "None"); if (n === was) o.selected = true; return o; }));
-      pick.disabled = ro;
-      const sent = el("strong");
-      const show = () => { sent.textContent = am.home_call + (pick.value === "0" ? "" : "-" + pick.value); };
-      show();
-      const x = { i, pick, sent, changed: () => Number(pick.value) !== was };
-      pick.addEventListener("change", () => { pick.classList.toggle("changed", x.changed()); show(); updateBar(); });
-      return x;
-    });
-    const applySsid = ({ i, pick }) => {
-      const config = { ...i.config };
-      delete config.callsign; delete config.ssid; // the driver no longer uses a callsign of its own
-      if (pick.value !== "0") config.ssid = Number(pick.value);
-      return api("PUT", "/drivers/" + encodeURIComponent(i.name), { name: i.name, kind: i.kind, enabled: i.enabled, config });
-    };
-    const ssidHelp = () => helpTip("What is the SSID?",
-      "The SSID is a number from 1 to 15 sent after your callsign, as in " + (am.home_call || "N0CALL") + "-1. It shows which of your radios sent a packet.",
-      "Use it if you have more than one radio on the air under the same callsign, whether on separate nodes or on one computer. Give each radio a different number.",
-      "It is optional. If you have only one radio on the air, leave it at None. Nodes tell each other apart without it.");
-    const onAirCall = ["On. The callsign on air is ", el("strong", {}, am.callsign)];
-    const declared = "Declared " + new Date(am.declared_ms).toLocaleString() + ".";
-    const station = ssids.length === 1
-      ? [el("div", { class: "toolbar" }, el("span", {}, onAirCall), el("span", {}, el("label", {}, "SSID ", ssids[0].pick), " ", ssidHelp())),
-        el("p", { class: "muted" }, "Packets are sent as ", ssids[0].sent, ". " + declared)]
-      : [el("p", {}, onAirCall, ". " + declared),
-        ssids.length ? table(["Radio", ["SSID ", ssidHelp()], "Packets are sent as"], ssids.map((x) => [x.i.name + (x.i.enabled ? "" : " (off)"), x.pick, x.sent]))
-          : el("p", { class: "muted" }, "An SSID can be added here once a packet radio is set up on the ", me.admin ? pageLink("drivers", "Drivers page") : "Drivers page", ". ", ssidHelp())];
+    const sentAs = packetRadios(drv).map((x, _, all) => [all.length > 1 ? x.name + " " : "", el("strong", {}, packetAddress(am, x.ssid))]);
+    const station = el("p", {}, "On. The callsign on air is ", el("strong", {}, am.callsign), ". ",
+      sentAs.length ? ["Packets are sent as ", sentAs.map((x, n) => [n ? ", " : "", x]), ". "] : "",
+      "Declared " + new Date(am.declared_ms).toLocaleString() + ".");
     const amateur = am.enabled
       ? el("fieldset", {}, el("legend", {}, "Amateur mode"),
-          ...station,
+          station,
           ...stationCall,
           ro ? "" : el("button", { class: "act", on: { click: () => amateurAct("DELETE") } }, "Turn amateur mode off"))
       : el("fieldset", {}, el("legend", {}, "Amateur mode"),
@@ -1233,11 +1232,10 @@ const views = {
     sel.addEventListener("change", () => { sel.classList.toggle("changed", sel.value !== p.active); describe(); updateBar(); });
     const changed = () => unattended.filter((u) => u.sel.value !== u.was);
     setPending({
-      dirty: () => sel.value !== p.active || carry.value !== op.third_party || changed().length > 0 || ssids.some((x) => x.changed()),
+      dirty: () => sel.value !== p.active || carry.value !== op.third_party || changed().length > 0,
       apply: async () => {
         for (const u of changed()) await api("PUT", "/operator/unattended", { link: u.link, mode: u.sel.value });
         if (carry.value !== op.third_party) await api("PUT", "/operator/third-party", { carry: carry.value });
-        for (const x of ssids) if (x.changed()) await applySsid(x);
         if (sel.value !== p.active) await api("PUT", "/profile", { id: sel.value });
       },
     });
@@ -1865,7 +1863,7 @@ const views = {
     await peopleTable(people);
   },
   async me(v) {
-    const [id, am] = await Promise.all([api("GET", "/persons/me/identity"), api("GET", "/amateur")]);
+    const [id, am, drv] = await Promise.all([api("GET", "/persons/me/identity"), api("GET", "/amateur"), api("GET", "/drivers")]);
     const onAir = am.enabled && am.own;
     const listed = el("input", { type: "checkbox" }); listed.checked = id.listed;
     listed.addEventListener("change", async () => {
@@ -1874,12 +1872,21 @@ const views = {
       showOk(listed.checked ? "Listed: people here can find your address by name" : "Not listed: people need your full address");
     });
     const call = el("input", { value: id.callsign || "", size: 12, autocomplete: "off", id: "my-callsign" });
+    // The SSID goes with the callsign on air, so it is offered to an admin unless this
+    // station uses somebody else's callsign.
+    const ssidHere = me.admin && (!am.enabled || am.own);
+    const radios = ssidHere ? packetRadios(drv) : [];
+    const ssids = radios.map((x) => ssidPicker(x, radios.length === 1 ? { id: "my-ssid" } : { "aria-label": "SSID of " + x.name }));
+    const sentAs = radios.map((x, n) => [n ? ", " : "", radios.length > 1 ? x.name + " " : "", el("strong", {}, packetAddress(am, x.ssid))]);
     const saveCall = async () => {
       if (onAir && !call.value.trim() && !confirm("This node's amateur radio uses your callsign. Without it, amateur mode turns off. Go on?")) return;
       let r; try { r = await api("PUT", "/persons/me/callsign", { callsign: call.value.trim() }); } catch { return; }
-      showOk(!r.callsign ? "Saved: no callsign"
+      let ssidChanged = false;
+      try { for (const x of ssids) if (await x.save()) ssidChanged = true; } catch { refreshSaved(); return; }
+      showOk((!r.callsign ? "Saved: no callsign"
         : onAir ? "Saved: " + r.callsign + " is now on your messages and on air"
-        : "Saved: your messages from this node are labelled as an amateur's");
+        : "Saved: your messages from this node are labelled as an amateur's")
+        + (ssidChanged ? ". Save the configuration to keep the SSID after a restart." : ""));
       refreshSaved(); show("me", true);
     };
     v.replaceChildren(
@@ -1892,9 +1899,14 @@ const views = {
         el("label", {}, listed, " List me in the directory, so people who know my name can find my address"),
         el("p", { class: "muted" }, "Your choice. It goes to the gateways, which share it across the mesh: anyone can then look up your name and see the addresses, full names and fingerprints listed under it. A node off the internet sends it over the mesh when it reaches a gateway. Gateway administrators can also change your listing, for example if you cannot come back.")),
       el("fieldset", {}, el("legend", {}, "Amateur callsign"),
-        el("div", { class: "toolbar" }, el("label", { for: "my-callsign" }, "Your callsign"), call, el("button", { class: "act", on: { click: saveCall } }, "Save")),
+        el("div", { class: "toolbar" }, el("label", { for: "my-callsign" }, "Your callsign"), call,
+          ssids.length === 1 ? el("span", {}, el("label", { for: "my-ssid" }, "SSID on this node "), ssids[0].pick, " ", ssidHelp()) : "",
+          ssids.length > 1 ? "" : el("button", { class: "act", on: { click: saveCall } }, "Save")),
+        ssids.length > 1 ? [table(["Radio on this node", ["SSID ", ssidHelp()]], radios.map((x, n) => [x.name + (x.driver.enabled ? "" : " (off)"), ssids[n].pick])),
+          el("p", {}, el("button", { class: "act", on: { click: saveCall } }, "Save"))] : "",
         el("p", { class: "muted" }, "Only if you hold an amateur radio licence. By entering it you declare that you do; nobody checks it. Messages you write here are then labelled as an amateur's, so amateur radio links can carry them on any day. Leave it empty if you have no licence. It applies at this node only, so enter it at each node you use."),
-        onAir ? el("p", {}, "This node's amateur radio sends ", el("strong", {}, am.callsign), " on air. A change here changes it there too.")
+        onAir ? el("p", {}, "This node's amateur radio sends ", el("strong", {}, am.callsign), " on air. ", sentAs.length ? ["Packets are sent as ", sentAs, ". "] : "", "A change here changes it there too.",
+          radios.length ? "" : [" An SSID can be added here once a packet radio is set up on the ", pageLink("drivers", "Drivers page"), "."])
           : me.admin ? el("p", { class: "muted" }, "To use it on air with this node's amateur radio, go to ", pageLink("policy", "Radio Policy"), ".") : ""),
       id.kept ? downloadForm() : "",
       id.kept ? passwordForm() : "",
