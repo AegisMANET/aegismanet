@@ -139,11 +139,11 @@ async fn run(cli: &Cli) -> Result<(), String> {
             if a.created {
                 println!("made the node admin");
             }
-            println!("name\t{}", a.name);
-            println!("address\t{}", a.address);
+            row("name", a.name);
+            row("address", a.address);
             match a.password {
-                Some(p) => println!("password\t{p}"),
-                None => println!("password\t(changed by the admin; not kept)"),
+                Some(p) => row("password", p),
+                None => row("password", "(changed by the admin; not kept)"),
             }
             Ok(())
         }
@@ -175,7 +175,8 @@ async fn run(cli: &Cli) -> Result<(), String> {
     }
 }
 
-/// One `peer-info` line. Values start in the same column whatever the label's length.
+/// One line of `peer-info` or `token`. Values start in the same column whatever the
+/// label's length.
 fn row(label: &str, value: impl std::fmt::Display) {
     println!("{label:<11}  {value}");
 }
