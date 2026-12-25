@@ -810,6 +810,45 @@ async fn the_gateway_map_crosses_local_links_only() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_serving_gateway_says_its_own_area_by_radio() {
+    let m = unique("area");
+    let radio = DriverConfig {
+        name: "lora".into(),
+        kind: "sim".into(),
+        enabled: true,
+        config: toml::from_str(&format!("medium = '{m}'\ncarrier = 'licence-free'")).unwrap(),
+    };
+    let gw = node(&[], "gateway = true\nposition = [39.4712, -0.3809]").await;
+    let n = node(&[], "").await;
+    gw.add_driver(radio.clone()).unwrap();
+    n.add_driver(radio).unwrap();
+    // Not serving: listed, but its area stays home.
+    until("gateway heard", || {
+        (status(&n)["gateways"][0]["peer"] == gw.node_id()).then_some(())
+    })
+    .await;
+    assert!(map_ids(&n).is_empty());
+    serve(&gw, Vec::new());
+    let g = until("area heard", || {
+        status(&n)["backbone"]["map"]["gateways"]
+            .as_array()?
+            .first()
+            .cloned()
+    })
+    .await;
+    let area = am_geo::Cell::from_lat_lng(39.4712, -0.3809, am_geo::Cell::AREA_RES).unwrap();
+    assert_eq!(g["node_id"], gw.node_id());
+    assert_eq!(g["home"], format!("{area}"));
+    assert_eq!(g["from_hello"], true);
+    // It stops serving: the area goes, the gateway stays listed.
+    gw.gateway().lock().unwrap().serving = false;
+    until("area gone", || map_ids(&n).is_empty().then_some(())).await;
+    assert_eq!(status(&n)["gateways"][0]["serving"], false);
+    gw.shutdown();
+    n.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_status_page_gets_the_gateway_ticket() {
     let gw = node(&[], "gateway = true").await;
     assert_eq!(status(&gw)["backbone"]["ticket"], Value::Null);

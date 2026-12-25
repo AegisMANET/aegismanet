@@ -209,6 +209,8 @@ function cellRow(label, c, what) {
     el("button", { class: "act", on: { click: () => composeMessage("area", c.cell) } }, "Message " + what),
     el("span", { class: "muted" }, " about " + c.area_km2.toLocaleString() + " km\u00b2"))];
 }
+// A gateway heard over radio gives only its own area, with no signed record behind it.
+const HELLO_AREA = (g) => ["Location", "what the gateway says by radio, " + dur(g.last_heard_s) + " ago; no signed record"];
 function cellInfo(c, g, source) {
   const rows = [
     ["Point", c.lat.toFixed(4) + ", " + c.lng.toFixed(4) + (c.maidenhead ? " (" + c.maidenhead + ")" : "")],
@@ -221,27 +223,28 @@ function cellInfo(c, g, source) {
     ["Node id", el("span", {}, el("code", {}, g.node_id), " ",
       el("button", { class: "act", on: { click: () => copyText(g.node_id, "the node id") } }, "Copy"), " ",
       el("button", { class: "act", on: { click: () => composeMessage("node", g.node_id) } }, "Message this gateway"))],
-    ["Serves", g.regions.map((r) => el("code", {}, r)).flatMap((e, i) => (i ? [", ", e] : [e]))],
+    ...(g.from_hello ? [HELLO_AREA(g)] : [["Serves", g.regions.map((r) => el("code", {}, r)).flatMap((e, i) => (i ? [", ", e] : [e]))],
     ["Radio out", egressText(g.egress)],
     ["Reachable", reachText(g.reach)],
     ["Organisation", g.org ? el("code", {}, g.org) : el("span", { class: "muted" }, source === "catalog" ? "none checked" : "not checked here")],
-    ["Record expires in", g.expires_in_min + " min"]);
+    ["Record expires in", g.expires_in_min + " min"]]));
   return el("div", {}, ...parts, table(["", ""], rows));
 }
 function gatewayMap(map, heard) {
   const gws = map.gateways || [];
-  // Off a gateway the map comes only from local links, so one heard over radio is missing.
+  // A gateway heard over radio that does not serve, or runs an older version, gives no area.
   const off = map.source === "catalog" ? [] : heard.filter((g) => !gws.some((m) => m.node_id === g.peer));
   const unplaced = off.length ? el("p", {}, "Not on the map: ", off.map((g, i) => [i ? ", " : "", nodeRef(g.peer)]),
-    ". This node does not know where " + (off.length > 1 ? "they are" : "it is") + ": gateways send their location only while they serve, and only over local links, not long-range radio.") : null;
+    ". This local node does not know where " + (off.length > 1 ? "these gateways are" : "this gateway is") + " located: gateways say where they are only while they serve, and older versions never say it by radio.") : null;
   const intro = el("p", { class: "muted" },
     (map.source === "catalog"
       ? "From this gateway's backbone catalog. Colours are organisations whose gateway credential this gateway checked; grey has none. "
-      : "Learned from neighbours on local links (LAN, Wi-Fi, BLE), never over long-range radio. Each record is signed by its gateway, but credentials are checked only on gateways, so all are grey here. ") +
+      : "Learned from neighbours on local links (LAN, Wi-Fi, BLE), as records signed by each gateway. Credentials are checked only on gateways, so all are grey here. ") +
+    "Over long-range radio a gateway gives only its own area: those have a dashed outline and no signed record. " +
     "Small hexagons are where each gateway is, to about 17 km; large ones are the regions it says it serves. That is a claim, not measured radio coverage.");
   if (!gws.length) return el("div", {}, intro, unplaced || el("p", { class: "muted" }, map.source === "catalog"
     ? "The catalog is empty: no other gateway is connected yet."
-    : "No gateways known yet. They appear once this node hears of them over a local link."));
+    : "No gateways known yet. They appear once this node hears one that serves, or hears of one over a local link."));
   const out = map.outlines || {};
   const lat0 = gws.reduce((a, g) => a + g.center[0], 0) / gws.length;
   const k = Math.cos(lat0 * Math.PI / 180);
@@ -281,10 +284,10 @@ function gatewayMap(map, heard) {
   for (const g of gws) {
     const col = orgColour(g.org);
     const name = nodeNames[g.node_id];
-    const tip = (name ? name + " " : "") + shortId(g.node_id) + (g.me ? " (this gateway)" : "") +
+    const tip = (name ? name + " " : "") + shortId(g.node_id) + (g.me ? " (this gateway)" : "") + (g.from_hello ? "\n" + HELLO_AREA(g).join(": ") :
       "\nRadio out: " + egressText(g.egress) + "\nOrganisation: " + (g.org || (map.source === "catalog" ? "none checked" : "not checked here")) +
-      "\nServes " + g.regions.length + " region" + (g.regions.length === 1 ? "" : "s") + "\nRecord expires in " + g.expires_in_min + " min";
-    const home = svg("polygon", { points: pts(out[g.home_outline] || []), fill: col, "fill-opacity": g.me ? "0.9" : "0.6", stroke: g.me ? "currentColor" : col, class: "gw-line", style: "cursor: pointer" },
+      "\nServes " + g.regions.length + " region" + (g.regions.length === 1 ? "" : "s") + "\nRecord expires in " + g.expires_in_min + " min");
+    const home = svg("polygon", { points: pts(out[g.home_outline] || []), fill: col, "fill-opacity": g.me ? "0.9" : g.from_hello ? "0.2" : "0.6", ...(g.from_hello ? { "stroke-dasharray": "0.03" } : {}), stroke: g.me ? "currentColor" : col, class: "gw-line", style: "cursor: pointer" },
       svg("title", {}, tip));
     home.gateway = g;
     layer.append(home);
@@ -340,8 +343,8 @@ function gatewayMap(map, heard) {
   loadWorld().then(drawBase).catch((e) => console.warn(e));
   const rows = gws.slice().sort((a, b) => (b.me - a.me) || a.node_id.localeCompare(b.node_id)).map((g) => [
     el("span", {}, el("span", { style: "color: " + orgColour(g.org) }, "\u2b22 "), nodeRef(g.node_id), g.me ? " (this gateway)" : ""),
-    egressText(g.egress), g.regions.length, g.org ? el("code", {}, g.org) : el("span", { class: "muted" }, map.source === "catalog" ? "none" : "not checked here"),
-    g.expires_in_min + " min"]);
+    ...(g.from_hello ? ["", "", "", el("span", { class: "muted" }, "no record: area heard by radio " + dur(g.last_heard_s) + " ago")] : [egressText(g.egress), g.regions.length, g.org ? el("code", {}, g.org) : el("span", { class: "muted" }, map.source === "catalog" ? "none" : "not checked here"),
+    g.expires_in_min + " min"])]);
   return el("div", {}, intro, unplaced, map_,
     el("div", {}, el("button", { class: "act", on: { click: () => { vb = fit.slice(); apply(); } } }, "Fit gateways"),
       el("span", { class: "muted" }, " Scroll to zoom, drag to move, click for cells and details.")),
@@ -1208,14 +1211,16 @@ const views = {
     drawMap(r); v.append(map);
     if (r.backbone && r.backbone.driver) v.append(thisGateway(s, r));
     else if (s.gateway) v.append(el("p", { class: "muted" }, "Designated a gateway, but no backbone driver is running: add one on the ", pageLink("drivers", "Drivers page"), " to connect to other gateways. Node key ", el("code", {}, s.node_key), "."));
-    // The list, and the map until it is drawn: then it may be zoomed. The peer block may
-    // be selected, so it stays.
+    // The list, and the map when another gateway comes or goes, or one moves: it may be
+    // zoomed. The peer block may be selected, so it stays.
+    const drawn = (x) => JSON.stringify(((x.backbone && x.backbone.map && x.backbone.map.gateways) || []).map((g) => [g.node_id, g.home]).sort());
+    let last = drawn(r);
     every(ctx, 5000, async () => {
       const now = await api("GET", "/router");
       if (ctx.stale() || !now) return;
       learnNames(now);
       heard.replaceChildren(gatewayTable(now));
-      if (!map.querySelector("svg")) drawMap(now);
+      if (drawn(now) !== last || !map.querySelector("svg")) { last = drawn(now); drawMap(now); }
     });
   },
   async links(v) {
