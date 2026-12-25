@@ -66,7 +66,7 @@
   table.freq tr.off td { opacity: .55; } table.freq tr.off td:first-child, table.freq tr.off td:last-child { opacity: 1; }
   table.freq td.channels { padding-left: 2rem; } table.freq td.channels table { width: auto; }
   .tune { border-left: 4px solid #2563eb; padding-left: .8rem; } .tune p { margin: .4rem 0; }
-  .volume { border-left: 4px solid #2563eb; padding-left: .8rem; margin-top: .8rem; max-width: 40rem; } .volume:empty { display: none; } .volume p { margin: .4rem 0; }
+  .volume { border-left: 4px solid #2563eb; padding-left: .8rem; margin-top: .8rem; max-width: 40rem; } .volume:empty, .level:has(.volume:empty) { display: none; } .volume p { margin: .4rem 0; }
   .vbar { position: relative; height: 1.4rem; background: #8883; border-radius: 4px; }
   .vbar .zone { position: absolute; top: 0; bottom: 0; background: #16a34a55; border: solid #16a34a; border-width: 0 2px; box-sizing: border-box; }
   .vbar .zone.over { background: #dc262644; border-color: #dc2626; border-width: 0 0 0 2px; border-radius: 0 4px 4px 0; }

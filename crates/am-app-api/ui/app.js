@@ -664,20 +664,24 @@ function peerSection(d) {
   };
 }
 
-// The TNC of each amateur radio: what it is, how a software one is started, and the sound
-// card it uses, which is also the one the receive volume is measured on. Staged with the
-// rest of the Drivers page.
+// Each attached radio: what its TNC is, how a software one is started, the sound card it
+// uses, and how loud the radio comes in on that card. Staged with the rest of the Drivers
+// page, except for the receive volume.
 const TNC_TYPES = [["manual", "Manual: I start it myself"], ["direwolf", "Direwolf: the node starts it"], ["graywolf", "Graywolf: the node starts it"], ["hardware", "Hardware TNC"]];
 const DEFAULT_KISS = "127.0.0.1:8001";
 const runsTnc = (cfg) => ["direwolf", "graywolf"].includes(cfg.tnc?.type);
+// A modem program reached over TCP decodes sound, probably from a card of this computer. A
+// hardware TNC hears the radio itself.
+const hearsSound = (i) => i.kind === "kiss" && (i.config.link?.type === "tcp" || runsTnc(i.config));
 const pttHelp = () => helpTip("What is push-to-talk?",
   "Push-to-talk is the signal that switches the radio from receive to transmit. The computer gives it on one line, RTS or DTR, of a serial port, usually one inside the USB cable or adapter between the computer and the radio.",
   "To find the right port, unplug the adapter and reload this page: the port that is gone from the list is the one. Plug it in again and reload before you choose it.",
   "Choose RTS, unless the adapter's manual says DTR. Some sound cards have a pin of their own for this instead (CM108).",
   "With None, the computer does not switch the radio to transmit. That is a safe way to try receiving first, as long as VOX is off on the radio.");
 async function tncSection(d) {
-  const radios = d.instances.filter((i) => i.kind === "kiss" && i.config.profile === "amateur-tnc");
-  if (!radios.length) return { section: "", dirty: () => false, handled: () => [], check: () => {}, plan: () => [] };
+  const isTnc = (i) => i.kind === "kiss" && i.config.profile === "amateur-tnc";
+  const radios = d.instances.filter((i) => isTnc(i) || hearsSound(i));
+  if (!radios.length) return { section: "", meters: [], dirty: () => false, handled: () => [], check: () => {}, plan: () => [] };
   const [audio, inputs, found, ...programs] = await Promise.all([
     api("GET", "/audio").catch(() => ({ radios: {} })), api("GET", "/audio/inputs").then((x) => x.inputs || []).catch(() => []), api("GET", "/drivers/detect").catch(() => []),
     ...radios.map((i) => api("GET", "/drivers/" + encodeURIComponent(i.name) + "/tnc").then((x) => x.programs).catch(() => []))]);
@@ -698,18 +702,19 @@ async function tncSection(d) {
   const drafts = radios.map((i, n) => {
     const c = i.config, link = c.link || {}, t = c.tnc || {};
     const x = { name: i.name, enabled: i.enabled, config: c, programs: new Map(programs[n].map((p) => [p.id, p])),
-      type: t.type || (link.type === "serial" || link.type === "ble" ? "hardware" : "manual"),
+      type: !isTnc(i) ? "" : t.type || (link.type === "serial" || link.type === "ble" ? "hardware" : "manual"),
       address: link.type === "tcp" ? link.address : DEFAULT_KISS, path: link.path || "", baud: String(link.baud || 9600),
       card: audio.radios[i.name]?.input || "", cardName: audio.radios[i.name]?.name || "", ptt: pttKey(t.ptt), commands: {} };
     for (const p of x.programs.values()) x.commands[p.id] = p.command;
     if (t.command && t.type in x.commands) x.commands[t.type] = t.command;
     x.was = key(x); x.cardWas = x.card;
+    x.meter = volumeMeter(x.name, false, () => (x.card === x.cardWas ? "" : x.cardWas ? "This is still the sound card in use. Press Apply to measure the one chosen above." : "Press Apply to measure the sound card chosen above."));
     return x;
   });
   function key(x) {
     return JSON.stringify([x.type, x.type === "hardware" ? [x.path, x.baud] : x.type === "direwolf" ? [x.ptt, x.commands.direwolf] : [x.address, x.commands[x.type]]]);
   }
-  const linkChanged = (x) => key(x) !== x.was, cardChanged = (x) => x.type in x.commands && x.card !== x.cardWas;
+  const linkChanged = (x) => key(x) !== x.was, cardChanged = (x) => x.type !== "hardware" && x.card !== x.cardWas;
   const changed = () => drafts.filter((x) => linkChanged(x) || cardChanged(x)).map((x) => x.name);
   // The driver's settings with this TNC. The rest stays as it was.
   const configOf = (x) => {
@@ -755,11 +760,17 @@ async function tncSection(d) {
           "A TNC box, or one built into the radio, on USB, a serial port or a paired Bluetooth serial port. It has its own modem, so there is no sound card to choose.");
         row("Speed (baud)", text("Speed" + of, x.baud, { size: 8, inputmode: "numeric" }, (v) => { x.baud = v; }), "Most USB devices ignore it.");
       }
-      if (p) {
+      // Without a program to start, the card only serves the receive volume. The TNC may
+      // also be on another computer, so stay quiet where this one has no sound input.
+      const card = x.type !== "hardware" && (p || inputs.length > 0 || x.cardWas);
+      if (card) {
         const known = inputs.some((i) => i.id === x.card);
-        row("Sound card", pick("Sound card" + of, x.card, [["", "Not chosen"], ...(x.card && !known ? [[x.card, (x.cardName || x.card) + " (not connected)"]] : []), ...inputs.map((i) => [i.id, i.name])],
-          (v) => { x.card = v; x.cardName = inputs.find((i) => i.id === v)?.name || x.cardName; }),
-        "The one the radio is connected to. The receive volume on the Frequencies page uses the same choice." + (x.type === "graywolf" ? " Choose the same card in Graywolf." : ""));
+        row("Sound card", pick("Sound card of " + x.name, x.card, [["", "Not chosen"], ...(x.card && !known ? [[x.card, (x.cardName || x.card) + " (not connected)"]] : []), ...inputs.map((i) => [i.id, i.name])],
+          (v) => { x.card = v; x.cardName = inputs.find((i) => i.id === v)?.name || x.cardName; x.meter.redraw(); }),
+        p ? "The one the radio is connected to." + (x.type === "graywolf" ? " Choose the same card in Graywolf." : "")
+          : "The one the radio is connected to, if it is on this computer. The node uses it only to show the receive volume below.");
+      }
+      if (p) {
         if (x.type === "direwolf") {
           row(el("span", {}, "Push-to-talk ", pttHelp()), pick("Push-to-talk" + of, x.ptt, pttChoices(x.ptt), (v) => { x.ptt = v; }), "What puts the radio in transmit. Most interface cables, the Digirig included, use RTS.");
         }
@@ -775,14 +786,15 @@ async function tncSection(d) {
         } else row("First time", el("div", {}, "Open Graywolf's own page, ", el("a", { href: "http://127.0.0.1:8080", target: "_blank", rel: "noreferrer" }, "http://127.0.0.1:8080"), ", on the node's computer. Set up its sound card, push-to-talk and channel there, then add a TCP KISS interface on the port above, limited to this computer. It keeps these in ", el("code", {}, p.settings), "."));
         rows.push(el("span"), el("div", { class: "muted" }, "On a Mac, allow the microphone when asked. The microphone indicator stays on while the program runs. What it prints is in the ", pageLink("events", "Event log"), "."));
       }
-      fields.replaceChildren(el("div", { class: "formgrid" }, rows));
+      fields.replaceChildren(el("div", { class: "formgrid" }, rows), card ? x.meter.box : "");
     };
     draw();
-    box.append(el("div", { class: "toolbar" }, el("label", {}, "TNC type ", pick("TNC type of " + x.name, x.type, TNC_TYPES, (v) => { x.type = v; draw(); }))), fields);
+    box.append(x.type === "" ? "" : el("div", { class: "toolbar" }, el("label", {}, "TNC type ", pick("TNC type of " + x.name, x.type, TNC_TYPES, (v) => { x.type = v; draw(); }))), fields);
     return box;
   });
   return {
-    section: el("div", {}, el("h3", {}, "Radios and their TNCs"), el("p", { class: "muted" }, "A TNC turns messages into sound for the radio and back. Applying a change here restarts the radio's link."), boxes),
+    section: el("div", {}, el("h3", {}, "Radios and their TNCs"), el("p", { class: "muted" }, "A TNC turns messages into sound for the radio and back. Applying a change here restarts the radio's link. The receive volume settings act at once."), boxes),
+    meters: drafts.map((x) => x.meter),
     changed,
     dirty: () => changed().length > 0,
     check: (edited) => {
@@ -792,6 +804,8 @@ async function tncSection(d) {
     plan: (toggled, removed) => drafts.filter((x) => !removed.has(x.name)).flatMap((x) => {
       const path = encodeURIComponent(x.name), out = [];
       if (cardChanged(x)) out.push({ method: "PUT", path: "/audio/" + path, body: x.card ? { input: x.card, name: x.cardName, auto_gain: false } : null, done: () => { x.cardWas = x.card; } });
+      // A hardware TNC hears the radio itself: stop listening to the card used before.
+      if (x.type === "hardware" && linkChanged(x) && x.cardWas) out.push({ method: "PUT", path: "/audio/" + path, body: null, done: () => { x.card = x.cardWas = ""; } });
       if (linkChanged(x)) out.push({ method: "PUT", path: "/drivers/" + path, body: { name: x.name, kind: "kiss", enabled: toggled.has(x.name) ? toggled.get(x.name) : x.enabled, config: configOf(x) }, done: () => { x.was = key(x); } });
       return out;
     }),
@@ -1081,32 +1095,20 @@ let freqProfile = null; // the profile the Frequencies page shows, kept across r
 // are even steps of the radio's volume.
 const barAt = (level, a) => 100 * Math.min(1, Math.max(0, Math.log(level / a.quiet * 2) / Math.log(a.full / a.quiet * 2)));
 const VOLUME = {
-  quiet: ["muted", "Nothing heard", "Check that the radio is on, its volume is up and its squelch is open. If it still shows nothing, check the cable and the sound input chosen below. On a Mac, also allow the microphone for the program that runs the node."],
+  quiet: ["muted", "Nothing heard", "Check that the radio is on, its volume is up and its squelch is open. If it still shows nothing, check the cable and the sound card chosen above. On a Mac, also allow the microphone for the program that runs the node."],
   low: ["warn", "Too quiet", "Turn the radio's volume up slowly until the marker is in the green range."],
   good: ["ok", "Good", "Leave the radio's volume where it is."],
   high: ["warn", "Too loud", "Turn the radio's volume down slowly until the marker is in the green range."],
-  clipping: ["bad", "Far too loud", "The sound input is overloaded. Turn the radio's volume down until the marker is in the green range."],
+  clipping: ["bad", "Far too loud", "The sound card's input is overloaded. Turn the radio's volume down until the marker is in the green range."],
 };
-// One radio's level bar and its sound input settings. These act at once, so that the
-// operator sees the effect while turning the knob; they are not part of the page's changes.
-function volumeMeter(name, ro) {
-  const box = el("div", { class: "volume" });
-  let inputs = null, last = null, busyGain = false, shownFor = null, parts = null;
+// One radio's level bar and gain, on the sound card chosen for it. These act at once, so
+// that the operator sees the effect while turning the knob; they are not part of the page's
+// changes. `staged` says what a card chosen but not applied yet means for the bar.
+function volumeMeter(name, ro, staged = () => "") {
+  const box = el("div", { class: "volume" }), title = () => el("p", {}, el("strong", {}, "Receive volume"));
+  let last = null, seen = null, busyGain = false, shownFor = null, parts = null;
   const path = "/audio/" + encodeURIComponent(name);
   const refresh = async () => { update(await api("GET", "/audio")); };
-  const put = async (body) => { await api("PUT", path, body); await refresh(); };
-  const picker = (r) => {
-    const sel = el("select", { "aria-label": "Sound input of " + name });
-    const known = (inputs || []).some((i) => i.id === r?.input);
-    sel.replaceChildren(...[{ id: "", name: "Not measured" }, ...(r && !known ? [{ id: r.input, name: (r.name || r.input) + (inputs ? " (not connected)" : "") }] : []), ...(inputs || [])].map((i) => {
-      const o = el("option", { value: i.id }, i.name); if (i.id === (r?.input || "")) o.selected = true; return o; }));
-    sel.disabled = ro;
-    sel.addEventListener("change", () => {
-      const i = (inputs || []).find((y) => y.id === sel.value);
-      put(i ? { input: i.id, name: i.name, auto_gain: false } : null).catch(() => {});
-    });
-    return el("label", {}, "Sound input ", sel);
-  };
   const build = (r, a) => {
     const zone = (from, to, cls) => { const z = el("div", { class: cls }); z.style.left = barAt(from, a) + "%"; z.style.width = barAt(to, a) - barAt(from, a) + "%"; return z; };
     const pip = el("div", { class: "pip hidden" }), peak = el("div", { class: "peak hidden" });
@@ -1122,32 +1124,34 @@ function volumeMeter(name, ro) {
       busyGain = false; refresh().catch(() => {});
     });
     const auto = el("input", { type: "checkbox" }); auto.disabled = ro;
-    auto.addEventListener("change", () => put({ input: last.input, name: last.name, auto_gain: auto.checked }).catch(() => {}));
+    auto.addEventListener("change", async () => {
+      try { await api("PUT", path, { input: last.input, name: last.name, auto_gain: auto.checked }); } catch { /* shown by api() */ }
+      refresh().catch(() => {});
+    });
     const gain = el("div", { class: "toolbar" }, el("label", {}, "Input gain ", range), gainText,
       el("label", { title: "The node changes the gain slowly, only while it hears something, to keep the marker in the green range." }, auto, " Adjust the gain automatically"));
-    const noGain = el("p", { class: "muted" }, "The node cannot set a gain on this sound input. Use the radio's volume.");
-    parts = { pip, peak, bar, word, hint, number, range, gainText, auto, gain, noGain };
-    box.replaceChildren(el("p", {}, el("strong", {}, "Receive volume")), el("div", { class: "vscale" }, bar, el("div", { class: "ticks", "aria-hidden": "true" }, mark(a.low), mark(a.high))),
-      el("p", {}, word, " ", number, " ", hint), gain, noGain, el("div", { class: "toolbar" }, picker(r)));
+    const noGain = el("p", { class: "muted" }, "The node cannot set a gain on this sound card. Use the radio's volume.");
+    const note = el("p", { class: "muted" });
+    parts = { pip, peak, bar, word, hint, number, range, gainText, auto, gain, noGain, note };
+    box.replaceChildren(title(), el("div", { class: "vscale" }, bar, el("div", { class: "ticks", "aria-hidden": "true" }, mark(a.low), mark(a.high))),
+      el("p", {}, word, " ", number, " ", hint), gain, noGain, note);
   };
   function update(a) {
     const r = a.radios[name] || null;
-    const key = JSON.stringify([r?.input, r?.name, inputs?.map((i) => i.id)]);
+    const key = r ? r.input : staged();
+    seen = a;
     if (key !== shownFor) {
-      // Do not pull an open list away from under the operator.
-      if (box.contains(document.activeElement) && document.activeElement.tagName === "SELECT" && r?.input === last?.input) return;
       shownFor = key;
       if (r) build(r, a);
       else {
         parts = null;
-        box.replaceChildren(...(ro || inputs === null ? [] : [el("p", {}, el("strong", {}, "Receive volume")),
-          el("p", { class: "muted" }, inputs.length ? "To see here how loud the radio comes in, choose the sound input it is connected to. The node only measures the volume. It does not keep the sound." : "This computer has no sound input the node can use."),
-          inputs.length ? el("div", { class: "toolbar" }, picker(null)) : ""]));
+        box.replaceChildren(...(ro ? [] : [title(), el("p", { class: "muted" }, staged() || "To see how loud the radio comes in, choose its sound card above. The node only measures the volume. It does not keep the sound.")]));
       }
     }
     last = r;
     if (!r) return;
     const p = parts, on = r.listening && r.level != null;
+    p.note.textContent = staged();
     const place = (e, level) => { e.classList.toggle("hidden", !on || level < a.quiet / 2); e.style.left = barAt(Math.max(level || 0, 0.1), a) + "%"; };
     place(p.pip, r.level); place(p.peak, r.peak);
     const limit = r.gain == null ? "" : r.gain <= 0.01 && (r.verdict === "high" || r.verdict === "clipping") ? " The input gain is already at its lowest."
@@ -1165,7 +1169,7 @@ function volumeMeter(name, ro) {
     if (r.gain != null && !busyGain && document.activeElement !== p.range) p.range.value = String(Math.round(r.gain * 100));
     if (r.gain != null && !busyGain) p.gainText.textContent = Math.round(r.gain * 100) + "%";
   }
-  return { box, update, setInputs: (list) => { inputs = list; } };
+  return { box, update, redraw: () => { if (seen) update(seen); } };
 }
 const views = {
   async status(v) {
@@ -1266,6 +1270,8 @@ const views = {
       return tr;
     });
     const peers = peerSection(d), tncs = me.admin ? await tncSection(d) : null;
+    // Everyone sees how loud the radios come in; only an admin can change anything.
+    const levels = me.admin ? [] : d.instances.filter(hearsSound).map((i) => ({ name: i.name, meter: volumeMeter(i.name, true) }));
     if (ctx.stale()) return;
     if (me.admin) setPending({
       dirty: () => toggled.size > 0 || removed.size > 0 || ta.value !== loaded || peers.dirty() || tncs.dirty(),
@@ -1316,7 +1322,7 @@ const views = {
         way("Write it by hand", () => open(null, blank, true), "For anything else, if you know the driver's settings. The form starts with a simulated radio as an example. For a network interface, press Use beside it under This computer's network hardware instead.")));
     v.replaceChildren(
       table(["Instance", "Kind", "Enabled", "State", "Detail", ""], rows),
-      me.admin ? tncs.section : "",
+      ...(me.admin ? [tncs.section] : levels.map((x) => el("fieldset", { class: "level" }, el("legend", {}, x.name), x.meter.box))),
       me.admin ? peers.section : "",
       me.admin ? addSection : "",
       me.admin ? form : "",
@@ -1327,6 +1333,19 @@ const views = {
       for (const i of x.instances) statusCells.get(i.name)?.(i.status);
       peers.refresh(x.instances);
     }));
+    const meters = me.admin ? tncs.meters : levels.map((x) => x.meter);
+    if (meters.length) (async () => {
+      // Fast enough to follow the knob; slower where nothing is measured.
+      while (!ctx.stale()) {
+        let live = false;
+        if (!document.hidden) {
+          const a = await api("GET", "/audio").catch(() => null);
+          if (ctx.stale()) return;
+          if (a) { for (const m of meters) m.update(a); live = Object.keys(a.radios).length > 0; }
+        }
+        await sleep(live ? 200 : 2000);
+      }
+    })();
   },
   // Radio Policy: the mode profile, emergencies, amateur mode and unattended operation.
   async policy(v, ctx) {
@@ -1688,9 +1707,6 @@ const views = {
       if (!TYPES.has(x.type)) x.type = "";
       x.chan = matching(x)?.key ?? null;
       x.was = radioKey(x);
-      // A modem program reached over TCP decodes sound from an input of this computer. A
-      // hardware TNC hears the radio itself.
-      x.volume = i.config.link?.type === "tcp" || runsTnc(i.config) ? volumeMeter(i.name, ro) : null;
       return x;
     });
     // The driver's settings with this radio type and channel. The rest stays as it was.
@@ -1771,8 +1787,7 @@ const views = {
             })),
             auto && x.config.tnc?.type !== "direwolf" ? el("p", { class: "muted" }, "The node cannot set the modem. Set it as shown.") : "")
             : el("p", { class: "warn" }, "No channel for this radio is switched on in the mode profile in use, " + (draft.get(f.active)?.title || f.active) + ". Switch on a band that has channels below, or add a range and channels of your own."),
-          set != null && !on ? el("p", { class: "warn" }, "It is set to " + mhz(set) + " MHz, which is not one of these channels. Nodes that follow the channel plan will not hear it there.") : "",
-          x.volume ? x.volume.box : "");
+          set != null && !on ? el("p", { class: "warn" }, "It is set to " + mhz(set) + " MHz, which is not one of these channels. Nodes that follow the channel plan will not hear it there.") : "");
       }));
       if (label) [...radioBoxes.querySelectorAll("[aria-label]")].find((e) => e.getAttribute("aria-label") === label)?.focus();
     };
@@ -1813,20 +1828,6 @@ const views = {
         : el("p", { class: "muted" }, "No attached radio is up."));
     drawLinks(f.radios);
     every(ctx, 3000, () => api("GET", "/frequencies").then((x) => drawLinks(x.radios)));
-    const meters = radios.filter((x) => x.volume).map((x) => x.volume);
-    if (meters.length) (async () => {
-      if (!ro) { const list = (await api("GET", "/audio/inputs").catch(() => ({ inputs: null }))).inputs; for (const m of meters) m.setInputs(list); }
-      // Fast enough to follow the knob; slower where nothing is measured.
-      while (!ctx.stale()) {
-        let live = false;
-        if (!document.hidden) {
-          const a = await api("GET", "/audio").catch(() => null);
-          if (ctx.stale()) return;
-          if (a) { for (const m of meters) m.update(a); live = Object.keys(a.radios).length > 0; }
-        }
-        await sleep(live ? 200 : 2000);
-      }
-    })();
   },
   async messages(v, ctx) {
     if (!formDefs) formDefs = await api("GET", "/forms").catch(() => []);

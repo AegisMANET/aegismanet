@@ -370,11 +370,12 @@ packets it hears from other stations.
 ### Set the receive volume
 
 A radio connected through a sound interface needs its volume set by hand each time it is
-turned on. On **Communications**, **Frequencies**, choose the **Sound input** the radio is
-connected to, then turn the radio's volume until the marker is in the green range. With the
-squelch open, the hiss of an empty channel is enough to set it by. The numbers are those of
-Direwolf's `audio level`, and 30 to 70 is the range to aim for. The node only measures the
-volume: it does not keep or send the sound.
+turned on. On **Communications**, **Drivers**, choose the radio's **Sound card** and press
+**Apply**. Then turn the radio's volume until the marker under **Receive volume** is in the
+green range. With the squelch open, the hiss of an empty channel is enough to set it by. The
+numbers are those of Direwolf's `audio level`, and 30 to 70 is the range to aim for. The node
+only measures the volume: it does not keep or send the sound. For a hardware TNC there is no
+sound card to choose, because it hears the radio itself.
 
 **Input gain** is the computer's own setting for that input, and the modem program hears
 the change too. **Adjust the gain automatically** changes it a little at a time, every few

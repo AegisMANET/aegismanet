@@ -156,10 +156,10 @@ restarts.
 Do this each time you turn the radio on, with its squelch open. The hiss of an empty
 channel is enough.
 
-On **Communications**, **Frequencies**, choose **USB Audio Device** as the **Sound input**
-of `tnc`. Turn the radio's volume slowly until the marker is in the green range, 30 to 70.
-macOS may ask for the microphone once more, for the node. This bar is new and has not been
-compared with a real radio yet.
+On **Communications**, **Drivers**, choose **USB Audio Device** as the **Sound card** of `tnc`
+and press **Apply and Save**. Turn the radio's volume slowly until the marker under **Receive
+volume** is in the green range, 30 to 70. macOS may ask for the microphone once more, for the
+node. This bar is new and has not been compared with a real radio yet.
 
 Direwolf shows the same number. Stop it with Ctrl-C, then start it with:
 
@@ -228,7 +228,7 @@ On macOS and Linux, Direwolf opens no network port this way, so step 3 isn't nee
    for `tnc`. If there is no `tnc`, press **Add a radio with a TNC** further down and then
    **Apply**.
    - **TNC type:** **Direwolf**.
-   - **Sound card:** **USB Audio Device**. The receive volume uses the same choice.
+   - **Sound card:** **USB Audio Device**. The receive volume below it uses the same choice.
    - **Push-to-talk:** the entry that starts with **Likely a Digirig**. If several start
      with **Could be a Digirig**, unplug the Digirig and reload the page: its entry is the
      one that is gone. To try receiving first, without any chance of transmitting, choose
