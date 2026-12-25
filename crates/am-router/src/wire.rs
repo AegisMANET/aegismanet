@@ -66,6 +66,10 @@
 //!   then a counter and a MAC tag or a signature before the body. See [`Sealing`].
 //!   The router seals hellos, acks and slot moves.
 //! - **Frag.** Message number (2 bytes), index (1), count (1): 4 bytes, not 8.
+//! - **Later fields.** A receiver skips bytes after the fields of a hello that it knows,
+//!   so a later version can add fields at the end and still be understood. The seal
+//!   covers them too. Other frames with bytes left over are dropped. Routers from
+//!   before this rule drop such a hello as well.
 //!
 //! The bundle payload is the router's business, not this module's: the router writes
 //! version 3 payloads in CBOR and version 1 and 2 payloads in JSON.
@@ -1433,7 +1437,8 @@ impl Frame {
             }
             _ => return None,
         };
-        if !r.0.is_empty() {
+        // Bytes after a hello's fields are from a later version (see "Later fields").
+        if !r.0.is_empty() && kind != K_HELLO {
             return None;
         }
         let opened = seal.map(|(counter, tag)| Opened {
@@ -1975,6 +1980,52 @@ mod tests {
             }),
         };
         assert_eq!(Frame::decode(&f.encode()), Some(f));
+    }
+
+    #[test]
+    fn a_hello_may_end_with_fields_this_version_does_not_know() {
+        let key = am_crypto::NodeKey::from_seed(&[2; 32]);
+        let f = Frame {
+            from: key.node_id(),
+            to: EVERYONE,
+            body: Body::Hello(WireHello {
+                session: 5,
+                gateway: true,
+                summary: vec![0xa5; 64],
+                views: vec![[1, 2, 3, 4]],
+                ..WireHello::default()
+            }),
+        };
+        let mut later = f.encode();
+        later.extend_from_slice(&[1, 2, 3, 4, 5]);
+        assert_eq!(Frame::decode(&later), Some(f.clone()));
+        // Cut short, it is still no hello.
+        assert_eq!(Frame::decode(&f.encode()[..f.encode().len() - 1]), None);
+        // The seal covers the later fields: nobody can add some to another's hello.
+        let sealing = Sealing {
+            seal: Seal::Sign(&key),
+            session: 5,
+            counter: 1,
+        };
+        let mut sealed = f.encode_sealed(Enc::default(), Some(&sealing));
+        let (_, o) = Frame::decode_sealed(&sealed, &()).unwrap();
+        assert!(o.unwrap().check_sig(&f, 5, &key.public()));
+        sealed.push(1);
+        let (g, o) = Frame::decode_sealed(&sealed, &()).unwrap();
+        assert_eq!(g, f);
+        assert!(!o.unwrap().check_sig(&f, 5, &key.public()));
+        // Other frames stay strict.
+        let mut ident = Frame {
+            from: key.node_id(),
+            to: EVERYONE,
+            body: Body::Ident {
+                public: key.public(),
+                session: 5,
+            },
+        }
+        .encode();
+        ident.push(1);
+        assert_eq!(Frame::decode(&ident), None);
     }
 
     #[test]
