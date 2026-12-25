@@ -417,6 +417,22 @@ pub fn is_ours(text: &str) -> bool {
     node_lines(text).is_some_and(|(l, sum)| checksum(&text[l]) == sum)
 }
 
+/// Whether the operator's own lines, outside the node's, set a push-to-talk.
+#[must_use]
+pub fn has_own_ptt(text: &str) -> bool {
+    let ptt = |t: &str| {
+        t.lines().any(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case("PTT"))
+        })
+    };
+    match node_lines(text) {
+        Some((ours, _)) => ptt(&text[..ours.start]) || ptt(&text[ours.end..]),
+        None => ptt(text),
+    }
+}
+
 /// Where the node's lines are, and the checksum they were written with.
 fn node_lines(text: &str) -> Option<(std::ops::Range<usize>, &str)> {
     let begin = text.find(BEGIN)?;

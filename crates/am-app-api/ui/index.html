@@ -46,6 +46,10 @@
   #unsaved { background: #d977061f; border-bottom: 1px solid #d97706; padding: .45rem 1rem; display: flex; gap: .8rem; align-items: center; }
   #applybar { position: sticky; bottom: 0; background: Canvas; border-top: 2px solid var(--accent); padding: .6rem 1rem; display: flex; gap: .6rem; align-items: center; }
   #applybar span { flex: 1; font-weight: 600; }
+  dialog { max-width: 30rem; border: 2px solid var(--accent); border-radius: .5rem; padding: 1rem 1.2rem; }
+  dialog::backdrop { background: rgb(0 0 0 / .5); }
+  dialog h3 { margin-top: 0; }
+  dialog .toolbar { justify-content: flex-end; }
   /* The id rules above set display, which would beat the plain .hidden class. */
   #unsaved.hidden, #applybar.hidden { display: none; }
   tr.removed td { text-decoration: line-through; opacity: .6; }

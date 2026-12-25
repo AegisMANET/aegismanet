@@ -360,6 +360,10 @@ Except on Windows, the node reaches Direwolf in a way that other computers canno
 Direwolf that you start yourself, or any on Windows, accepts connections from the whole
 network on its KISS port: block that port in the computer's firewall.
 
+When **Apply** or **Apply and Save** would take a radio from silent to transmitting, the page
+asks first. Check the radio's settings and antenna, then press **READY**, or **CANCEL** to go
+back without changing anything.
+
 What the program prints is in the **Event log**, kept in memory only. That includes the
 packets it hears from other stations.
 

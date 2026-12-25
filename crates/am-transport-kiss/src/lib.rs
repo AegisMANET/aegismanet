@@ -51,4 +51,5 @@ pub fn register(r: &mut Registry) {
     );
     r.add_detector(Arc::new(detect::detect));
     r.set_tnc_programs(Arc::new(tnc::programs));
+    r.set_radio_check("kiss", Arc::new(driver::radio_link));
 }

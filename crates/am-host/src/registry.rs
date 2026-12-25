@@ -87,6 +87,23 @@ pub struct TncProgram {
 /// Lists the software TNCs for a state directory and driver instance name.
 pub type TncPrograms = Arc<dyn Fn(&std::path::Path, &str) -> Vec<TncProgram> + Send + Sync>;
 
+/// A radio that a driver configuration can put on the air.
+#[derive(Debug, Clone)]
+pub struct RadioLink {
+    /// The id its link gets.
+    pub link: String,
+    /// What the link will report.
+    pub caps: crate::caps::LinkCapabilities,
+}
+
+/// Works out, without starting anything, the radio that a driver configuration with this
+/// sound input could transmit with. `None`: it cannot transmit, or is not valid.
+pub type RadioCheck = Arc<
+    dyn Fn(&std::path::Path, &DriverConfig, Option<&crate::audio::AudioConfig>) -> Option<RadioLink>
+        + Send
+        + Sync,
+>;
+
 /// Looks for attachable devices. Runs on a blocking thread and should finish within
 /// about a second.
 pub type Detector = Arc<dyn Fn() -> Vec<DetectedDevice> + Send + Sync>;
@@ -101,6 +118,7 @@ pub struct Registry {
     stores: BTreeMap<&'static str, StoreFactory>,
     sound: Option<Arc<dyn SoundInputs>>,
     tnc: Option<TncPrograms>,
+    radios: BTreeMap<&'static str, RadioCheck>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -200,6 +218,23 @@ impl Registry {
     #[must_use]
     pub fn sound_inputs(&self) -> Option<Arc<dyn SoundInputs>> {
         self.sound.clone()
+    }
+
+    /// Register how to tell whether a driver of this kind can put a radio on the air.
+    pub fn set_radio_check(&mut self, kind: &'static str, f: RadioCheck) {
+        self.radios.insert(kind, f);
+    }
+
+    /// The radio that this driver would transmit with if it were running, for driver
+    /// kinds that control a radio.
+    #[must_use]
+    pub fn radio_link(
+        &self,
+        state_dir: &std::path::Path,
+        driver: &DriverConfig,
+        sound: Option<&crate::audio::AudioConfig>,
+    ) -> Option<RadioLink> {
+        self.radios.get(driver.kind.as_str())?(state_dir, driver, sound)
     }
 
     /// Register the software TNCs a driver can run.

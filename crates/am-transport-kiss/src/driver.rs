@@ -1,16 +1,19 @@
 //! The `kiss` driver.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
 use am_host::audio::AudioConfig;
 use am_host::caps::{
     Attestation, CarrierClass, Certification, Direction, InterfaceKind, LinkCapabilities, Tuning,
 };
+use am_host::config::DriverConfig;
 use am_host::driver::{
     parse_config, Driver, DriverContext, DriverState, FrameMeta, LinkControl, TxOutcome,
 };
 use am_host::frequencies::{RadioSegments, RadioType};
+use am_host::registry::RadioLink;
 use am_host::HostError;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -19,7 +22,7 @@ use tokio::sync::mpsc;
 use crate::ax25::{self, Address};
 use crate::kiss;
 use crate::program::{self, Program};
-use crate::tnc::{self, Software, TncConfig};
+use crate::tnc::{self, Software, TncConfig, TncType};
 
 /// How the host reaches the TNC.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -129,6 +132,41 @@ pub struct KissConfig {
     pub rig: Option<crate::rig::RigConfig>,
 }
 
+/// The local name of the driver's one link.
+const LINK: &str = "radio";
+
+/// The radio that a configuration can put on the air (see
+/// [`am_host::registry::RadioCheck`]). Not the node's own Direwolf without a sound card,
+/// which cannot run, or without push-to-talk, which only listens. A startup command or
+/// settings file of the operator's own is taken to transmit, since the node cannot tell.
+#[must_use]
+pub fn radio_link(
+    state_dir: &Path,
+    d: &DriverConfig,
+    sound: Option<&AudioConfig>,
+) -> Option<RadioLink> {
+    let driver = KissDriver::parse(&d.config).ok()?;
+    if let Some(t) = &driver.cfg.tnc {
+        if t.kind == TncType::Direwolf {
+            let settings = Software::Direwolf.settings(&tnc::folder(state_dir, &d.name));
+            let command = t.command.as_deref().map(tnc::split).transpose().ok()?;
+            let named = command.is_none_or(|c| c.iter().any(|a| Path::new(a) == settings));
+            let text = std::fs::read_to_string(&settings).ok();
+            let edited = text.as_deref().is_some_and(|t| !tnc::is_ours(t));
+            if named && !edited {
+                sound?;
+                if t.ptt.is_none() && !text.as_deref().is_some_and(tnc::has_own_ptt) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(RadioLink {
+        link: format!("{}/{LINK}", d.name),
+        caps: driver.caps(),
+    })
+}
+
 /// The `kiss` driver.
 #[derive(Debug)]
 pub struct KissDriver {
@@ -141,6 +179,10 @@ impl KissDriver {
     /// # Errors
     /// Bad configuration.
     pub fn from_config(t: &toml::Table) -> Result<Box<dyn Driver>, HostError> {
+        Ok(Box::new(Self::parse(t)?))
+    }
+
+    fn parse(t: &toml::Table) -> Result<Self, HostError> {
         let mut cfg: KissConfig = parse_config(t)?;
         if cfg.rig.is_some() && cfg.frequency_hz.is_none() {
             return Err(HostError::Config(
@@ -186,7 +228,7 @@ impl KissDriver {
             let ssid = Address::parse(c).map(|a| a.ssid);
             cfg.ssid = cfg.ssid.or(ssid);
         }
-        Ok(Box::new(Self { cfg }))
+        Ok(Self { cfg })
     }
 
     /// Working slots the rig configuration offers.
@@ -714,7 +756,7 @@ impl KissDriver {
         let keyup = Duration::from_millis(self.cfg.keyup_ms.unwrap_or(DEFAULT_KEYUP_MS));
         // Every frame taken is reported as sent or dropped, so the router's counters and
         // the radio log show what went on air (issue 71).
-        let id = ctx.sink.up_confirming("radio", caps, tx, control).await;
+        let id = ctx.sink.up_confirming(LINK, caps, tx, control).await;
         // Where the radio is: the calling channel, or the slot it was retuned to.
         let mut on_hz = self.cfg.frequency_hz;
         let mut dec = kiss::Decoder::new(mtu + 32);

@@ -900,6 +900,19 @@ pub async fn set_component(
     ok()
 }
 
+/// Which radios these changes would take from silent to transmitting (admin). Nothing is
+/// applied: the web page asks this before it applies them.
+pub async fn transmit_check(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<am_host::proposal::Proposal>,
+) -> R {
+    admin(&st, &h)?;
+    Ok(Json(
+        json!({ "starting": st.node.would_start_transmitting(b)? }),
+    ))
+}
+
 pub async fn drivers(State(st): State<AppState>, h: HeaderMap) -> R {
     principal(&st, &h)?;
     let kinds: Vec<_> = st
