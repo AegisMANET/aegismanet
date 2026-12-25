@@ -34,7 +34,7 @@ key() { docker exec "$name" am-node peer-info | grep '^node key'; }
 docker run --rm "$image" --version
 docker run --rm "${flags[@]}" "$image" init "Smoke test"
 start
-password="$(docker exec "$name" am-node token | sed -n 's/^password\t//p')"
+password="$(docker exec "$name" am-node token | sed -n 's/^password  *//p')"
 [ -n "$password" ] || fail "no admin sign-in"
 api="http://$(docker port "$name" 8470/tcp)/api/v1"
 token="$(jq -n --arg p "$password" '{name: "admin", password: $p}' \
