@@ -1676,7 +1676,7 @@ const views = {
       about.textContent = (p.id === f.active ? "In use now. " : "Not in use now. ") + p.description;
       regionNote.className = region ? "muted" : "warn";
       regionNote.textContent = region
-        ? "The region decides which Aegis rows start switched on, and which of them unattended operation may use, in every mode profile. Your own ranges and the rows you switched yourself stay as they are. Countries differ, so check the rows against your national rules."
+        ? "The region decides which Aegis rows start switched on, and which of them unattended operation may use, in every mode profile. Your own ranges and the rows you switched yourself stay as they are. Regional laws and regulations change. As a radio operator, whether operating licensed or on unlicensed frequencies, you are solely responsible for operating your radio stations within the law and with respect for other radio users. The band and channel plans below may be useful as a starting point, but it is up to you to verify that you are operating legally."
         : "Choose the region this node operates in. Until then, 2.4 GHz is the only licence-free Aegis row that starts switched on.";
       from.replaceChildren(...f.profiles.filter((x) => x.id !== p.id).map((x) => { const o = el("option", { value: x.id }, x.title); if (x.id === kept) o.selected = true; return o; }));
       // A redraw replaces the control that caused it: put the focus back on its successor.
