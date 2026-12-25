@@ -21,7 +21,10 @@ blake3 = { version = "1.8", default-features = false }
 
 # Stopping a software TNC cleanly, and opening its pseudo terminal.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "process", "std"] }
+rustix = { version = "1", features = ["fs", "process", "std", "termios"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["pty"] }
 
 [features]
 default = ["serial"]

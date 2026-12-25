@@ -15,7 +15,7 @@ use am_host::{Node, Registry};
 /// interrupted. With `--port`, serves TCP instead. With `--fail`, gives up like Direwolf
 /// does without its sound card.
 const FAKE: &str = r#"#!/usr/bin/env python3
-import os, pty, signal, socket, sys, time, tty
+import os, pty, signal, socket, sys, time
 def say(s): print(s, flush=True)
 def stop(*_):
     say("QRT"); open("stopped", "a").write("x"); sys.exit(0)
@@ -32,7 +32,8 @@ if "--port" in sys.argv:
         c.sendall(d)
     while True: time.sleep(0.01)
 else:
-    m, t = pty.openpty(); tty.setraw(t)
+    # The terminal starts in line mode with echo, as Direwolf's does on macOS.
+    m, t = pty.openpty()
     say("Virtual KISS TNC is available on " + os.ttyname(t))
     while True:
         d = os.read(m, 4096); say("\x1b[0;32mheard %d bytes" % len(d)); os.write(m, d)
