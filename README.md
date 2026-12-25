@@ -27,6 +27,9 @@ license. The [quick start](docs/quick-start.md) uses the
 Windows and Linux, or the Docker image. If a step doesn't work for you, please
 [tell us](https://github.com/AegisMANET/aegismanet/issues/new).
 
+To connect a radio, see [tested radios and TNCs](docs/radios/index.md): how to attach
+each one, and the settings it needs.
+
 To change the code, see [building from source](docs/building.md).
 
 ## Status

@@ -330,12 +330,9 @@ the node in a terminal.
 
 ## 5. Add a radio
 
-> **To be written.** This guide doesn't yet name a radio that is known to work, or give a
-> tested setup or range. Don't read the driver names in the program as a list of tested
-> hardware.
->
-> <!-- TODO(maintainers): radio model, how it connects, driver configuration, frequency
-> and mode, the distance reached and the date. -->
+[Tested radios and TNCs](radios/index.md) lists the hardware that has been used on the air,
+with the settings for each and what is still untested. Don't read the driver names in the
+program as a list of tested hardware.
 
 Drivers for attached radios exist and are off by default. Before you connect a
 transmitter, read [Radio licensing](design/radio-licensing.md). You are responsible for
@@ -394,7 +391,7 @@ that are far apart. See the
 | Steps 2 and 3 with Docker | Run on the same computer, with a locally made image that holds the same program, sending through the REST API |
 | Step 4 | Run between two virtual computers on Linux with a program built from source, over IPv4 only. Not yet run for this guide on two real computers, over Wi-Fi or over IPv6 |
 | Installing on a Mac or on Windows | Written from the installers' own scripts. Not yet tried for this guide |
-| Any radio (step 5) | **Not covered yet** |
+| A radio (step 5) | Sending short packets only. See [what has been tested](radios/index.md#what-has-been-tested) |
 
 If you try something that this table doesn't list, please
 [tell us how it went](#tell-us-how-it-went).
