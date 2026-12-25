@@ -2147,15 +2147,16 @@ const views = {
 const MENU = [
   { id: "me", label: "My identity", pages: [["me", "My identity"]], when: () => !!me.person },
   { id: "messages", label: "Messages", pages: [["messages", "Inbox and send"], ["directory", "Find people"]] },
-  { id: "network", label: "Network", pages: [["status", "Overview"], ["gateways", "Gateways"], ["router", "Router"], ["radio", "Radio log", () => hasRadio], ["links", "Links"]] },
-  { id: "setup", label: "Radio", pages: [["policy", "Radio Policy"], ["frequencies", "Frequencies"], ["drivers", "Drivers"], ["events", "Event log", () => me.admin]],
+  { id: "setup", label: "Communications", pages: [["drivers", "Drivers"], ["policy", "Radio Policy"], ["frequencies", "Frequencies"]],
     // In emergency mode the screen is kept to what most people need.
     when: () => !emergency || me.admin },
+  { id: "network", label: "Network", pages: [["status", "Overview"], ["gateways", "Gateways"], ["router", "Router"], ["radio", "Radio log", () => hasRadio], ["links", "Links"]] },
   { id: "people", label: "People", pages: [["users", "People"]], when: () => me.admin },
+  { id: "events", label: "Event log", pages: [["events", "Event log"]], when: () => me.admin },
 ];
 // The sections and pages this person sees now, in order: messages first in an emergency.
 function menu() {
-  const order = emergency ? ["messages", "me", "network", "setup", "people"] : ["me", "messages", "network", "setup", "people"];
+  const order = emergency ? ["messages", "me", "setup", "network", "people", "events"] : ["me", "messages", "setup", "network", "people", "events"];
   return order.map((id) => MENU.find((g) => g.id === id))
     .filter((g) => !g.when || g.when())
     .map((g) => ({ ...g, pages: g.pages.filter(([, , ok]) => !ok || ok()) }))

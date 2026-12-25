@@ -111,18 +111,18 @@ On the node's web page, <http://127.0.0.1:8470/>:
    need one, such as `EA/W1ABC`. If you have several radios on the air under one callsign,
    also choose an **SSID on this node**, a different one for each. For example, use 1 on one
    node and 2 on the other. With a single radio, leave it at **None**.
-2. **Radio**, **Radio Policy:** under **Amateur mode**, tick the declaration and press
-   **Turn amateur mode on**. If the orange bar at the top says that changes are not saved,
-   press **Save to file**.
-3. **Radio**, **Drivers:** a new node lists the driver `tnc`, switched off. Tick
+2. **Communications**, **Radio Policy:** under **Amateur mode**, tick the declaration and
+   press **Turn amateur mode on**. If the orange bar at the top says that changes are not
+   saved, press **Save to file**.
+3. **Communications**, **Drivers:** a new node lists the driver `tnc`, switched off. Tick
    **Enabled** and press **Apply and Save**. The state changes to `running`.
 
    If there is no `tnc`, go to **Add a driver** on the same page. Press **Find what is
    plugged in** and then **Use** beside **KISS over TCP (Direwolf's default port)**, and
    **Apply and Save**. Don't use an entry called **USB serial adapter (Silicon Labs)**:
    that is the Digirig's transmit switch, not a TNC.
-4. **Radio**, **Frequencies:** for `tnc`, set **Radio type** to **VHF/UHF**, choose the
-   channel your radio is tuned to, and press **Apply and Save**. For 2 m that is
+4. **Communications**, **Frequencies:** for `tnc`, set **Radio type** to **VHF/UHF**, choose
+   the channel your radio is tuned to, and press **Apply and Save**. For 2 m that is
    144.9375 MHz, **AFSK mesh**.
 
 On **Drivers**, leave the **TNC type** of `tnc` at **Manual**: that is a TNC you start
@@ -156,10 +156,10 @@ restarts.
 Do this each time you turn the radio on, with its squelch open. The hiss of an empty
 channel is enough.
 
-On **Radio**, **Frequencies**, choose **USB Audio Device** as the **Sound input** of `tnc`.
-Turn the radio's volume slowly until the marker is in the green range, 30 to 70. macOS may
-ask for the microphone once more, for the node. This bar is new and has not been compared
-with a real radio yet.
+On **Communications**, **Frequencies**, choose **USB Audio Device** as the **Sound input**
+of `tnc`. Turn the radio's volume slowly until the marker is in the green range, 30 to 70.
+macOS may ask for the microphone once more, for the node. This bar is new and has not been
+compared with a real radio yet.
 
 Direwolf shows the same number. Stop it with Ctrl-C, then start it with:
 
@@ -224,8 +224,9 @@ On macOS and Linux, Direwolf opens no network port this way, so step 3 isn't nee
    need a `direwolf.conf`.
 2. If Direwolf is already running in a terminal, stop it with Ctrl-C.
 3. Do parts 1 and 2 of [step 5](#5-configure-am-node), for your callsign and amateur mode.
-4. On **Radio**, **Drivers**, under **Radios and their TNCs**, set the following for `tnc`.
-   If there is no `tnc`, press **Add a radio with a TNC** further down and then **Apply**.
+4. On **Communications**, **Drivers**, under **Radios and their TNCs**, set the following
+   for `tnc`. If there is no `tnc`, press **Add a radio with a TNC** further down and then
+   **Apply**.
    - **TNC type:** **Direwolf**.
    - **Sound card:** **USB Audio Device**. The receive volume uses the same choice.
    - **Push-to-talk:** the entry that starts with **Likely a Digirig**. If several start
@@ -233,7 +234,7 @@ On macOS and Linux, Direwolf opens no network port this way, so step 3 isn't nee
      one that is gone. To try receiving first, without any chance of transmitting, choose
      **None**. VOX must be off on the radio.
 5. Tick **Enabled** for `tnc` and press **Apply and Save**. Allow the microphone if macOS
-   asks. What Direwolf prints is in **Radio**, **Event log**.
+   asks. What Direwolf prints is in the **Event log**.
 6. Go on with part 4 of step 5, then [step 6](#6-set-the-receive-volume).
 
 The node writes the settings file and shows where it is on the same page. You can add your

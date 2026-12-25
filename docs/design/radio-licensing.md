@@ -45,8 +45,8 @@ A changed profile can also be wrong, so have someone who knows the local rules c
 
 ## Amateur mode
 
-Amateur mode is off until the operator turns it on, under **Radio**, **Radio
-Policy**, and accepts this declaration:
+Amateur mode is off until the operator turns it on, under **Communications**,
+**Radio Policy**, and accepts this declaration:
 
 > I hold a valid amateur radio licence for this callsign. I will operate this station only
 > within the privileges of that licence and the rules of the country where it transmits,
@@ -120,8 +120,8 @@ identification, greetings, and directory and gateway records.
 ## Frequency tables
 
 Each mode profile has a table of the ranges that attached radios may use, on the
-**Frequencies** page under **Radio**. It covers amateur and license-free radios; Wi-Fi and
-Bluetooth manage their own channels.
+**Frequencies** page under **Communications**. It covers amateur and license-free radios;
+Wi-Fi and Bluetooth manage their own channels.
 
 - **Aegis rows** come from the project's frequency plan, in
   [`crates/am-host/frequency-plan.toml`](../../crates/am-host/frequency-plan.toml). You can

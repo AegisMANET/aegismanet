@@ -287,7 +287,7 @@ To start the node whenever you log in, turn on **AegisMANET Node** in **Settings
 Then, on each computer:
 
 1. Open <http://127.0.0.1:8470/> on that computer and sign in as `admin`.
-2. Open **Radio**, then **Drivers**. All drivers are off at first.
+2. Open **Communications**, then **Drivers**. All drivers are off at first.
 3. Tick **Enabled** for `lan` and press **Apply and Save**. The state changes to
    `running`, and the detail ends in `discovering`.
 
@@ -322,7 +322,7 @@ The web page has no encryption (TLS) yet, so leave it on `127.0.0.1`.
 - **The network keeps its devices apart.** Hotel, office and guest Wi-Fi often do. Try a
   home router or a phone hotspot.
 - **They are on different networks,** or connected by a VPN. Discovery doesn't cross
-  routers. Under **Radio**, **Drivers**, add the other computer by IP address under
+  routers. Under **Communications**, **Drivers**, add the other computer by IP address under
   **Peers by address**.
 
 For more detail in the log, set the environment variable `RUST_LOG` to `debug` and start
@@ -341,7 +341,7 @@ operating legally where you are.
 ### Let the node start the TNC program
 
 A radio on a sound card needs a program that turns messages into sound and back, called a
-software TNC. On **Radio**, **Drivers**, each radio has a **TNC type**:
+software TNC. On **Communications**, **Drivers**, each radio has a **TNC type**:
 
 | Type | What it is |
 | --- | --- |
@@ -370,9 +370,9 @@ packets it hears from other stations.
 ### Set the receive volume
 
 A radio connected through a sound interface needs its volume set by hand each time it is
-turned on. On **Radio**, **Frequencies**, choose the **Sound input** the radio is connected
-to, then turn the radio's volume until the marker is in the green range. With the squelch
-open, the hiss of an empty channel is enough to set it by. The numbers are those of
+turned on. On **Communications**, **Frequencies**, choose the **Sound input** the radio is
+connected to, then turn the radio's volume until the marker is in the green range. With the
+squelch open, the hiss of an empty channel is enough to set it by. The numbers are those of
 Direwolf's `audio level`, and 30 to 70 is the range to aim for. The node only measures the
 volume: it does not keep or send the sound.
 
