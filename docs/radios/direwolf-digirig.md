@@ -104,7 +104,9 @@ sound devices. The microphone indicator stays on while Direwolf runs.
 On the node's web page, <http://127.0.0.1:8470/>:
 
 1. **My identity:** enter your callsign and press **Save**. Include a country prefix if you
-   need one, such as `EA/W1ABC`.
+   need one, such as `EA/W1ABC`. If you have several radios on the air under one callsign,
+   also choose an **SSID on this node**, a different one for each. For example, use 1 on one
+   node and 2 on the other. With a single radio, leave it at **None**.
 2. **Radio**, **Radio Policy:** under **Amateur mode**, tick the declaration and press
    **Turn amateur mode on**. If the orange bar at the top says that changes are not saved,
    press **Save to file**.
@@ -133,13 +135,13 @@ radio_type = "vhf-uhf"
 frequency_hz = 144937500
 signal_hz = [-6000, 6000]
 bitrate_bps = 1200
-# ssid = 1
+# ssid = 1        # only if you chose one
 ```
 
-- Don't give the driver a `callsign`. It uses the one from amateur mode.
-- **Several stations under one callsign** each need their own `ssid`, from 0 to 15. For
-  example, use 1 on one node and 2 on the other. Add it on the **Drivers** page with
-  **Edit**, inside `config`, as `"ssid": 1`.
+Don't give the driver a `callsign`. It uses the one from amateur mode. `ssid` is the SSID
+from My identity. If the node had no `tnc` in step 1, the SSID can be chosen there now.
+After changing it, press **Save to file** in the orange bar, or it is lost when the node
+restarts.
 
 ## 6. Set the receive volume
 
