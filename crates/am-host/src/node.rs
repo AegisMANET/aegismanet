@@ -895,11 +895,13 @@ impl Node {
                 node_admin: true,
             });
         }
+        let kept_ids: std::collections::BTreeSet<&str> =
+            kept.iter().map(|k| k.identity_id.as_str()).collect();
         let mut seen = std::collections::BTreeSet::new();
         for e in self.inner.directory.entries() {
             seen.insert(e.identity_id.clone());
             out.push(PersonView {
-                kept: kept.iter().any(|k| k.identity_id == e.identity_id),
+                kept: kept_ids.contains(e.identity_id.as_str()),
                 admin: self.inner.admins.contains(&e.identity_id),
                 identity_id: e.identity_id,
                 address: e.address,

@@ -870,7 +870,7 @@ function download(name, b64) {
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
 // Add a person at the desk, for someone without a phone; the result is handed to them.
-function addPersonForm(after) {
+function addPersonForm() {
   const full = el("input", { placeholder: "full name", size: 28, "aria-label": "Person's full name" });
   const handle = el("input", { placeholder: "name part", size: 20, "aria-label": "Handle name part" });
   let edited = false;
@@ -900,7 +900,6 @@ function addPersonForm(after) {
       el("p", {}, el("strong", {}, "Recovery code: "), el("code", {}, r.recovery_code)),
       el("p", { class: "warn" }, "The recovery code alone recovers this identity" + (r.card_factor ? ", and the archive cannot be opened without it" : "") + ". Have the person write it down and keep it apart from the archive. It is shown only now, and this node does not keep it or the password." + (kept ?" This node keeps the locked archive, so they can sign in here with their name and password." : "")),
       el("button", { class: "act", on: { click: () => out.replaceChildren() } }, "Done")));
-    after();
   } } }, "Create person");
   return el("fieldset", {}, el("legend", {}, "Add person"),
     el("p", { class: "muted" }, "Create a mesh identity for someone without a phone. They get an address (name part plus six random digits), an archive file to carry, and a recovery code. They sign in here with their name and password, and anywhere else with the file and password."),
@@ -1001,41 +1000,111 @@ function downloadForm() {
 
 // Everyone this node knows: its admin, and people who signed in or were created here.
 // Admins list or unlist them, rename them, give or take admin rights, or forget them.
-async function peopleTable(box) {
-  const [es] = await Promise.all([api("GET", "/people"), loadNames()]);
-  const put = async (e, body, msg) => { await api("PUT", "/directory/entries/" + e.identity_id, body); showOk(msg); peopleTable(box); };
-  const rows = es.map((e) => {
-    const lb = el("input", { type: "checkbox", "aria-label": "Listed: " + e.address }); lb.checked = e.listed;
-    if (e.node_admin) { lb.disabled = true; lb.title = "The node's own admin is never listed."; }
-    lb.addEventListener("change", () => put(e, { listed: lb.checked }, (lb.checked ? "Listed " : "Unlisted ") + e.address).catch(() => peopleTable(box)));
-    const adm = el("input", { type: "checkbox", "aria-label": "Admin: " + e.address }); adm.checked = e.admin;
-    if (e.node_admin || (me.person && me.person.identity_id === e.identity_id)) { adm.disabled = true; adm.title = e.node_admin ? "The node's own admin." : "You cannot remove your own admin rights."; }
-    adm.addEventListener("change", async () => {
-      try { await api("PUT", "/people/" + e.identity_id, { admin: adm.checked }); }
-      catch { peopleTable(box); return; }
-      showOk((adm.checked ? "Admin rights given to " : "Admin rights taken from ") + e.address); peopleTable(box);
-    });
-    const name = el("span");
-    const view = () => name.replaceChildren(e.full_name || el("span", { class: "muted" }, "none"), " ", el("button", { class: "act", on: { click: edit } }, "Edit"));
-    const edit = () => {
-      const f = el("input", { value: e.full_name || "", size: 22, "aria-label": "Full name for " + e.address });
-      const save = () => put(e, { full_name: f.value }, "Saved");
-      f.addEventListener("keydown", (k) => { if (k.key === "Enter") save(); if (k.key === "Escape") view(); });
-      name.replaceChildren(f, " ", el("button", { class: "act", on: { click: save } }, "Save"), " ", el("button", { class: "act", on: { click: view } }, "Cancel"));
-      f.focus();
-    };
-    if (e.node_admin) name.replaceChildren(el("span", { class: "muted" }, "this node's admin")); else view();
-    const where = e.node_admin ? "" : e.via ? el("span", {}, nodeRef(e.via, "node "), " (over the mesh)") : "here";
-    return [addressLine(e.address), name, lb, adm, e.kept ? "yes" : "", where, e.seen_min ? new Date(e.seen_min * 60000).toLocaleDateString() : "",
-      e.node_admin ? "" : el("button", { class: "act", on: { click: async () => {
-        if (!confirm("Forget " + e.address + " at this node? Their directory entry, kept archive and admin rights here go, and they are signed out. They can sign in again with their archive file.")) return;
-        try { await api("DELETE", "/people/" + e.identity_id); } catch { return; }
-        showOk("Forgot " + e.address); peopleTable(box);
-      } } }, "Forget")];
+// A gateway can know thousands, so only one page of rows is drawn, and a change redraws
+// its own row, leaving the search and the page as they were.
+const PEOPLE_PER_PAGE = 25;
+const PEOPLE_SHOW = {
+  all: ["Everyone", () => true],
+  admins: ["Admins", (e) => e.admin],
+  listed: ["Listed", (e) => e.listed],
+  unlisted: ["Not listed", (e) => !e.listed],
+  kept: ["Archive kept here", (e) => e.kept],
+};
+// Lower case and without accents, so that "lopez" finds "López".
+const plain = (t) => t.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+function personRow(e, forgotten) {
+  const row = el("tr");
+  const lb = el("input", { type: "checkbox", "aria-label": "Listed: " + e.address }); lb.checked = e.listed;
+  if (e.node_admin) { lb.disabled = true; lb.title = "The node's own admin is never listed."; }
+  const adm = el("input", { type: "checkbox", "aria-label": "Admin: " + e.address }); adm.checked = e.admin;
+  if (e.node_admin || (me.person && me.person.identity_id === e.identity_id)) { adm.disabled = true; adm.title = e.node_admin ? "The node's own admin." : "You cannot remove your own admin rights."; }
+  // Send a ticked or cleared box; put it back if the node refuses.
+  const toggle = (box, key, path, yes, no) => box.addEventListener("change", async () => {
+    const on = box.checked;
+    box.disabled = true;
+    try { await api("PUT", path + e.identity_id, { [key]: on }); e[key] = on; showOk((on ? yes : no) + e.address); }
+    catch { box.checked = !on; } finally { box.disabled = false; }
   });
+  toggle(lb, "listed", "/directory/entries/", "Listed ", "Unlisted ");
+  toggle(adm, "admin", "/people/", "Admin rights given to ", "Admin rights taken from ");
+  const name = el("div", { class: "name" });
+  const button = (text, click) => el("button", { type: "button", class: "act", "aria-label": text + ": " + e.address, on: { click } }, text);
+  const rename = button("Rename", () => {
+    const f = el("input", { value: e.full_name || "", size: 22, "aria-label": "Full name for " + e.address });
+    const save = async () => {
+      const full_name = f.value.trim();
+      try { await api("PUT", "/directory/entries/" + e.identity_id, { full_name }); } catch { return; }
+      e.full_name = full_name; showOk("Saved"); view(); rename.focus();
+    };
+    const cancel = () => { view(); rename.focus(); };
+    f.addEventListener("keydown", (k) => { if (k.key === "Enter") save(); if (k.key === "Escape") cancel(); });
+    name.replaceChildren(f, " ", el("button", { type: "button", class: "act", on: { click: save } }, "Save"), " ", el("button", { type: "button", class: "act", on: { click: cancel } }, "Cancel"));
+    f.focus();
+  });
+  const view = () => name.replaceChildren(e.node_admin ? "This node's admin" : e.full_name || el("span", { class: "muted" }, "No name given"));
+  view();
+  const forget = button("Forget", async () => {
+    if (!confirm("Forget " + e.address + " at this node? Their directory entry, kept archive and admin rights here go, and they are signed out. They can sign in again with their archive file.")) return;
+    try { await api("DELETE", "/people/" + e.identity_id); } catch { return; }
+    showOk("Forgot " + e.address); forgotten(e);
+  });
+  const where = e.node_admin ? "" : e.via ? el("span", { title: "Signed in at another node; it reached this one over the mesh." }, nodeRef(e.via, "node ")) : "here";
+  row.append(...[[name, el("code", {}, e.address)], lb, adm, e.kept ? "yes" : "", where,
+    e.seen_min ? new Date(e.seen_min * 60000).toLocaleDateString() : "",
+    el("span", { class: "acts" }, button("Copy", () => copyText(e.address)), e.node_admin ? null : [rename, forget])].map((c) => el("td", {}, c)));
+  return row;
+}
+async function peopleTable(box, ctx) {
+  const [es] = await Promise.all([api("GET", "/people"), loadNames()]);
+  if (ctx.stale()) return;
+  let page = 0;
+  const search = el("input", { type: "search", size: 28, placeholder: "search by name or address", "aria-label": "Search people" });
+  const pick = (label, options) => el("select", { "aria-label": label }, options.map(([v, t]) => el("option", { value: v }, t)));
+  const which = pick("Show", Object.entries(PEOPLE_SHOW).map(([k, [t]]) => [k, t]));
+  const order = pick("Sort by", [["seen", "Last seen"], ["name", "Name"]]);
+  const body = el("tbody"), count = el("span", { class: "muted", role: "status" }), at = el("span");
+  const step = (text, by) => el("button", { type: "button", class: "act", on: { click: () => { page += by; draw(); box.scrollIntoView({ block: "start" }); } } }, text);
+  const prev = step("Previous", -1), next = step("Next", 1);
+  const pager = el("div", { class: "toolbar" }, prev, at, next);
+  const sortName = (e) => plain(e.full_name || e.address);
+  // The words of the search may be in any order ("smith jane").
+  const found = () => {
+    const words = plain(search.value).split(/\s+/).filter(Boolean);
+    const some = es.filter((e) => {
+      if (!PEOPLE_SHOW[which.value][1](e)) return false;
+      const text = words.length ? plain((e.full_name || "") + " " + e.address) : "";
+      return words.every((w) => text.includes(w));
+    });
+    if (order.value === "seen") return some; // As the node sends them.
+    const keyed = some.map((e) => [sortName(e), e]);
+    keyed.sort(([a, x], [b, y]) => !!y.node_admin - !!x.node_admin || (a < b ? -1 : a > b ? 1 : 0));
+    return keyed.map(([, e]) => e);
+  };
+  function draw() {
+    const all = found(), pages = Math.max(1, Math.ceil(all.length / PEOPLE_PER_PAGE));
+    page = Math.min(Math.max(page, 0), pages - 1);
+    const from = page * PEOPLE_PER_PAGE;
+    const shown = all.slice(from, from + PEOPLE_PER_PAGE);
+    body.replaceChildren(...(shown.length ? shown.map((e) => personRow(e, (x) => { es.splice(es.indexOf(x), 1); draw(); }))
+      : [el("tr", {}, el("td", { colspan: 7, class: "muted" }, "Nobody matches."))]));
+    count.textContent = (all.length === es.length ? "" : all.length.toLocaleString() + " of ") + es.length.toLocaleString() + (es.length === 1 ? " person" : " people");
+    at.textContent = "Page " + (page + 1) + " of " + pages.toLocaleString();
+    prev.disabled = page === 0; next.disabled = page === pages - 1;
+    pager.classList.toggle("hidden", pages < 2);
+  }
+  const again = () => { page = 0; draw(); };
+  search.addEventListener("input", again); which.addEventListener("change", again); order.addEventListener("change", again);
+  draw();
   box.replaceChildren(el("h3", {}, "People"),
-    el("p", { class: "muted" }, "Everyone who signed in here or was created here in the last 30 days, and on a gateway also those who signed in at nodes off the backbone, whose sign-in reached it over the mesh by whatever links joined them (LAN, Wi-Fi, radio or other nodes). Listing is the person's choice; as an administrator you can change it for them, for example when they cannot come back. On a node that is not a gateway your listing changes stay on this node. Admin rights hold on this node only. Responder rights come from a credential the person carries, not from here."),
-    table(["Address", "Full name", "Listed", "Admin", "Archive kept", "Signed in at", "Last seen", ""], rows));
+    el("p", {}, el("span", { class: "muted" }, "Everyone who signed in here or was created here in the last 30 days. "),
+      helpTip("More about this list",
+        "On a gateway the list also has people who signed in at nodes off the backbone, whose sign-in reached it over the mesh by whatever links joined them (LAN, Wi-Fi, radio or other nodes).",
+        "Listed: people can find this person's address by name. It is the person's choice; as an administrator you can change it for them, for example when they cannot come back. On a node that is not a gateway your listing changes stay on this node.",
+        "Admin: rights on this node only. Responder rights come from a credential the person carries, not from here.",
+        "Archive kept: this node keeps their locked archive, so they can sign in here with their name and password.")),
+    el("div", { class: "toolbar" }, search, el("label", {}, "Show ", which), el("label", {}, "Sort by ", order), count),
+    el("table", { class: "people" }, el("thead", {}, el("tr", {}, ["Person", "Listed", "Admin", "Archive kept", "Signed in at", "Last seen", ""].map((h) => el("th", {}, h)))), body),
+    pager);
 }
 
 // This node's name on the Status page; an admin can rename it in place. The new name
@@ -2093,11 +2162,10 @@ const views = {
     await draw();
     every(ctx, 5000, draw);
   },
-  async users(v) {
-    const people = el("div");
-    v.replaceChildren(people, addPersonForm(() => peopleTable(people)),
-      archiveForm("Keep a person's archive", "For someone who already has an identity (an .aegis file from a phone or another node) and wants to sign in here by name. They type their own password; this node checks it opens the file and does not keep it.", "/people/archive", "Keep it here", () => peopleTable(people)));
-    await peopleTable(people);
+  async users(v, ctx) { await peopleTable(v, ctx); },
+  async addperson(v) {
+    v.replaceChildren(addPersonForm(),
+      archiveForm("Keep a person's archive", "For someone who already has an identity (an .aegis file from a phone or another node) and wants to sign in here by name. They type their own password; this node checks it opens the file and does not keep it.", "/people/archive", "Keep it here", () => {}));
   },
   async me(v) {
     const [id, am, drv] = await Promise.all([api("GET", "/persons/me/identity"), api("GET", "/amateur"), api("GET", "/drivers")]);
@@ -2188,7 +2256,7 @@ const MENU = [
   { id: "setup", label: "Communications",
     pages: [["drivers", "Drivers", settingsShown], ["policy", "Radio Policy", settingsShown], ["frequencies", "Frequencies", settingsShown], ["radio", "Radio log", () => hasRadio]] },
   { id: "network", label: "Network", pages: [["status", "Overview"], ["gateways", "Gateways"], ["router", "Router"], ["links", "Links"]] },
-  { id: "people", label: "People", pages: [["users", "People"]], when: () => me.admin },
+  { id: "people", label: "People", pages: [["users", "People"], ["addperson", "Add people"]], when: () => me.admin },
   { id: "events", label: "Event log", pages: [["events", "Event log"]], when: () => me.admin },
 ];
 // The sections and pages this person sees now, in order: messages first in an emergency.
