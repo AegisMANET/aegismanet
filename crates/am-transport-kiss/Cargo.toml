@@ -10,12 +10,18 @@ repository.workspace = true
 [dependencies]
 am-host = { workspace = true }
 am-rig = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["process"] }
 tokio-serial = { workspace = true, optional = true }
 serde = { workspace = true, features = ["std"] }
 toml = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+tokio-util = { workspace = true }
+blake3 = { version = "1.8", default-features = false }
+
+# Stopping a software TNC cleanly, and opening its pseudo terminal.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process", "std"] }
 
 [features]
 default = ["serial"]

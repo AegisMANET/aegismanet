@@ -97,8 +97,8 @@ pub fn classify(port: &PortInfo) -> Option<DetectedDevice> {
                     "AIOC (all-in-one cable)".into(),
                     Confidence::Likely,
                     Some(
-                        "A sound-card and PTT interface, not a TNC. Run Direwolf on it; am-node \
-                         then finds Direwolf's KISS port on 127.0.0.1:8001."
+                        "A sound card and push-to-talk interface, not a TNC. Give a radio the TNC type \
+                         Direwolf, with this sound card and this port for push-to-talk."
                             .into(),
                     ),
                     false,
@@ -146,6 +146,7 @@ pub fn classify(port: &PortInfo) -> Option<DetectedDevice> {
     Some(DetectedDevice {
         label,
         detail: format!("{path}{ids}"),
+        port: Some(path.clone()),
         confidence,
         note,
         driver: suggest.then(|| serial_driver(path)),
@@ -231,6 +232,7 @@ pub fn detect() -> Vec<DetectedDevice> {
         out.push(DetectedDevice {
             label: "KISS over TCP (Direwolf's default port)".into(),
             detail: DIREWOLF_KISS.into(),
+            port: None,
             confidence: Confidence::Likely,
             note: None,
             driver: Some(tcp_driver(DIREWOLF_KISS)),

@@ -33,6 +33,10 @@ You need an administrator's sign-in on the node, and an amateur radio licence to
 5. In **System Settings**, **Sound**, choose **USB Audio Device** and set its **output**
    volume to about half and its **input** volume to the lowest. These are the tested levels.
 
+The node can also start Direwolf for you, which replaces steps 2 to 4 and part of step 5:
+see [Let the node start Direwolf](#let-the-node-start-direwolf). **That way has not been on
+the air yet.** The steps below, with Direwolf started by hand, are the tested ones.
+
 ## 2. Install and configure Direwolf
 
 With [Homebrew](https://brew.sh/):
@@ -120,6 +124,9 @@ On the node's web page, <http://127.0.0.1:8470/>:
    channel your radio is tuned to, and press **Apply and Save**. For 2 m that is
    144.9375 MHz, **AFSK mesh**.
 
+On **Drivers**, leave the **TNC type** of `tnc` at **Manual**: that is a TNC you start
+yourself.
+
 The node now has this in `am-node.toml`, which you can also write by hand:
 
 ```toml
@@ -191,6 +198,8 @@ Any one of these is enough:
 
 ## After a restart of the computer
 
+These steps are for a Direwolf that you start by hand.
+
 `tnc` stays enabled. If the node is in attended operation, the radio can transmit as soon
 as Direwolf and the node are both running.
 
@@ -201,6 +210,36 @@ as Direwolf and the node are both running.
    start it yourself, the command is `am-node`.
 
 Direwolf prints `Attached to KISS TCP client application` when the node connects.
+
+## Let the node start Direwolf
+
+**Not tested on the air yet, and not tried on a Mac.** It has run on Linux with the real
+Direwolf, but without a sound card or radio.
+
+The node then starts Direwolf, stops it when the node stops, and starts it again if it ends.
+On macOS and Linux, Direwolf opens no network port this way, so step 3 isn't needed.
+
+1. Do [step 1](#1-attach-it), and install Direwolf with `brew install direwolf`. You don't
+   need a `direwolf.conf`.
+2. If Direwolf is already running in a terminal, stop it with Ctrl-C.
+3. Do parts 1 and 2 of [step 5](#5-configure-am-node), for your callsign and amateur mode.
+4. On **Radio**, **Drivers**, under **Radios and their TNCs**, set for `tnc`:
+   - **TNC type:** **Direwolf**.
+   - **Sound card:** **USB Audio Device**. The receive volume uses the same choice.
+   - **Push-to-talk:** the **RTS** line of the Digirig's serial port. To try receiving
+     first, without any chance of transmitting, choose **None**. VOX must be off on
+     the radio.
+5. Tick **Enabled** for `tnc` and press **Apply and Save**. Allow the microphone if macOS
+   asks. What Direwolf prints is in **Radio**, **Event log**.
+6. Go on with part 4 of step 5, then [step 6](#6-set-the-receive-volume).
+
+The node writes the settings file and shows where it is on the same page. You can add your
+own lines to it, or change the **Startup command** to use a file of your own. The
+[quick start](../quick-start.md#let-the-node-start-the-tnc-program) has the details.
+
+After a restart of the computer, the node starts Direwolf as well, so if the node is in
+attended operation the radio can transmit without any further step. To stop it, untick
+**Enabled** and press **Apply and Save**, or switch the radio off.
 
 ## If something is wrong
 

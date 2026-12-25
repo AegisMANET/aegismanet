@@ -127,6 +127,12 @@ enabled = false
 link = { type = "tcp", address = "127.0.0.1:8001" }   # Direwolf; or { type = "serial", path = "/dev/ttyUSB0", baud = 9600 }
 profile = "amateur-tnc"
 # ssid = 1                  # optional, 1 to 15: with several radios on the air under one callsign
+# What the TNC is: "manual" (you start it, or it is on the network), "hardware", or
+# "direwolf" / "graywolf", which the node then starts and stops itself. Normally chosen on
+# the web UI's Drivers page. Direwolf uses link = { type = "pty" }, except on Windows. The
+# sound card is the one under [audio.tnc] below.
+# tnc = { type = "direwolf", ptt = { line = "rts", port = "/dev/ttyUSB0" } }
+# Another startup command, run without a shell: tnc.command = "direwolf -t 0 -p -c /my/direwolf.conf"
 # frequency_hz = 144800000
 # [drivers.config.rig]        # read the radio back before transmitting (rigctld or FLRig)
 # kind = "rigctld"
@@ -137,8 +143,8 @@ profile = "amateur-tnc"
 # allowed_unattended = [{ low_hz = 144900000, high_hz = 144962500 }]
 # slots_hz = [144812500, 144825000]   # working slots; frequency_hz becomes the calling channel
 
-# The sound input a radio is on, by driver name, to show its receive volume. Choose it on
-# the Frequencies page, which fills this in.
+# The sound input a radio is on, by driver name, to show its receive volume and
+# for the software TNC the node starts. Choose it on the Frequencies or the Drivers page.
 # [audio.tnc]
 # input = "alsa:CARD=Device,DEV=0"
 # name = "USB Audio Device"

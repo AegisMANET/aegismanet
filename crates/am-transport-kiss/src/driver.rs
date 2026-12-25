@@ -1,7 +1,9 @@
 //! The `kiss` driver.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
+use am_host::audio::AudioConfig;
 use am_host::caps::{
     Attestation, CarrierClass, Certification, Direction, InterfaceKind, LinkCapabilities, Tuning,
 };
@@ -16,6 +18,8 @@ use tokio::sync::mpsc;
 
 use crate::ax25::{self, Address};
 use crate::kiss;
+use crate::program::{self, Program};
+use crate::tnc::{self, Software, TncConfig};
 
 /// How the host reaches the TNC.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -35,6 +39,9 @@ pub enum LinkConfig {
         #[serde(default = "default_baud")]
         baud: u32,
     },
+    /// The pseudo terminal of the Direwolf this driver starts. Unlike its network port,
+    /// only this computer can reach it. Not on Windows.
+    Pty,
     /// KISS over a BLE serial service (for example a Mobilinkd TNC or a radio's BLE
     /// KISS port). Needs the BLE central backend in `am-host-iface`.
     Ble {
@@ -72,6 +79,9 @@ pub struct KissConfig {
     pub link: LinkConfig,
     /// Radio profile.
     pub profile: RadioProfile,
+    /// What kind of TNC it is, and how to start a software one (see [`crate::tnc`]).
+    #[serde(default)]
+    pub tnc: Option<TncConfig>,
     /// Obsolete: the link always identifies with the operator's callsign from amateur mode
     /// (issue 75). Accepted from earlier configurations, where only its SSID still counts,
     /// if `ssid` is not given.
@@ -140,6 +150,30 @@ impl KissDriver {
         if let (Some(r), Some(hz)) = (&cfg.rig, cfg.frequency_hz) {
             r.check_slots(hz)
                 .map_err(|e| HostError::Config(format!("rig: {e}")))?;
+        }
+        let software = cfg.tnc.as_ref().and_then(|t| t.kind.software());
+        if let Some(c) = cfg.tnc.as_ref().and_then(|t| t.command.as_ref()) {
+            tnc::split(c).map_err(HostError::Config)?;
+        }
+        match (&cfg.link, software) {
+            (LinkConfig::Pty, Some(Software::Direwolf)) if tnc::PTY => {}
+            (LinkConfig::Pty, _) => {
+                return Err(HostError::Config(
+                    "a pty link needs tnc type direwolf, and not Windows".into(),
+                ))
+            }
+            (LinkConfig::Tcp { .. }, _) | (_, None) => {}
+            (_, Some(s)) => {
+                return Err(HostError::Config(format!(
+                    "the link to {} must be tcp{}",
+                    s.title(),
+                    if tnc::PTY && s == Software::Direwolf {
+                        " or pty"
+                    } else {
+                        ""
+                    }
+                )))
+            }
         }
         if cfg.ssid.is_some_and(|s| s > 15) {
             return Err(HostError::Config("ssid must be 0-15".into()));
@@ -265,16 +299,93 @@ async fn open(link: &LinkConfig) -> Result<Box<dyn Stream>, HostError> {
         LinkConfig::Serial { .. } => Err(HostError::Unsupported(
             "built without the `serial` feature".into(),
         )),
+        LinkConfig::Pty => Err(HostError::Unsupported(
+            "the pseudo terminal is known only once Direwolf runs".into(),
+        )),
         LinkConfig::Ble { .. } => Err(HostError::Unsupported(
             "KISS over BLE needs the BLE central backend (not implemented yet)".into(),
         )),
     }
 }
 
+/// [`open`], giving up soon.
+async fn open_soon(link: &LinkConfig) -> Result<Box<dyn Stream>, HostError> {
+    tokio::time::timeout(Duration::from_millis(500), open(link))
+        .await
+        .map_err(|_| HostError::Io(std::io::ErrorKind::TimedOut.into()))?
+}
+
+/// Why a software TNC's session ended.
+enum End {
+    /// The driver must stop.
+    Stop,
+    /// The operator chose another sound card.
+    OtherCard,
+    /// Something went wrong.
+    Failed(String),
+}
+
+/// The sound card a software TNC runs on, and changes to that choice.
+struct Card {
+    all: tokio::sync::watch::Receiver<BTreeMap<String, AudioConfig>>,
+    driver: String,
+    now: Option<AudioConfig>,
+}
+
+impl Card {
+    fn new(ctx: &DriverContext) -> Self {
+        Self {
+            all: ctx.sound.clone(),
+            driver: ctx.sink.instance().to_string(),
+            now: None,
+        }
+    }
+
+    fn current(&mut self) -> Option<AudioConfig> {
+        self.all.borrow_and_update().get(&self.driver).cloned()
+    }
+
+    /// Wait until another card is chosen than the one in `now`.
+    async fn changed(&mut self) {
+        let id = |a: &Option<AudioConfig>| a.as_ref().map(|a| (a.input.clone(), a.name.clone()));
+        while id(&self.current()) == id(&self.now) {
+            if self.all.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
+/// Open a pseudo terminal. Its reads and writes run on the blocking pool, through a file
+/// each: a pending read would hold up the writes of a shared one. The read ends when the
+/// program behind the terminal does.
+#[cfg(unix)]
+async fn open_pty(path: &std::path::Path) -> std::io::Result<Box<dyn Stream>> {
+    // Never let it become the node's controlling terminal.
+    let flags = i32::try_from(rustix::fs::OFlags::NOCTTY.bits()).unwrap_or(0);
+    let rd = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .await?;
+    let wr = tokio::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(flags)
+        .open(path)
+        .await?;
+    Ok(Box::new(tokio::io::join(rd, wr)))
+}
+
+#[cfg(not(unix))]
+async fn open_pty(_: &std::path::Path) -> std::io::Result<Box<dyn Stream>> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 fn describe(link: &LinkConfig) -> String {
     match link {
         LinkConfig::Tcp { address } => format!("tcp {address}"),
         LinkConfig::Serial { path, baud } => format!("serial {path} @ {baud}"),
+        LinkConfig::Pty => "pseudo terminal".into(),
         LinkConfig::Ble { device } => format!("ble {device}"),
     }
 }
@@ -293,6 +404,10 @@ impl Driver for KissDriver {
             }));
         }
         let caps = self.caps();
+        if let Some(what) = self.cfg.tnc.as_ref().and_then(|t| t.kind.software()) {
+            tokio::spawn(async move { self.run_software(what, ctx, caps).await });
+            return Ok(());
+        }
         tokio::spawn(async move {
             let mut backoff = Duration::from_secs(1);
             let name = describe(&self.cfg.link);
@@ -304,20 +419,8 @@ impl Driver for KissDriver {
                 match stream {
                     Ok(s) => {
                         backoff = Duration::from_secs(1);
-                        // Without rig control the configured frequency is only a label
-                        // (issue 76).
-                        let unverified = if self.cfg.rig.is_none()
-                            && self.cfg.profile == RadioProfile::AmateurTnc
-                        {
-                            "; frequency not verified (no rig control)"
-                        } else {
-                            ""
-                        };
                         ctx.sink
-                            .status(
-                                DriverState::Running,
-                                format!("{name}, {:?}{unverified}", self.cfg.profile),
-                            )
+                            .status(DriverState::Running, self.running(&name))
                             .await;
                         self.run(s, &ctx, caps.clone()).await;
                         if ctx.cancel.is_cancelled() {
@@ -359,6 +462,198 @@ async fn sleep_until_opt(t: Option<tokio::time::Instant>) {
 }
 
 impl KissDriver {
+    /// The status detail of a running link.
+    fn running(&self, name: &str) -> String {
+        // Without rig control the configured frequency is only a label (issue 76).
+        let unverified = if self.cfg.rig.is_none() && self.cfg.profile == RadioProfile::AmateurTnc {
+            "; frequency not verified (no rig control)"
+        } else {
+            ""
+        };
+        format!("{name}, {:?}{unverified}", self.cfg.profile)
+    }
+
+    /// Run a software TNC and the link through it, starting both again when the program
+    /// ends or the operator chooses another sound card.
+    async fn run_software(&self, what: Software, ctx: DriverContext, caps: LinkCapabilities) {
+        let folder = tnc::folder(&ctx.state_dir, ctx.sink.instance());
+        let turn = program::turn(&folder);
+        let _turn = tokio::select! {
+            () = ctx.cancel.cancelled() => return,
+            t = turn.lock() => t,
+        };
+        let mut card = Card::new(&ctx);
+        let mut backoff = Duration::from_secs(1);
+        let (mut said, mut noted) = (String::new(), None);
+        loop {
+            card.now = card.current();
+            let started = tokio::time::Instant::now();
+            let end = match self.launch(what, &ctx, &card, &mut noted).await {
+                Ok(mut p) => {
+                    let end = self.session(what, &ctx, &caps, &mut p, &mut card).await;
+                    p.stop().await;
+                    end
+                }
+                Err(e) => End::Failed(e),
+            };
+            match end {
+                End::Stop => return,
+                End::OtherCard => continue,
+                End::Failed(why) => {
+                    if started.elapsed() > Duration::from_secs(60) {
+                        backoff = Duration::from_secs(1);
+                    }
+                    if why != said {
+                        tracing::warn!(driver = ctx.sink.instance(), reason = %why, "software TNC");
+                        said.clone_from(&why);
+                    }
+                    let detail = format!("{why}; trying again in {} s", backoff.as_secs());
+                    ctx.sink.status(DriverState::Failed, detail).await;
+                }
+            }
+            tokio::select! {
+                () = ctx.cancel.cancelled() => return,
+                () = card.changed() => {}
+                () = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+        }
+    }
+
+    /// Start the program.
+    async fn launch(
+        &self,
+        what: Software,
+        ctx: &DriverContext,
+        card: &Card,
+        noted: &mut Option<String>,
+    ) -> Result<Program, String> {
+        let title = what.title();
+        let name = ctx.sink.instance();
+        let call = ctx.operator.borrow().callsign.clone();
+        let call = self.on_air_call(call.as_deref()).ok();
+        let call = call.map(|(address, _)| address.to_string());
+        let launch = program::prepare(
+            what,
+            &self.cfg,
+            &ctx.state_dir,
+            name,
+            card.now.as_ref(),
+            call.as_deref(),
+        )?;
+        if let LinkConfig::Tcp { address } = &self.cfg.link {
+            if open_soon(&self.cfg.link).await.is_ok() {
+                return Err(format!(
+                    "another program already answers at {address}. Stop it, or set the TNC type \
+                     to Manual to use it"
+                ));
+            }
+        }
+        if *noted != launch.note {
+            if let Some(n) = &launch.note {
+                ctx.sink.output(title, n.clone()).await;
+            }
+            noted.clone_from(&launch.note);
+        }
+        let status = ctx
+            .sink
+            .status(DriverState::Starting, format!("starting {title}"));
+        status.await;
+        launch.start(&ctx.sink).await
+    }
+
+    /// Connect to a started program and run the link until something ends it.
+    async fn session(
+        &self,
+        what: Software,
+        ctx: &DriverContext,
+        caps: &LinkCapabilities,
+        p: &mut Program,
+        card: &mut Card,
+    ) -> End {
+        let stream = tokio::select! {
+            () = ctx.cancel.cancelled() => return End::Stop,
+            () = card.changed() => return End::OtherCard,
+            s = self.connect(what, ctx, p) => match s {
+                Ok(s) => s,
+                Err(e) => return End::Failed(e),
+            },
+        };
+        let detail = format!(
+            "{} is running, {}",
+            what.title(),
+            self.running(&describe(&self.cfg.link))
+        );
+        ctx.sink.status(DriverState::Running, detail).await;
+        let mut link = ctx.clone();
+        link.cancel = ctx.cancel.child_token();
+        let run = self.run(stream, &link, caps.clone());
+        tokio::pin!(run);
+        let end = tokio::select! {
+            () = &mut run => None,
+            why = p.ended() => Some(End::Failed(why)),
+            () = card.changed() => Some(End::OtherCard),
+        };
+        if let Some(end) = end {
+            // Let the link report itself down.
+            link.cancel.cancel();
+            run.await;
+            return end;
+        }
+        if ctx.cancel.is_cancelled() {
+            return End::Stop;
+        }
+        // The connection went first. Usually the program is ending, and says why.
+        let why = tokio::time::timeout(Duration::from_secs(2), p.ended()).await;
+        End::Failed(why.unwrap_or_else(|_| format!("{} closed the connection", what.title())))
+    }
+
+    /// Connect to a started program, for as long as that takes: Direwolf may be waiting
+    /// for the operator to allow the microphone, and Graywolf to be set up.
+    async fn connect(
+        &self,
+        what: Software,
+        ctx: &DriverContext,
+        p: &mut Program,
+    ) -> Result<Box<dyn Stream>, String> {
+        let title = what.title();
+        let waiting = match &self.cfg.link {
+            LinkConfig::Pty => format!(
+                "{title} has started and is opening the sound card{}",
+                if cfg!(target_os = "macos") {
+                    ". If it stays like this, allow the microphone for the program that runs \
+                     the node, in System Settings, Privacy & Security"
+                } else {
+                    ""
+                }
+            ),
+            l => format!(
+                "{title} has started; no KISS connection at {} yet",
+                describe(l)
+            ),
+        };
+        ctx.sink.status(DriverState::Starting, waiting).await;
+        let pty = p.pty();
+        let opened = async {
+            if self.cfg.link == LinkConfig::Pty {
+                let path = pty.await;
+                return open_pty(&path)
+                    .await
+                    .map_err(|e| format!("cannot open {title}'s {}: {e}", path.display()));
+            }
+            loop {
+                if let Ok(s) = open_soon(&self.cfg.link).await {
+                    return Ok(s);
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+        tokio::select! {
+            s = opened => s,
+            why = p.ended() => Err(why),
+        }
+    }
+
     /// The AX.25 source address to send with, and the full callsign when the address
     /// cannot carry it (portable forms such as `EA/W1ABC`), from the operator's callsign
     /// in amateur mode (issue 75).

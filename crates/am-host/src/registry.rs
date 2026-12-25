@@ -53,6 +53,9 @@ pub struct DetectedDevice {
     pub label: String,
     /// Where it is (device path, USB ids, address).
     pub detail: String,
+    /// The serial port's path or name, if it is one: also what a sound interface's
+    /// push-to-talk line is on.
+    pub port: Option<String>,
     /// How sure the detector is.
     pub confidence: Confidence,
     /// Setup the operator still has to do, or why there is no suggested driver.
@@ -61,6 +64,28 @@ pub struct DetectedDevice {
     /// else first (for example a sound-card interface that needs a software modem).
     pub driver: Option<DriverConfig>,
 }
+
+/// A software TNC that a driver can run, with its defaults for one driver instance.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TncProgram {
+    /// Its type in the driver's configuration.
+    pub id: &'static str,
+    /// Name for people.
+    pub title: &'static str,
+    /// The startup command used unless the operator gives another.
+    pub command: String,
+    /// The settings file that command names.
+    pub settings: String,
+    /// Where the program was found on this computer, if it was.
+    pub found: Option<String>,
+    /// How to install it here.
+    pub install: &'static str,
+    /// It offers a pseudo terminal here, so that it needs no network port.
+    pub pty: bool,
+}
+
+/// Lists the software TNCs for a state directory and driver instance name.
+pub type TncPrograms = Arc<dyn Fn(&std::path::Path, &str) -> Vec<TncProgram> + Send + Sync>;
 
 /// Looks for attachable devices. Runs on a blocking thread and should finish within
 /// about a second.
@@ -75,6 +100,7 @@ pub struct Registry {
     forwarders: BTreeMap<&'static str, ForwarderFactory>,
     stores: BTreeMap<&'static str, StoreFactory>,
     sound: Option<Arc<dyn SoundInputs>>,
+    tnc: Option<TncPrograms>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -174,6 +200,20 @@ impl Registry {
     #[must_use]
     pub fn sound_inputs(&self) -> Option<Arc<dyn SoundInputs>> {
         self.sound.clone()
+    }
+
+    /// Register the software TNCs a driver can run.
+    pub fn set_tnc_programs(&mut self, f: TncPrograms) {
+        self.tnc = Some(f);
+    }
+
+    /// The software TNCs in this build, with their defaults for a driver instance.
+    #[must_use]
+    pub fn tnc_programs(&self, state_dir: &std::path::Path, driver: &str) -> Vec<TncProgram> {
+        self.tnc
+            .as_ref()
+            .map(|f| f(state_dir, driver))
+            .unwrap_or_default()
     }
 
     /// Run every detector. Blocking; call it from a blocking thread.

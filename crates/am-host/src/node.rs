@@ -68,6 +68,9 @@ pub enum NodeEvent {
         /// Status.
         status: DriverStatus,
     },
+    /// A program run by a driver (a software TNC) printed a line. The latest are kept, see
+    /// [`Node::program_output`].
+    ProgramOutput(ProgramLine),
     /// Profile, policy, forwarder or operator settings changed.
     Config,
     /// A forwarder or the runtime raised (or cleared) a condition the operator should
@@ -90,6 +93,24 @@ pub enum NodeEvent {
         excerpt: String,
     },
 }
+
+/// A line printed by a program that a driver runs.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ProgramLine {
+    /// Counts up from 1, so that a reader can tell which lines it has.
+    pub seq: u64,
+    /// When, ms since the Unix epoch.
+    pub at_ms: u64,
+    /// Driver instance.
+    pub name: String,
+    /// The program.
+    pub program: String,
+    /// What it printed (untrusted text: a software TNC prints what it hears).
+    pub line: String,
+}
+
+/// How many lines of program output are kept, for all drivers together.
+const PROGRAM_LINES: usize = 300;
 
 /// A driver instance as the operator sees it.
 #[derive(Debug, Clone, Serialize)]
@@ -243,6 +264,10 @@ struct Inner {
     drivers: Mutex<BTreeMap<String, DriverInstance>>,
     /// Receive volume meters, by driver instance name.
     audio: Mutex<BTreeMap<String, crate::audio::Monitor>>,
+    /// The `[audio]` settings, for drivers.
+    sound: tokio::sync::watch::Sender<BTreeMap<String, crate::audio::AudioConfig>>,
+    /// The latest lines printed by programs that drivers run, in memory only.
+    output: Mutex<std::collections::VecDeque<ProgramLine>>,
     link_tx: mpsc::Sender<LinkEvent>,
     bus: broadcast::Sender<NodeEvent>,
     cancel: CancellationToken,
@@ -521,6 +546,8 @@ impl Node {
                 state_dir,
                 config_path,
                 started_ms: util::now_ms(),
+                sound: tokio::sync::watch::Sender::new(cfg.audio.clone()),
+                output: Mutex::new(std::collections::VecDeque::new()),
                 cfg: RwLock::new(cfg),
                 profiles: RwLock::new(profiles),
                 active: RwLock::new(Arc::new(active)),
@@ -2035,6 +2062,29 @@ impl Node {
                     });
                 }
             }
+            LinkEvent::Output {
+                instance,
+                program,
+                line,
+            } => {
+                tracing::debug!(driver = %instance, %program, "{line}");
+                let line = {
+                    let mut kept = self.inner.output.lock().expect("lock");
+                    let line = ProgramLine {
+                        seq: kept.back().map_or(1, |l| l.seq + 1),
+                        at_ms: util::now_ms(),
+                        name: instance,
+                        program,
+                        line,
+                    };
+                    if kept.len() == PROGRAM_LINES {
+                        kept.pop_front();
+                    }
+                    kept.push_back(line.clone());
+                    line
+                };
+                self.emit(NodeEvent::ProgramOutput(line));
+            }
             LinkEvent::Status { instance, status } => {
                 if let Some(d) = self.inner.drivers.lock().expect("lock").get_mut(&instance) {
                     d.status = status.clone();
@@ -3050,6 +3100,22 @@ impl Node {
         found
     }
 
+    /// The software TNCs this build can run, with their defaults for a driver instance.
+    /// Looks for the programs on disk.
+    #[must_use]
+    pub fn tnc_programs(&self, driver: &str) -> Vec<crate::registry::TncProgram> {
+        self.inner
+            .registry
+            .tnc_programs(&self.inner.state_dir, driver)
+    }
+
+    /// The latest lines printed by programs that drivers run, oldest first.
+    #[must_use]
+    pub fn program_output(&self) -> Vec<ProgramLine> {
+        let kept = self.inner.output.lock().expect("lock");
+        kept.iter().cloned().collect()
+    }
+
     /// Driver instances.
     #[must_use]
     pub fn drivers(&self) -> Vec<DriverInfo> {
@@ -3100,6 +3166,7 @@ impl Node {
                             .to_config()
                             .unwrap_or_default(),
                         operator: self.inner.operator_call.subscribe(),
+                        sound: self.inner.sound.subscribe(),
                         running: self.inner.running.token(),
                     };
                     inst.status = match driver.start(ctx) {
@@ -3231,6 +3298,14 @@ impl Node {
 
     /// Make the running volume meters match the configuration.
     fn sync_audio(&self) {
+        {
+            let now = self.inner.cfg.read().expect("lock").audio.clone();
+            self.inner.sound.send_if_modified(|was| {
+                let changed = *was != now;
+                *was = now;
+                changed
+            });
+        }
         let Some(inputs) = self.inner.registry.sound_inputs() else {
             return;
         };

@@ -15,6 +15,7 @@
 //! Hardware that needs GPL or LGPL software (Direwolf, Hamlib) is reached out of process
 //! over its documented network protocol, never linked.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -190,6 +191,15 @@ pub enum LinkEvent {
         /// The driver reports each frame's fate with [`LinkEvent::TxDone`], so that
         /// logs and counters show what went on air, not what was handed over.
         confirms: bool,
+    },
+    /// A program the driver runs (a software TNC) printed a line.
+    Output {
+        /// Driver instance.
+        instance: String,
+        /// The program.
+        program: String,
+        /// The line.
+        line: String,
     },
     /// A link went away.
     Down {
@@ -376,6 +386,19 @@ impl LinkSink {
             .await;
     }
 
+    /// Pass on a line that a program run by the driver printed, for the event log. The
+    /// driver limits how many it sends.
+    pub async fn output(&self, program: &str, line: impl Into<String>) {
+        let _ = self
+            .tx
+            .send(LinkEvent::Output {
+                instance: self.instance.clone(),
+                program: program.to_string(),
+                line: line.into(),
+            })
+            .await;
+    }
+
     /// Report a status change.
     pub async fn status(&self, state: DriverState, detail: impl Into<String>) {
         self.report(DriverStatus::new(state, detail)).await;
@@ -422,6 +445,10 @@ pub struct DriverContext {
     /// 75, see [`crate::station_id`]) and keep transmissions inside the frequency ranges
     /// for attended or unattended operation (issue 73).
     pub operator: tokio::sync::watch::Receiver<OperatorOnAir>,
+    /// The sound input each radio is on, by driver instance name, kept current as the
+    /// operator changes it. A driver that runs a software TNC has it use the same card
+    /// that the receive volume is measured on.
+    pub sound: tokio::sync::watch::Receiver<BTreeMap<String, crate::audio::AudioConfig>>,
     /// Held, never read: [`crate::Node::drivers_stopped`] waits until every clone is
     /// dropped.
     pub running: TaskTrackerToken,

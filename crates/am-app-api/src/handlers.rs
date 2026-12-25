@@ -918,6 +918,24 @@ pub async fn detect_drivers(State(st): State<AppState>, h: HeaderMap) -> R<Vec<D
     Ok(Json(st.node.detect_devices().await))
 }
 
+/// The software TNCs that a driver of this name could run, with their default startup
+/// commands and where they were found (admin). The driver need not exist yet.
+pub async fn tnc_programs(State(st): State<AppState>, h: HeaderMap, Path(name): Path<String>) -> R {
+    admin(&st, &h)?;
+    let node = st.node.clone();
+    let programs = tokio::task::spawn_blocking(move || node.tnc_programs(&name))
+        .await
+        .map_err(|e| am_host::HostError::Refused(format!("software TNCs: {e}")))?;
+    Ok(Json(json!({ "programs": programs })))
+}
+
+/// The latest lines printed by the software TNCs that drivers run (admin): they show
+/// traffic heard from other stations.
+pub async fn program_output(State(st): State<AppState>, h: HeaderMap) -> R {
+    admin(&st, &h)?;
+    Ok(Json(json!({ "lines": st.node.program_output() })))
+}
+
 pub async fn add_driver(
     State(st): State<AppState>,
     h: HeaderMap,
