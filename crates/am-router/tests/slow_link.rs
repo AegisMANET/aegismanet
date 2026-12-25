@@ -107,6 +107,11 @@ fn registry() -> Registry {
 }
 
 async fn node_at(tnc_port: u16, extra: &str, bps: u64) -> Node {
+    node_with_router(tnc_port, extra, bps, "").await
+}
+
+/// As [`node_at`], with settings for the router.
+async fn node_with_router(tnc_port: u16, extra: &str, bps: u64, router: &str) -> Node {
     let mut cfg = NodeConfig::default();
     cfg.node.state_dir = std::env::temp_dir().join(format!(
         "am-slow-link-{}",
@@ -118,7 +123,7 @@ async fn node_at(tnc_port: u16, extra: &str, bps: u64) -> Node {
     };
     cfg.components.forwarder = ComponentRef {
         kind: "dtn".into(),
-        config: toml::Table::new(),
+        config: toml::from_str(router).unwrap(),
     };
     let config: toml::Table = toml::from_str(&format!(
         "profile = 'reference-node'\nmtu = {MTU}\nbitrate_bps = {bps}\n\
@@ -941,7 +946,8 @@ async fn lasting_tnc() -> (u16, tokio::net::TcpStream) {
 /// Node 1 loses its side of the contact in a restart, of the whole node or only of its
 /// radio's driver, while node 0 still counts the contact as open. With `ident_lost`,
 /// node 0 misses the ident that node 1 sends when it is back. A message from node 0 must
-/// get through all the same, and node 0 must hear that it did.
+/// get through all the same, and node 0 must hear that it did. Node 0 is a gateway, and
+/// node 1 must list it again (a restarted node starts with an empty list).
 async fn delivered_after_a_restart(whole_node: bool, ident_lost: bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (port_a, tnc_a) = lasting_tnc().await;
@@ -957,7 +963,7 @@ async fn delivered_after_a_restart(whole_node: bool, ident_lost: bool) {
     });
     let log = Arc::new(Mutex::new(Vec::new()));
     air(vec![tnc_a, tnc_b], log, loss, SLOW);
-    let a = node_at(port_a, "", BPS).await;
+    let a = node_with_router(port_a, "", BPS, "gateway = true").await;
     let mut b = node_at(port_b, "", BPS).await;
     until("contacts", 60, || {
         (open_contacts(&a) == 1 && open_contacts(&b) == 1).then_some(())
@@ -994,6 +1000,7 @@ async fn delivered_after_a_restart(whole_node: bool, ident_lost: bool) {
         (open_contacts(&b) == 1).then_some(())
     })
     .await;
+    assert_eq!(b.forwarder_status()["gateways"][0]["peer"], a.node_id());
     a.shutdown();
     b.shutdown();
 }
