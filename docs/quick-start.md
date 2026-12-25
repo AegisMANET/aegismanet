@@ -421,7 +421,7 @@ that are far apart. See the
 | Steps 2 and 3 with Docker | Run on the same computer, with a locally made image that holds the same program, sending through the REST API |
 | Step 4 | Run between two virtual computers on Linux with a program built from source, over IPv4 only. Not yet run for this guide on two real computers, over Wi-Fi or over IPv6 |
 | Installing on a Mac or on Windows | Written from the installers' own scripts. Not yet tried for this guide |
-| A radio (step 5) | Sending short packets only. See [what has been tested](radios/index.md#what-has-been-tested) |
+| A radio (step 5) | Short messages between two Macs on 2 m, with Direwolf and a Digirig Mobile at each. Range not tested yet. See [what has been tested](radios/index.md#what-has-been-tested) |
 
 If you try something that this table doesn't list, please
 [tell us how it went](#tell-us-how-it-went).
