@@ -35,6 +35,9 @@
   button.act { padding: .3rem .7rem; cursor: pointer; }
   .rowacts { display: inline-grid; gap: .3rem; }
   .rowacts button { width: 8.5em; white-space: nowrap; }
+  table.people td { vertical-align: middle; } table.people th { white-space: nowrap; } table.people th:first-child { width: 40%; }
+  table.people .name { overflow-wrap: anywhere; } table.people code { font-size: .85rem; opacity: .8; user-select: all; }
+  table.people .acts { display: flex; gap: .3rem; } table.people .acts button { white-space: nowrap; }
   fieldset { border: 1px solid var(--b); border-radius: 8px; margin: 0 0 1rem; }
   #log { font-family: ui-monospace, monospace; font-size: .8rem; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 70vh; overflow: auto; }
   #toast { position: fixed; bottom: 1rem; right: 1rem; color: #fff; padding: .5rem .8rem; border-radius: 6px; display: none; }
@@ -79,6 +82,7 @@
   .help .tip { position: absolute; z-index: 5; top: calc(100% + .4rem); left: 0; width: max-content; max-width: min(24rem, 85vw); padding: .3rem .8rem; background: Canvas; color: CanvasText; border: 1px solid GrayText; border-radius: 6px; box-shadow: 0 4px 16px #0006; font-size: .9rem; font-weight: normal; text-align: left; white-space: normal; }
   .help .tip.hidden { display: none; } .help .tip p { margin: .5rem 0; }
   .toolbar .about { flex: 1 1 20rem; max-width: 46rem; margin: 0; }
+  .toolbar.hidden { display: none; }
   .toolbar { display: flex; flex-wrap: wrap; gap: .4rem 1.5rem; align-items: center; margin: .5rem 0; }
   .formgrid { display: grid; grid-template-columns: max-content 1fr; gap: .3rem .6rem; align-items: start; margin: .5rem 0; }
 </style>
@@ -154,6 +158,7 @@
   <section id="v-frequencies" class="view hidden"></section>
   <section id="v-messages" class="view hidden"></section>
   <section id="v-users" class="view hidden"></section>
+  <section id="v-addperson" class="view hidden"></section>
   <section id="v-events" class="view hidden"><p class="muted">Newest first: the node's events since you signed in (messages, links, drivers and configuration changes), and the latest lines printed by a TNC program that the node runs.</p><p><label><input type="checkbox" id="log-tnc" checked> Show what TNC programs print</label></p><div id="log"></div></section>
 </main>
 <div id="applybar" class="hidden">
