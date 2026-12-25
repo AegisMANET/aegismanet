@@ -49,7 +49,8 @@ If a radio link is already running, step A starts by itself. These points are ea
 - **Set up and test the radio now.** [Tested radios and TNCs](radios/index.md) has the
   settings for the hardware we have used. Every station needs the same channel settings.
 - **Decide what the radio does when nobody is there.** Amateur links don't transmit in
-  unattended operation until the operator allows it, under **Radio**, **Radio Policy**.
+  unattended operation until the operator allows it, under **Communications**,
+  **Radio Policy**.
 - **Decide whose messages amateur links carry.** By default, messages from people without a
   license wait for another kind of link, apart from emergency traffic. Declaring an emergency
   on the node, or changing the setting on the same page, lets them through. See

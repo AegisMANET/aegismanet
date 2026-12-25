@@ -91,7 +91,7 @@ pub trait PolicyProvider: Send + Sync {
         }
         let label = crate::message::effective_label(msg.label, &msg.message);
         if !env.third_party.carries(label, false) {
-            return Err("this amateur link does not carry messages for people without a licence (Radio > Radio Policy)".into());
+            return Err("this amateur link does not carry messages for people without a licence (Communications > Radio Policy)".into());
         }
         Ok(())
     }
@@ -165,7 +165,7 @@ impl PolicyProvider for BaselinePolicy {
             #[allow(clippy::cast_precision_loss)] // for display
             let mhz = hz as f64 / 1e6;
             reasons.push(format!(
-                "{mhz} MHz is not in a range switched on for {} (Radio > Frequencies){}",
+                "{mhz} MHz is not in a range switched on for {} (Communications > Frequencies){}",
                 if amateur && !ctx.attended {
                     "unattended operation"
                 } else {
