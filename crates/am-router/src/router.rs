@@ -713,6 +713,9 @@ struct Contact {
     kept: bool,
     /// The peer said it lacks our key: put it in our bundles to this peer.
     send_key: bool,
+    /// This node started or stopped serving as a gateway after its opening hello went
+    /// out and before the peer's came in: tell the peer once the contact is open.
+    role_news: bool,
     /// Flights given up in a row; reset by an ack.
     failures: u32,
     /// The last flight given up, whose ack is still welcome.
@@ -1539,7 +1542,11 @@ impl Router {
             self.engine.set_reg(reg);
         }
         if self.share_gateway(ctx.gateway, reg.amateur_licensed) {
-            // Neighbours learn at once that this node started or stopped serving.
+            // Neighbours learn at once that this node started or stopped serving; one
+            // whose hello is still on its way, as soon as that is in.
+            for c in self.contacts.values_mut() {
+                c.role_news = c.hello_rcvd_ms.is_none() && !c.kept;
+            }
             let open: Vec<_> = self
                 .contacts
                 .iter()
@@ -2120,6 +2127,7 @@ impl Router {
             peer_channels: 0,
             kept: false,
             send_key: false,
+            role_news: false,
             failures: 0,
             lost: None,
             peer_batches: false,
@@ -2129,6 +2137,7 @@ impl Router {
         c.hello_sent_ms = now;
         c.hello_rcvd_ms = None;
         c.last_refresh_ms = now;
+        c.role_news = false;
         c.hello_tries = if retry {
             c.hello_tries.saturating_add(1)
         } else {
@@ -2356,6 +2365,7 @@ impl Router {
                 peer_channels: 0,
                 kept: true,
                 send_key: false,
+                role_news: false,
                 failures: 0,
                 lost: None,
                 peer_batches: false,
@@ -3064,7 +3074,9 @@ impl Router {
             tracing::info!(peer = %hex(peer), id = %short(&id), "the destination's summary lists a bundle whose ack was lost: delivered");
             self.report_taken(id, true, dst, out);
         }
+        let mut news = false;
         if let Some(c) = self.contacts.get_mut(&key) {
+            news = std::mem::take(&mut c.role_news);
             let first = c.hello_rcvd_ms.is_none();
             c.peer_session = Some(wh.session);
             c.hello_rcvd_ms = Some(now);
@@ -3076,8 +3088,10 @@ impl Router {
                 tracing::info!(peer = %hex(peer), link = %c.link, carrier = carrier_name(carrier), "contact open");
             }
         }
-        if again {
+        if again || (news && !self.shared(link)) {
             self.send_refresh_with(key, true, now, out);
+        } else if news {
+            self.hello_soon(link, now);
         }
         // Tombstones may have removed held bundles.
         let gone: Vec<_> = self
