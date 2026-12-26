@@ -848,6 +848,61 @@ async fn a_serving_gateway_says_its_own_area_by_radio() {
     n.shutdown();
 }
 
+/// A gateway that starts serving between its opening hello and the neighbour's answer
+/// tells the neighbour when the answer is in, not at the next refresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_that_starts_serving_during_the_greeting_says_so() {
+    use am_router::wire::SEALED;
+    // Two media joined by this test, which holds back what the neighbour sends.
+    let (m1, m2) = (unique("greet-gw"), unique("greet-n"));
+    let (air1, mut from_gw) = am_host::sim::tap(&m1);
+    let (air2, mut from_n) = am_host::sim::tap(&m2);
+    let n = node(&[&m2], "").await;
+    let gw = node(&[&m1], "gateway = true").await;
+    let to_n = tokio::spawn(async move {
+        while let Ok((id, f)) = from_gw.recv().await {
+            if id != 0 {
+                let _ = air2.send((0, f));
+            }
+        }
+    });
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let to_gw = tokio::spawn(async move {
+        // Its ident makes the gateway greet it; its hello, which is sealed, waits.
+        let mut released = Some(released);
+        while let Ok((id, f)) = from_n.recv().await {
+            if id == 0 {
+                continue;
+            }
+            if f.get(3).is_some_and(|k| k & SEALED != 0) {
+                if let Some(r) = released.take() {
+                    let _ = r.await;
+                }
+            }
+            let _ = air1.send((0, f));
+        }
+    });
+    until("gateway heard", || {
+        (status(&n)["gateways"][0]["peer"] == gw.node_id()).then_some(())
+    })
+    .await;
+    assert_eq!(open_contacts(&gw), 0);
+    serve(&gw, Vec::new());
+    until("serving", || {
+        (status(&gw)["backbone"]["serving"] == true).then_some(())
+    })
+    .await;
+    release.send(()).unwrap();
+    until("neighbour told", || {
+        (status(&n)["gateways"][0]["serving"] == true).then_some(())
+    })
+    .await;
+    to_n.abort();
+    to_gw.abort();
+    gw.shutdown();
+    n.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_status_page_gets_the_gateway_ticket() {
     let gw = node(&[], "gateway = true").await;
