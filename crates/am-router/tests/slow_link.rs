@@ -1019,3 +1019,93 @@ async fn a_restarted_nodes_ident_is_answered_with_a_key() {
 async fn a_restarted_node_idents_again_when_an_unknown_station_writes_to_it() {
     delivered_after_a_restart(true, true).await;
 }
+
+/// Six short messages for one neighbour: the first goes on its own, the next four in a
+/// batch and the last on its own, on the simulated channel with whatever `loss` drops.
+/// Returns what went on air after the messages were submitted, and node 0's counters.
+async fn six_messages(loss: Loss) -> (Vec<OnAir>, Value) {
+    let (ns, log) = nodes(2, loss).await;
+    until("contacts", 60, || {
+        (open_contacts(&ns[0]) == 1 && open_contacts(&ns[1]) == 1).then_some(())
+    })
+    .await;
+    let before = log.lock().unwrap().len();
+    let ids: Vec<_> = (0..6)
+        .map(|i| {
+            let s = chat(&ns[1], 60 + i);
+            ns[0].submit(&Principal::user("u"), s, None).unwrap().id
+        })
+        .collect();
+    until("all delivered and acked", 120, || {
+        ids.iter()
+            .all(|id| ns[0].message(id).unwrap().state == Lifecycle::Delivered)
+            .then_some(())
+    })
+    .await;
+    for i in 0..6 {
+        assert!(received(&ns[1], 60 + i));
+    }
+    let got = counters(&ns[1]);
+    assert_eq!(got["delivered_here"], 6, "{got}");
+    let c = counters(&ns[0]);
+    assert_eq!(c["flights_given_up"], 0, "{c}");
+    let air = log.lock().unwrap()[before..].to_vec();
+    for n in ns {
+        n.shutdown();
+    }
+    (air, c)
+}
+
+fn acks_from_1(air: &[OnAir]) -> usize {
+    air.iter()
+        .filter(|f| f.from == 1 && f.kind == K_ACK)
+        .count()
+}
+
+/// Messages that wait for the same neighbour go in a batch, answered with one ack.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_messages_share_an_ack() {
+    let (air, c) = six_messages(lossless()).await;
+    assert_eq!(acks_from_1(&air), 3, "{air:?}");
+    assert_eq!(c["batches_sent"], 1, "{c}");
+    assert_eq!(c["ack_timeouts"], 0, "{c}");
+}
+
+/// The ack for a batch is lost: only the batch's last piece goes again, and the ack with
+/// it. Nothing is delivered twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_batch_ack_costs_one_piece_not_the_batch() {
+    // Node 1's first ack is for the message that went on its own.
+    let loss: Loss = Arc::new(|from, kind, nth, _| {
+        if (from, kind, nth) == (1, K_ACK, 1) {
+            Fate::Lost
+        } else {
+            Fate::Arrives
+        }
+    });
+    let (air, c) = six_messages(loss).await;
+    assert_eq!(c["ack_timeouts"], 1, "{c}");
+    let lost = air.iter().position(|f| f.dropped).unwrap();
+    let again = &air[lost + 1..];
+    let next_ack = again
+        .iter()
+        .position(|f| f.from == 1 && f.kind == K_ACK)
+        .unwrap();
+    let pieces = again[..next_ack].iter().filter(|f| f.kind == K_FRAG);
+    assert_eq!(pieces.count(), 1, "{air:?}");
+}
+
+/// A piece of a batch is lost: it alone goes again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_piece_of_a_batch_goes_again_alone() {
+    let loss: Loss = Arc::new(|from, kind, nth, _| {
+        if (from, kind, nth) == (0, K_FRAG, 1) {
+            Fate::Lost
+        } else {
+            Fate::Arrives
+        }
+    });
+    let (_, c) = six_messages(loss).await;
+    assert_eq!(c["pieces_resent"], 1, "{c}");
+    assert_eq!(c["ack_timeouts"], 0, "{c}");
+}

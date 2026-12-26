@@ -28,8 +28,8 @@ pub mod store;
 
 pub use bundle::{Auth, BundleId, BundleMeta, Destination, UNLIMITED_COPIES};
 pub use engine::{
-    Deferred, Engine, Error, Failure, Hello, Offer, Originate, Received, Tombstone, CHANNELS,
-    DEFERRED, DEFER_BASE_MS, DEFER_MAX_MS, TOMBSTONES,
+    Deferred, Engine, Error, Failure, Hello, Offer, Originate, Received, Tombstone, BATCH,
+    CHANNELS, DEFERRED, DEFER_BASE_MS, DEFER_MAX_MS, TOMBSTONES,
 };
 pub use law::{
     admit, carries, envelope, envelope_in, Admission, Envelope, LegalMatrix, LegalRule,

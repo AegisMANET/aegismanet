@@ -69,6 +69,12 @@
 //! - **Seal.** A frame may be sealed by its sender (issue 67): kind bit [`SEALED`],
 //!   then a counter and a MAC tag or a signature before the body. See [`Sealing`].
 //!   The router seals hellos, acks and slot moves.
+//! - **Batch.** Several bundles for one neighbour in one frame (cut into pieces like any
+//!   other if it is longer than the MTU), answered with one ack ([`AckStatus::Batch`])
+//!   that gives a status for each: batch number (2 bytes), count, then each bundle's
+//!   length and encoding. Sent on radio links only, and only to a neighbour whose
+//!   hello carries [`BATCH_TAG`] in place of a view tag, so an older router never gets
+//!   one; it reads the tag as one more view it does not know.
 //! - **Frag.** Message number (2 bytes), index (1), count (1): 4 bytes, not 8.
 //! - **Later fields.** A receiver skips bytes after the fields of a hello that it knows,
 //!   so a later version can add fields at the end and still be understood. The seal
@@ -113,6 +119,9 @@ const K_NAME: u8 = 6;
 const K_BEACON: u8 = 7;
 const K_GATEWAY: u8 = 8;
 const K_QSY: u8 = 9;
+const K_BATCH: u8 = 10;
+/// Most bundles read from one batch.
+pub const BATCH_MAX: usize = 16;
 /// Longest gateway record carried, in bytes (a record with a full credential chain is
 /// under 3 KB).
 pub const GATEWAY_MAX_BYTES: usize = 4096;
@@ -178,6 +187,14 @@ pub enum Body {
     Hello(WireHello),
     /// A bundle.
     Bundle(Box<WireBundle>),
+    /// Version 3 only: several bundles for one neighbour, answered with one ack.
+    Batch {
+        /// Sender-local number, echoed in the ack.
+        num: u16,
+        /// The bundles, in order. The decoder gives an `Err` for one that cannot be
+        /// read, with the status to answer; one is never sent.
+        bundles: Vec<Result<WireBundle, AckStatus>>,
+    },
     /// Receipt for a bundle.
     Ack {
         /// Originator node id.
@@ -188,6 +205,7 @@ pub enum Body {
         status: AckStatus,
         /// Version 3: which pieces of a fragmented bundle arrived, one bit per piece,
         /// lowest index in the lowest bit of the first byte (for selective repeat).
+        /// With [`AckStatus::Batch`]: one status code per bundle.
         have: Option<Vec<u8>>,
         /// Version 3: the receiver's signature over the receipt (for authenticated
         /// acks).
@@ -256,6 +274,9 @@ pub enum AckStatus {
     /// `seq` its message number, and `have` the pieces held; the sender sends the
     /// others again.
     Pieces,
+    /// Version 3: the receipt for a batch. `src` is the batch's sender, `seq` its
+    /// number, and `have` one status code per bundle, in order.
+    Batch,
 }
 
 impl AckStatus {
@@ -265,7 +286,9 @@ impl AckStatus {
         matches!(self, Self::Accepted | Self::Duplicate)
     }
 
-    const fn code(self) -> u8 {
+    /// The code on the wire.
+    #[must_use]
+    pub const fn code(self) -> u8 {
         match self {
             Self::Accepted => 0,
             Self::Duplicate => 1,
@@ -274,10 +297,13 @@ impl AckStatus {
             Self::Invalid => 4,
             Self::UnknownKey => 5,
             Self::Pieces => 6,
+            Self::Batch => 7,
         }
     }
 
-    const fn from_code(c: u8) -> Option<Self> {
+    /// The status with this code.
+    #[must_use]
+    pub const fn from_code(c: u8) -> Option<Self> {
         Some(match c {
             0 => Self::Accepted,
             1 => Self::Duplicate,
@@ -286,6 +312,7 @@ impl AckStatus {
             4 => Self::Invalid,
             5 => Self::UnknownKey,
             6 => Self::Pieces,
+            7 => Self::Batch,
             _ => return None,
         })
     }
@@ -328,12 +355,17 @@ pub struct WireHello {
     /// Version 3: the area (a cell at resolution 5, about 17 km across) a serving
     /// gateway says it is in. It takes the room of two view tags.
     pub area: Option<am_geo::Cell>,
+    /// Version 3: the sender reads batches ([`Body::Batch`]). It takes the room of one
+    /// view tag.
+    pub batches: bool,
 }
 
 /// Most view tags in a hello.
 pub const HELLO_VIEWS: usize = 4;
 /// In place of a view tag in a hello: the next and last one is the sender's area.
 pub const AREA_TAG: [u8; 4] = *b"area";
+/// In place of a view tag in a hello: the sender reads batches.
+pub const BATCH_TAG: [u8; 4] = *b"btch";
 
 /// The bits of an H3 index that every cell at [`am_geo::Cell::AREA_RES`] shares: mode 1,
 /// resolution 5, and the unused digits 6 to 15 all set.
@@ -605,7 +637,7 @@ impl WireBundle {
 
     /// [`WireBundle::encode_v3`], leaving the destination out when it is `recipient`,
     /// the node the frame is addressed to.
-    fn encode_v3_to(&self, with_key: bool, recipient: Option<[u8; 16]>) -> Vec<u8> {
+    pub(crate) fn encode_v3_to(&self, with_key: bool, recipient: Option<[u8; 16]>) -> Vec<u8> {
         if self.form == Form::Legacy {
             let mut w = vec![BF_LEGACY];
             w.extend_from_slice(&self.encode());
@@ -1095,6 +1127,7 @@ impl Frame {
             Body::Ident { .. } => K_IDENT,
             Body::Hello(_) => K_HELLO,
             Body::Bundle(_) => K_BUNDLE,
+            Body::Batch { .. } => K_BATCH,
             Body::Ack { .. } => K_ACK,
             Body::Frag { .. } => K_FRAG,
             Body::Name(_) => K_NAME,
@@ -1150,11 +1183,14 @@ impl Frame {
                 }
                 w.push(h.backbone_p);
                 let area = h.area.and_then(pack_area);
-                let extra = if area.is_some() { 2 } else { 0 };
+                let extra = usize::from(h.batches) + if area.is_some() { 2 } else { 0 };
                 let nv = h.views.len().min(HELLO_VIEWS - extra);
                 w.push(u8::try_from(nv + extra).unwrap_or(0));
                 for v in &h.views[..nv] {
                     w.extend_from_slice(v);
+                }
+                if h.batches {
+                    w.extend_from_slice(&BATCH_TAG);
                 }
                 if let Some(a) = area {
                     w.extend_from_slice(&AREA_TAG);
@@ -1165,6 +1201,18 @@ impl Frame {
                 let elide_key = enc.elide && b.src() == self.from;
                 let to = (enc.elide && self.to != EVERYONE).then_some(self.to);
                 w.extend_from_slice(&b.encode_v3_to(!elide_key, to));
+            }
+            Body::Batch { num, bundles } => {
+                let to = (enc.elide && self.to != EVERYONE).then_some(self.to);
+                w.extend_from_slice(&num.to_be_bytes());
+                let bundles: Vec<_> = bundles.iter().flatten().take(BATCH_MAX).collect();
+                w.push(u8::try_from(bundles.len()).unwrap_or(0));
+                for b in bundles {
+                    let elide_key = enc.elide && b.src() == self.from;
+                    let e = b.encode_v3_to(!elide_key, to);
+                    put_var(&mut w, e.len() as u64);
+                    w.extend_from_slice(&e);
+                }
             }
             Body::Ack {
                 src,
@@ -1364,6 +1412,10 @@ impl Frame {
                     area = unpack_area(packed);
                     views.truncate(views.len() - 2);
                 }
+                let batches = views.last() == Some(&BATCH_TAG);
+                if batches {
+                    views.pop();
+                }
                 Body::Hello(WireHello {
                     session,
                     public,
@@ -1380,7 +1432,30 @@ impl Frame {
                     tombstones,
                     views,
                     area,
+                    batches,
                 })
+            }
+            K_BATCH => {
+                let key = (!is_unresolved(&from)).then(|| dir.key(&from)).flatten();
+                let recipient = (to != EVERYONE).then_some(to);
+                let num = r.u16()?;
+                let n = usize::from(r.u8()?);
+                if n == 0 || n > BATCH_MAX {
+                    return None;
+                }
+                let bundles = (0..n)
+                    .map(|_| {
+                        let len = usize::try_from(r.var()?).ok()?;
+                        let mut one = Reader(r.take(len)?);
+                        let b = WireBundle::read_v3_or_need_key(&mut one, key, recipient);
+                        Some(match b {
+                            Some(Ok(b)) if one.0.is_empty() => Ok(b),
+                            Some(Err(_)) => Err(AckStatus::UnknownKey),
+                            _ => Err(AckStatus::Invalid),
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Body::Batch { num, bundles }
             }
             K_BUNDLE => {
                 let key = (!is_unresolved(&from)).then(|| dir.key(&from)).flatten();
@@ -1600,6 +1675,7 @@ impl Frame {
                     backbone_p,
                     views,
                     area: None,
+                    batches: false,
                     summary,
                     channels,
                     tombstones,
@@ -1692,7 +1768,8 @@ impl Frame {
             Body::Beacon(_) => K_BEACON,
             Body::Gateway(_) => K_GATEWAY,
             Body::Qsy { .. } => K_QSY,
-            Body::NeedKey { .. } => 0,
+            // Version 3 only.
+            Body::Batch { .. } | Body::NeedKey { .. } => 0,
         });
         w.extend_from_slice(&self.from);
         w.extend_from_slice(&self.to);
@@ -1768,7 +1845,7 @@ impl Frame {
                     w.extend_from_slice(&t.to_be_bytes());
                 }
             }
-            Body::NeedKey { .. } => {}
+            Body::Batch { .. } | Body::NeedKey { .. } => {}
         }
         w
     }
@@ -2663,6 +2740,85 @@ mod tests {
         assert!(r.add(from, 6, 0, 2, vec![0], false, 0).is_none());
         assert!(r.report(from, 6).is_none());
         assert!(r.idle_reports(100_000, 5_000).is_empty());
+    }
+
+    #[test]
+    fn a_batch_round_trips_and_one_bad_bundle_does_not_spoil_it() {
+        let me = am_crypto::NodeKey::from_seed(&[1; 32]);
+        let other = am_crypto::NodeKey::from_seed(&[2; 32]);
+        let to = am_crypto::NodeKey::from_seed(&[3; 32]);
+        let bundles = vec![Ok(bundle(&me, b"one")), Ok(bundle(&other, b"two"))];
+        let f = Frame {
+            from: me.node_id(),
+            to: to.node_id(),
+            body: Body::Batch { num: 513, bundles },
+        };
+        let b = f.encode_with(Enc::COMPACT);
+        // Kind, short ids, number, count.
+        assert_eq!(b[3], 10);
+        assert_eq!(b[HEADER_SHORT..HEADER_SHORT + 3], [2, 1, 2]);
+        let both = Known(vec![(me, true), (to, true)]);
+        assert_eq!(Frame::decode_with(&b, &both), Some(f.clone()));
+        // The sender's key is not known: its own bundle needs it, the other carries its
+        // originator's.
+        let Body::Batch { bundles, .. } = Frame::decode(&b).unwrap().body else {
+            panic!("a batch");
+        };
+        assert_eq!(bundles[0], Err(AckStatus::UnknownKey));
+        assert!(bundles[1].is_ok());
+        // One that cannot be read is answered as invalid, the rest are taken.
+        let mut bad = b.clone();
+        bad[HEADER_SHORT + 4] |= BF_CHANNEL | BF_DST_TO;
+        let Body::Batch { bundles, .. } = Frame::decode_with(&bad, &both).unwrap().body else {
+            panic!("a batch");
+        };
+        assert_eq!(bundles[0], Err(AckStatus::Invalid));
+        assert!(bundles[1].is_ok());
+        // Cut short, empty or too many: not a frame.
+        for cut in HEADER_SHORT..b.len() {
+            assert_eq!(Frame::decode_with(&b[..cut], &both), None, "{cut}");
+        }
+        for n in [0, 1, 3, 255] {
+            let mut bad = b.clone();
+            bad[HEADER_SHORT + 2] = n;
+            assert_eq!(Frame::decode_with(&bad, &both), None);
+        }
+        let ack = Frame {
+            from: [1; 16],
+            to: [2; 16],
+            body: Body::Ack {
+                src: [2; 16],
+                seq: 513,
+                status: AckStatus::Batch,
+                have: Some(vec![0, 5]),
+                sig: None,
+            },
+        };
+        assert_eq!(Frame::decode(&ack.encode_with(Enc::default())), Some(ack));
+    }
+
+    #[test]
+    fn a_hello_says_it_reads_batches_as_one_more_view_tag() {
+        let hello = |views: Vec<[u8; 4]>, batches| Frame {
+            from: [1; 16],
+            to: EVERYONE,
+            body: Body::Hello(WireHello {
+                session: 1,
+                views,
+                area: am_geo::Cell::from_lat_lng(39.47, -0.38, am_geo::Cell::AREA_RES).ok(),
+                batches,
+                ..WireHello::default()
+            }),
+        };
+        let f = hello(vec![[7; 4]], true);
+        let b = f.encode();
+        assert_eq!(Frame::decode(&b), Some(f));
+        // What a router that predates it reads: a tag count within bounds.
+        let plain = hello(vec![[7; 4]], false).encode();
+        assert_eq!(b.len(), plain.len() + 4);
+        let at = plain.len() - 4 * 3 - 1;
+        assert_eq!((plain[at], b[at]), (3, 4));
+        assert_eq!(b[at + 5..at + 9], BATCH_TAG);
     }
 
     #[test]

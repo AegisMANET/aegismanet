@@ -2348,16 +2348,16 @@ impl Node {
                 Action::Transmit {
                     link,
                     frames,
-                    message,
+                    messages,
                     class,
                     key,
                 } => {
-                    let id = message.as_ref().map(|m| m.id);
+                    let id = messages.first().map(|m| m.id);
                     let unit = crate::txq::TxUnit::new(frames, class, key, util::now_ms());
-                    match self.transmit(&link, unit, message.as_deref()) {
+                    match self.transmit(&link, unit, &messages) {
                         Ok(()) => {
-                            if let Some(id) = id {
-                                *sent.entry(id).or_default() += 1;
+                            for m in &messages {
+                                *sent.entry(m.id).or_default() += 1;
                             }
                         }
                         Err(reason) => {
@@ -2419,14 +2419,14 @@ impl Node {
         &self,
         link: &LinkId,
         unit: crate::txq::TxUnit,
-        msg: Option<&MessageRecord>,
+        messages: &[MessageRecord],
     ) -> Result<(), String> {
         let links = self.inner.links.read().expect("lock");
         let l = links.get(link).ok_or("no such link")?;
         if !l.view.envelope.may_transmit {
             return Err(l.view.envelope.reasons.join("; "));
         }
-        if let Some(m) = msg {
+        for m in messages {
             self.inner
                 .policy
                 .read()

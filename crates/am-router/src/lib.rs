@@ -104,6 +104,11 @@ pub struct RouterConfig {
     /// Size caps for messages on radio links (`[components.forwarder.config.radio_caps]`).
     #[serde(default)]
     pub radio_caps: RadioCaps,
+    /// Most bundles sent to a neighbour in one go on a slow radio channel, answered with
+    /// one ack (1 to 4; 1: each on its own). See "Batches on radio channels" in the
+    /// router module.
+    #[serde(default = "d_radio_batch")]
+    pub radio_batch: u8,
 }
 
 /// Size caps for messages on licence-free and amateur links, so one big message does
@@ -239,6 +244,9 @@ const fn d_store() -> usize {
 const fn d_refresh() -> u64 {
     30
 }
+const fn d_radio_batch() -> u8 {
+    dtn_core::BATCH as u8
+}
 const fn yes() -> bool {
     true
 }
@@ -292,6 +300,12 @@ impl RouterConfig {
                     "dtn: position is [latitude, longitude] in degrees".into(),
                 ));
             }
+        }
+        if !(1..=dtn_core::BATCH).contains(&usize::from(self.radio_batch)) {
+            return Err(HostError::Config(format!(
+                "dtn: radio_batch must be 1 to {}",
+                dtn_core::BATCH
+            )));
         }
         if self.copies == 0 || self.fanout_copies == 0 {
             return Err(HostError::Config(
