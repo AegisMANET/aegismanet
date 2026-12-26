@@ -374,7 +374,9 @@ pub fn new_settings(block: &str) -> String {
          #\n\
          # The marked lines follow the choices on the node's web page (Communications,\n\
          # Drivers). If you edit them, the node leaves them alone from then on. Delete this\n\
-         # file to have a new one made.\n\n{}\nARATE 48000\nTXDELAY 40\nTXTAIL 10\n",
+         # file to have a new one made.\n\n{}\nARATE 48000\nTXDELAY 40\nTXTAIL 10\n\
+         # How long to listen between tries for a free channel. No shorter than TXDELAY,\n\
+         # or two stations start at once and neither is heard.\nSLOTTIME 40\n",
         wrap(block)
     )
 }

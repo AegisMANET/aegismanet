@@ -58,6 +58,7 @@ MODEM 1200
 PTT /dev/cu.usbserial-XXXX RTS
 TXDELAY 40
 TXTAIL 10
+SLOTTIME 40
 KISSPORT 8001
 AGWPORT 0
 DNSSD 0
@@ -68,6 +69,9 @@ DNSSD 0
 - `PTT ... RTS` keys the radio. To try receiving first, without any chance of transmitting,
   put a `#` in front of that line and remove it later. VOX must be off on the radio.
 - `TXDELAY 40` waits 400 ms after keying, because handhelds are slow to start sending.
+- `SLOTTIME 40` listens for 400 ms between tries for a free channel. Direwolf's own 100 ms is
+  shorter than a handheld takes to be heard, so two stations often start at once and neither
+  gets through. If you change `TXDELAY`, keep `SLOTTIME` at least as long.
 - Don't add beacon, digipeater or internet gateway lines (`PBEACON`, `DIGIPEAT`,
   `IGSERVER`): only the node should send.
 

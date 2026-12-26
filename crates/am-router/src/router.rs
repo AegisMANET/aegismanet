@@ -68,6 +68,15 @@
 //! times at most; a station that never answers stays heard-only until it is heard
 //! again after the back-off. Faster links keep the per-contact hellos.
 //!
+//! ## Copies
+//!
+//! The policy spreads copies of a bundle for a station out of reach to the neighbours
+//! met. While the destination itself is a neighbour that answers, bundles for it go
+//! only to it: copies to others would compete with the delivery for the same channel.
+//! A bundle whose flight to it failed is copied to others, and after two failures in a
+//! row so are the rest, until it answers. So are bundles that the link to it may not
+//! carry, and SOS bundles always.
+//!
 //! ## Batches on radio channels
 //!
 //! A half-duplex radio cannot hear an ack while it sends, and each turn of the channel
@@ -4632,6 +4641,24 @@ impl Router {
     fn pump(&mut self, now: u64, out: &mut Vec<Action>) {
         let over_share = self.check_shares(now);
         let keys: Vec<_> = self.contacts.keys().copied().collect();
+        // Which neighbours take their own bundles now, so that no copies of those go to
+        // others (see "Copies").
+        for (key, c) in &self.contacts {
+            let answering = c.hello_rcvd_ms.is_some()
+                && match c.failures {
+                    0 => now >= c.paused_until,
+                    // Often a collision: only the bundle that failed is copied.
+                    1 => true,
+                    _ => false,
+                }
+                && now >= c.sos_only_until
+                && !over_share.contains(&c.link)
+                && self
+                    .links
+                    .get(&c.link)
+                    .is_some_and(|l| l.may_transmit && l.interface != InterfaceKind::Backbone);
+            self.engine.set_answering(key.0, key.1, answering);
+        }
         for key in keys {
             let Some(c) = self.contacts.get(&key) else {
                 continue;

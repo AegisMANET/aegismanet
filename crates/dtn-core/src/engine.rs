@@ -182,6 +182,8 @@ struct Peer {
     served: Vec<(Option<NodeId>, u16), SERVED>,
     /// Bundles that failed on this link, held back so the others get their turn.
     deferred: Vec<Deferred, DEFERRED>,
+    /// The peer answers on this link (see [`Engine::set_answering`]).
+    answering: bool,
 }
 
 /// A bundle held back from one link after failing on it (see [`Engine::defer`]).
@@ -539,6 +541,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
                     channels: Vec::new(),
                     served: Vec::new(),
                     deferred: Vec::new(),
+                    answering: false,
                 })
                 .map_err(|_| Error::TooManyPeers)?;
         }
@@ -766,6 +769,9 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             }
             let delivery =
                 m.dst.is(peer) || m.dst.channel().is_some_and(|c| p.channels.contains(&c));
+            if !delivery && m.tier != Priority::Sos && self.goes_direct(m, now) {
+                continue;
+            }
             let mut handoff = false;
             if !delivery && (p.leaf || (self.leaf && m.id.src != me)) {
                 continue;
@@ -950,6 +956,33 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             }
         }
         d.failures
+    }
+
+    /// Whether `peer` answers what is sent to it over `carrier`. While it does, bundles
+    /// for it wait for that link, and no copies of them go to other neighbours: on a
+    /// shared channel those copies would compete with the delivery itself. A bundle
+    /// held back on the link (see [`Engine::defer`]), or that may not or cannot go on
+    /// it, is still copied to others, and so is every SOS. Off until set.
+    pub fn set_answering(&mut self, peer: NodeId, carrier: CarrierClass, answering: bool) {
+        if let Some(i) = self.slot(peer, carrier) {
+            self.peers[i].answering = answering;
+        }
+    }
+
+    /// `m` can go straight to its destination, over a link where it answers.
+    fn goes_direct(&self, m: &BundleMeta, now: Timestamp) -> bool {
+        self.peers.iter().any(|p| {
+            let Some(env) = p.env.filter(|_| p.answering && m.dst.is(p.id)) else {
+                return false;
+            };
+            let route = self.routing.rule(self.reg.mode, env.carrier, m.tier);
+            !p.held_back(&m.id, now)
+                && admit(m, &env, &self.reg).is_allowed()
+                && route.enabled
+                && route
+                    .size_cap(p.link.bitrate_bps, &p.link.air)
+                    .is_none_or(|cap| m.size <= cap)
+        })
     }
 
     /// The bundles held back on the link to `peer` over `carrier`.
@@ -1432,6 +1465,46 @@ mod tests {
         assert_eq!(a.next_for(n(2), lf, later).unwrap().meta.id, sos);
         a.tx_done(n(2), lf, true, later);
         assert_eq!(a.next_for(n(2), lf, later).unwrap().meta.id, first);
+    }
+
+    #[test]
+    fn no_copies_while_the_destination_answers() {
+        let reg = RegProfile::default();
+        let lf = CarrierClass::LicenceFree;
+        let mut a: Engine<Epidemic, 8, 4> = Engine::new(n(1), reg, Epidemic);
+        let mut b: Engine<Epidemic, 8, 4> = Engine::new(n(2), reg, Epidemic);
+        let mut c: Engine<Epidemic, 8, 4> = Engine::new(n(3), reg, Epidemic);
+        connect(&mut a, &mut b, LF);
+        connect(&mut a, &mut c, LF);
+        let t = Timestamp(10);
+        let send = |a: &mut Engine<Epidemic, 8, 4>, class, tier| {
+            let to = Destination::Node(n(2));
+            a.originate(to, class, tier, Protection::SignedOnly, 100, None, t)
+                .unwrap()
+                .id
+        };
+        let chat = send(&mut a, MessageClass::Chat, Priority::Civilian);
+        // What the third station is offered, without sending it.
+        let offered = |a: &mut Engine<Epidemic, 8, 4>, now| {
+            let o = a.next_for(n(3), lf, now).map(|o| o.meta.id);
+            a.tx_done(n(3), lf, false, now);
+            o
+        };
+        assert_eq!(offered(&mut a, t), Some(chat), "not known to answer");
+        a.set_answering(n(2), lf, true);
+        assert_eq!(offered(&mut a, t), None);
+        // The destination missed it: others may carry it while it is held back.
+        assert_eq!(a.next_for(n(2), lf, t).unwrap().meta.id, chat);
+        a.tx_done(n(2), lf, false, t);
+        a.defer(n(2), lf, chat, Failure::NoAnswer, t);
+        assert_eq!(offered(&mut a, t), Some(chat));
+        assert_eq!(offered(&mut a, Timestamp(10 + DEFER_BASE_MS)), None);
+        a.set_answering(n(2), lf, false);
+        assert_eq!(offered(&mut a, Timestamp(10 + DEFER_BASE_MS)), Some(chat));
+        // An SOS is always copied.
+        a.set_answering(n(2), lf, true);
+        let sos = send(&mut a, MessageClass::Sos, Priority::Sos);
+        assert_eq!(offered(&mut a, t), Some(sos));
     }
 
     #[test]
