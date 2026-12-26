@@ -1109,3 +1109,64 @@ async fn a_lost_piece_of_a_batch_goes_again_alone() {
     assert_eq!(c["pieces_resent"], 1, "{c}");
     assert_eq!(c["ack_timeouts"], 0, "{c}");
 }
+
+/// Messages for a neighbour that answers go to it alone: copies through the other
+/// stations in range would only take the channel from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_neighbour_that_answers_gets_its_messages_without_copies_to_others() {
+    let (ns, _log) = nodes(3, lossless()).await;
+    until("contacts", 90, || {
+        ns.iter().all(|n| open_contacts(n) == 2).then_some(())
+    })
+    .await;
+    let ids: Vec<_> = (0..3)
+        .map(|i| {
+            let s = chat(&ns[1], 60 + i);
+            ns[0].submit(&Principal::user("u"), s, None).unwrap().id
+        })
+        .collect();
+    until("all delivered and acked", 60, || {
+        ids.iter()
+            .all(|id| ns[0].message(id).unwrap().state == Lifecycle::Delivered)
+            .then_some(())
+    })
+    .await;
+    let c = counters(&ns[0]);
+    assert_eq!(c["bundles_sent"], 3, "{c}");
+    assert_eq!(counters(&ns[2])["stored_for_others"], 0);
+    for n in ns {
+        n.shutdown();
+    }
+}
+
+/// Once the destination stops answering, another station gets a copy to carry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_neighbour_that_stops_answering_is_reached_through_others() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let silent = Arc::new(AtomicBool::new(false));
+    let s = silent.clone();
+    let loss: Loss = Arc::new(move |from, _, _, _| {
+        if from == 1 && s.load(Ordering::Relaxed) {
+            Fate::Lost
+        } else {
+            Fate::Arrives
+        }
+    });
+    let (ns, _log) = nodes(3, loss).await;
+    until("contacts", 90, || {
+        ns.iter().all(|n| open_contacts(n) == 2).then_some(())
+    })
+    .await;
+    silent.store(true, Ordering::Relaxed);
+    ns[0]
+        .submit(&Principal::user("u"), chat(&ns[1], 100), None)
+        .unwrap();
+    until("a copy at the third station", 90, || {
+        (counters(&ns[2])["stored_for_others"] == 1).then_some(())
+    })
+    .await;
+    assert_eq!(counters(&ns[0])["flights_given_up"], 1);
+    for n in ns {
+        n.shutdown();
+    }
+}
