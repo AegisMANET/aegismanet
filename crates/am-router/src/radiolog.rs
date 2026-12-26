@@ -409,6 +409,18 @@ impl RadioLog {
         );
     }
 
+    /// A frame just logged for `peer` was a batch of `n` bundles.
+    pub fn batch(&mut self, peer: NodeId, dir: Dir, n: usize) {
+        if let Some(s) = self.stations.get_mut(&peer) {
+            match dir {
+                Dir::Sent => s.bundles_tx += n as u64,
+                Dir::Received => s.bundles_rx += n as u64,
+                Dir::Overheard => return,
+            }
+            self.dirty = true;
+        }
+    }
+
     /// A message sent to `peer` was never acknowledged.
     pub fn lost(&mut self, peer: NodeId) {
         if let Some(s) = self.stations.get_mut(&peer) {

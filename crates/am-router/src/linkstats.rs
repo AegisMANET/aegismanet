@@ -125,7 +125,7 @@ impl LinkStats {
         };
         // Bundles (whole or in pieces) are payload; everything else is overhead.
         let payload = |m: &BTreeMap<&'static str, Count>| {
-            ["bundle", "fragment"]
+            ["bundle", "batch", "fragment"]
                 .iter()
                 .filter_map(|k| m.get(k))
                 .map(|c| c.bytes)

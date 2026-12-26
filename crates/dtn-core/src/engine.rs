@@ -7,6 +7,9 @@
 //!    A peer may be reachable over several links at once, one per carrier class.
 //! 3. Whenever the link is free, [`Engine::next_for`] yields the next bundle to send.
 //! 4. [`Engine::tx_done`] reports whether that transmission succeeded.
+//!    A link that sends several bundles before it waits for an answer asks for the
+//!    others with [`Engine::next_alongside`] and settles each with
+//!    [`Engine::tx_done_for`].
 //! 5. Arriving bundles go to [`Engine::receive`].
 //! 6. [`Engine::contact_down`] closes the link; [`Engine::tick`] purges expired bundles.
 //!
@@ -158,6 +161,9 @@ struct InFlight {
     prior: u16,
 }
 
+/// Most bundles in flight at once on one link (see [`Engine::next_alongside`]).
+pub const BATCH: usize = 4;
+
 /// Bundles learned to be at a peer during one contact (beyond its hello summary).
 const LEARNED: usize = 64;
 
@@ -168,7 +174,7 @@ struct Peer {
     env: Option<Envelope>,
     summary: Summary,
     learned: Vec<u64, LEARNED>,
-    in_flight: Option<InFlight>,
+    in_flight: Vec<InFlight, BATCH>,
     leaf: bool,
     channels: Vec<u32, CHANNELS>,
     /// Bundles sent on this link so far, by the neighbour they came from, for fair
@@ -528,7 +534,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
                     env: None,
                     summary: Summary::default(),
                     learned: Vec::new(),
-                    in_flight: None,
+                    in_flight: Vec::new(),
                     leaf: false,
                     channels: Vec::new(),
                     served: Vec::new(),
@@ -647,8 +653,8 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
     pub fn contact_down(&mut self, peer: NodeId, carrier: CarrierClass, now: Timestamp) {
         if let Some(pos) = self.slot(peer, carrier) {
             let p = self.peers.swap_remove(pos);
-            if let Some(f) = p.in_flight {
-                self.release(&f);
+            for f in &p.in_flight {
+                self.release(f);
             }
             if !self.peers.iter().any(|q| q.id == peer) {
                 self.policy.on_contact_down(peer, now);
@@ -681,14 +687,38 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         tier: Priority,
         now: Timestamp,
     ) -> Option<Offer> {
-        let me = self.me;
-        let reg = self.reg;
         let si = self.slot(peer, carrier)?;
-        let p = &self.peers[si];
-        let env = p.env?;
-        if p.in_flight.is_some() {
+        if !self.peers[si].in_flight.is_empty() {
             return None;
         }
+        self.pick(si, tier, u32::MAX, now)
+    }
+
+    /// Another bundle to send to `peer` over `carrier` together with those already in
+    /// flight there, of tier `tier` or more urgent and with a payload of at most
+    /// `max_size` bytes. At most [`BATCH`] are in flight on a link.
+    pub fn next_alongside(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        tier: Priority,
+        max_size: u32,
+        now: Timestamp,
+    ) -> Option<Offer> {
+        let si = self.slot(peer, carrier)?;
+        if self.peers[si].in_flight.is_full() {
+            return None;
+        }
+        self.pick(si, tier, max_size, now)
+    }
+
+    /// The best bundle for the link in slot `si`, now in flight there.
+    fn pick(&mut self, si: usize, tier: Priority, max_size: u32, now: Timestamp) -> Option<Offer> {
+        let me = self.me;
+        let reg = self.reg;
+        let p = &self.peers[si];
+        let peer = p.id;
+        let env = p.env?;
         let ctx = Ctx {
             me,
             peer,
@@ -698,7 +728,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         let busy_elsewhere = |id: &BundleId| {
             self.peers
                 .iter()
-                .any(|q| q.id == peer && q.in_flight.is_some_and(|f| f.id == *id))
+                .any(|q| q.id == peer && q.in_flight.iter().any(|f| f.id == *id))
         };
         // (ordering key, offer, tokens given, handoff, upstream neighbour)
         type Candidate = (
@@ -713,7 +743,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             if m.is_expired(now) || m.copies == 0 || p.knows(d) || busy_elsewhere(&m.id) {
                 continue;
             }
-            if m.tier > tier || p.held_back(&m.id, now) {
+            if m.tier > tier || m.size > max_size || p.held_back(&m.id, now) {
                 continue;
             }
             if m.hop_limit != 0 && m.hops >= m.hop_limit {
@@ -834,7 +864,8 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
                 }
             }
         }
-        self.peers[si].in_flight = Some(InFlight {
+        // The callers checked that there is room.
+        let _ = self.peers[si].in_flight.push(InFlight {
             id: offer.meta.id,
             give,
             delivery: offer.delivery,
@@ -929,14 +960,35 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
     }
 
     /// The transmission started by the last [`Engine::next_for`] to `peer` over
-    /// `carrier` finished.
+    /// `carrier` finished. Bundles sent with it ([`Engine::next_alongside`]) finish
+    /// with the same outcome, unless settled before with [`Engine::tx_done_for`].
     pub fn tx_done(&mut self, peer: NodeId, carrier: CarrierClass, ok: bool, now: Timestamp) {
+        while let Some(id) = self
+            .slot(peer, carrier)
+            .and_then(|i| self.peers[i].in_flight.first())
+            .map(|f| f.id)
+        {
+            self.tx_done_for(peer, carrier, id, ok, now);
+        }
+    }
+
+    /// The transmission of bundle `id` to `peer` over `carrier` finished; others in
+    /// flight there stay so.
+    pub fn tx_done_for(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        id: BundleId,
+        ok: bool,
+        now: Timestamp,
+    ) {
         let Some(i) = self.slot(peer, carrier) else {
             return;
         };
-        let Some(f) = self.peers[i].in_flight.take() else {
+        let Some(pos) = self.peers[i].in_flight.iter().position(|f| f.id == id) else {
             return;
         };
+        let f = self.peers[i].in_flight.remove(pos);
         if !ok {
             self.release(&f);
             return;
@@ -1663,6 +1715,59 @@ mod tests {
         connect(&mut a, &mut b, LF);
         assert_eq!(pump(&mut a, &mut b), 1, "only the SOS bundle");
         assert!(b.store().iter().all(|m| m.tier == Priority::Sos));
+    }
+
+    #[test]
+    fn several_bundles_go_together_and_settle_one_by_one() {
+        let reg = RegProfile::default();
+        let mut a: Engine<SprayAndWait, 8, 4> = Engine::new(n(1), reg, SprayAndWait { copies: 8 });
+        let mut b: Engine<SprayAndWait, 8, 4> = Engine::new(n(2), reg, SprayAndWait { copies: 8 });
+        let lf = CarrierClass::LicenceFree;
+        let t = Timestamp(1);
+        connect(&mut a, &mut b, LF);
+        let mut send = |to, size| {
+            a.originate(
+                Destination::Node(n(to)),
+                MessageClass::Chat,
+                Priority::Civilian,
+                Protection::SignedOnly,
+                size,
+                None,
+                t,
+            )
+            .unwrap()
+        };
+        let relayed = send(9, 100);
+        let direct = send(2, 100);
+        let big = send(2, 900);
+        let first = a.next_for(n(2), lf, t).unwrap();
+        assert_ne!(first.meta.id, relayed.id, "deliveries before relays");
+        // One at a time unless asked for more.
+        assert!(a.next_for(n(2), lf, t).is_none());
+        let mut got: Vec<BundleId, BATCH> = Vec::new();
+        got.push(first.meta.id).unwrap();
+        // Nothing as urgent as asked for.
+        assert!(a
+            .next_alongside(n(2), lf, Priority::Responder, 200, t)
+            .is_none());
+        while let Some(o) = a.next_alongside(n(2), lf, Priority::Civilian, 200, t) {
+            got.push(o.meta.id).unwrap();
+        }
+        // Not the big one, unless it went first.
+        assert!(!got[1..].contains(&big.id));
+        assert!(got.contains(&relayed.id) && got.contains(&direct.id));
+        // Half the relayed bundle's copies are promised; a failure gives them back.
+        assert_eq!(a.store().get(&relayed.id).unwrap().copies, 4);
+        a.tx_done_for(n(2), lf, relayed.id, false, t);
+        assert_eq!(a.store().get(&relayed.id).unwrap().copies, 8);
+        assert!(a.next_for(n(2), lf, t).is_none(), "others still in flight");
+        a.tx_done_for(n(2), lf, direct.id, true, t);
+        assert!(!a.store().contains(&direct.id), "delivered");
+        // The rest finish together.
+        a.tx_done(n(2), lf, false, t);
+        assert!(a.next_for(n(2), lf, t).is_some());
+        a.contact_down(n(2), lf, t);
+        assert_eq!(a.store().get(&relayed.id).unwrap().copies, 8);
     }
 
     #[test]

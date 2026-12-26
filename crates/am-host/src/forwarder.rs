@@ -128,16 +128,17 @@ pub enum ForwarderInput<'a> {
 pub enum Action {
     /// Queue frames on a link. They go out together, in order, with nothing between
     /// them (the pieces of one fragmented frame), or not at all. The runtime drops them
-    /// if the link's envelope refuses them, when `message` is given if the policy does
-    /// not admit that message to the link, or if the link's queue is too full for
+    /// if the link's envelope refuses them, if the policy does not admit every one of
+    /// `messages` to the link, or if the link's queue is too full for
     /// `class`.
     Transmit {
         /// Link.
         link: LinkId,
         /// The frames, each within the link's MTU.
         frames: Vec<Vec<u8>>,
-        /// The message the frames carry, for admission and lifecycle.
-        message: Option<Box<MessageRecord>>,
+        /// The messages the frames carry, for admission and lifecycle (none for control
+        /// frames, several when they go out together).
+        messages: Vec<MessageRecord>,
         /// How urgent: the queue sends urgent units first.
         class: crate::txq::TxClass,
         /// A unit still queued with the same key is replaced by this one. Keyed units
@@ -322,14 +323,14 @@ impl FloodTest {
 
     fn send(b: &TestBundle, links: &[LinkView], except: Option<&LinkId>) -> Vec<Action> {
         let frame = b.encode();
-        let rec = Box::new(Self::to_record(b, Flow::Outbound, Lifecycle::Queued));
+        let rec = Self::to_record(b, Flow::Outbound, Lifecycle::Queued);
         links
             .iter()
             .filter(|l| Some(&l.id) != except && l.envelope.may_transmit)
             .map(|l| Action::Transmit {
                 link: l.id.clone(),
                 frames: vec![frame.clone()],
-                message: Some(rec.clone()),
+                messages: vec![rec.clone()],
                 class: crate::txq::TxClass::Bulk,
                 key: None,
             })

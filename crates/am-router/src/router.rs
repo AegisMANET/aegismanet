@@ -8,8 +8,8 @@
 //! - a contact `(peer, carrier)` is opened with `Hello`s and sends on one link, the best
 //!   one to that peer for that carrier (Ethernet before Wi-Fi); bundles and hellos from
 //!   the peer may arrive on any of its links;
-//! - one bundle is in flight per contact and is released only by the peer's `Ack`, so a
-//!   lost frame means a retry, never a lost copy;
+//! - one bundle, or on radio links one batch of them, is in flight per contact and is
+//!   released only by the peer's `Ack`, so a lost frame means a retry, never a lost copy;
 //! - a contact closes when its link goes down or the peer is silent for three refresh
 //!   intervals, and moves to another link to the same peer if there is one.
 //!
@@ -67,6 +67,28 @@
 //! unanswered hello is sent again after 3 s, doubling each time (with jitter), five
 //! times at most; a station that never answers stays heard-only until it is heard
 //! again after the back-off. Faster links keep the per-contact hellos.
+//!
+//! ## Batches on radio channels
+//!
+//! A half-duplex radio cannot hear an ack while it sends, and each turn of the channel
+//! costs a wait, a key-up and a tail: at 1200 bit/s often more than the ack itself. So
+//! when several bundles wait for one neighbour on a radio link with a known bit rate,
+//! the router sends up to [`RouterConfig::radio_batch`] of them, or about
+//! [`BATCH_AIR_MS`] of airtime, as one [`Body::Batch`], then listens for one ack that
+//! gives a status for each.
+//!
+//! - A batch longer than the MTU goes in pieces like any long frame, and only the
+//!   pieces the receiver lacks are sent again. If no answer comes at all, the last
+//!   piece goes again: the receiver answers it with its ack if it has the batch, or
+//!   with the pieces it holds.
+//! - After an ack time-out the contact goes back to one bundle at a time, and doubles
+//!   with each clean exchange.
+//! - A batch holds bundles of one tier. SOS bundles always go on their own, so that
+//!   none waits for the rest of a batch to arrive. An SOS for the same neighbour does
+//!   wait for a batch already in flight, as it does for a long message; one for
+//!   another neighbour goes between its pieces.
+//! - Only neighbours whose hellos say they read batches get them. Links with working
+//!   slots send bundles one at a time.
 //!
 //! ## Sealed frames
 //!
@@ -260,6 +282,14 @@ const ONE_WAY_AFTER: u32 = 4;
 /// How long an ack for a flight that was given up is still taken.
 const LATE_ACK_MS: u64 = 120_000;
 const GC_MS: u64 = 10_000;
+/// Longest a batch may hold a radio channel, by estimate with one key-up, before the
+/// router listens for the ack (see "Batches on radio channels").
+const BATCH_AIR_MS: u64 = 7_000;
+/// Fields of a bundle in a batch beyond its message body, bytes: about the least, for
+/// picking bundles that may fit. What really fits is checked once each is encoded.
+const BATCH_ITEM_OVERHEAD: usize = 100;
+/// Batch number and count, and the frame header and seal around them, bytes.
+const BATCH_OVERHEAD: usize = 24;
 /// Links this fast or faster carry node names whatever their carrier class.
 pub const NAME_MIN_BPS: u64 = 250_000;
 /// Most node names kept; the longest unheard are forgotten first.
@@ -485,8 +515,8 @@ impl crate::wire::Directory for LinkDir<'_> {
 /// air (an upper figure for version 3 frames).
 const BUNDLE_OVERHEAD_BYTES: usize = 200;
 
-/// A frame kept back by the slot logic: its body and the message it carries.
-type HeldFrame = (Body, Option<MessageRecord>);
+/// A frame kept back by the slot logic: its body and the messages it carries.
+type HeldFrame = (Body, Vec<MessageRecord>);
 
 /// The single frequency a link is on, if its capabilities name exactly one, or, on a
 /// link with working slots, its calling channel (listed first).
@@ -591,15 +621,26 @@ struct KnownName {
 
 #[derive(Debug, Clone)]
 struct Flight {
-    id: BundleId,
+    /// The bundles, in the order sent, and whether the peer is each one's destination.
+    /// One, or several in a batch.
+    items: Vec<(BundleId, bool)>,
+    /// The batch's number, if it is one.
+    batch: Option<u16>,
+    /// Its key in the link's transmit queue.
+    key: u64,
+    /// It carries an SOS.
+    sos: bool,
     /// When the ack is due: the estimated end of the last send on air, plus the ack's
     /// airtime and an allowance that doubles with each send.
     deadline_ms: u64,
     /// Times sent in this flight. An ack for any of them ends it.
     sends: u8,
-    delivery: bool,
+    /// Pieces of it had to be sent again.
+    repaired: bool,
     /// What went out, for a resend.
-    wire: Box<WireBundle>,
+    body: Body,
+    /// Message bytes in it.
+    payload: usize,
     /// Its estimated airtime, ms (0 off radio).
     air_ms: u64,
     /// When the current copy was queued, and whether it has left the link's queue. A
@@ -610,15 +651,26 @@ struct Flight {
     /// When the bundle went in pieces: their message number and the pieces, so that
     /// only those the receiver lacks are sent again (issue 65).
     frag: Option<(u32, Vec<Vec<u8>>)>,
-    admit: Box<MessageRecord>,
+    admit: Vec<MessageRecord>,
 }
 
 /// A flight given up without an ack: an ack that still comes is taken until `until_ms`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Lost {
-    id: BundleId,
-    delivery: bool,
+    items: Vec<(BundleId, bool)>,
+    batch: Option<u16>,
     until_ms: u64,
+}
+
+/// The ack this node gave for the last batch from a neighbour, to give again if it was
+/// lost.
+#[derive(Debug, Clone)]
+struct BatchAck {
+    num: u16,
+    codes: Vec<u8>,
+    /// The message number of the batch's pieces, if it came in pieces.
+    msg: Option<u32>,
+    at_ms: u64,
 }
 
 /// A neighbour whose hellos say it is an internet gateway.
@@ -665,6 +717,10 @@ struct Contact {
     failures: u32,
     /// The last flight given up, whose ack is still welcome.
     lost: Option<Lost>,
+    /// The peer's hellos say it reads batches.
+    peer_batches: bool,
+    /// Most bundles in the next flight here, within the configured limit.
+    batch: usize,
 }
 
 /// Pause before offering a contact another bundle after `failures` flights in a row
@@ -711,6 +767,10 @@ struct Counters {
     unresolved_frames: u64,
     /// Bundles sent again in the same flight after an ack time-out.
     bundle_resends: u64,
+    /// Batches sent and received, and acks for one given again.
+    batches_sent: u64,
+    batches_received: u64,
+    batch_acks_repeated: u64,
     /// Flights given up after their last send went unacknowledged.
     flights_given_up: u64,
     /// Acks that came after their flight was given up, and were taken.
@@ -856,6 +916,10 @@ pub struct Router {
     /// The message number and pieces of the last frame [`Router::send`] cut into
     /// pieces for one peer, kept for selective repeat (issue 65).
     last_frag: Option<(u32, Vec<Vec<u8>>)>,
+    /// Number of the last batch sent.
+    batch_num: u16,
+    /// The last batch ack given to each neighbour.
+    batch_acks: BTreeMap<NodeId, BatchAck>,
     /// The last frame [`Router::send`] refused was too large for the link.
     too_large: bool,
     started_ms: u64,
@@ -1226,6 +1290,8 @@ impl Router {
             frag_msg: 0,
             last_air_ms: 0,
             last_frag: None,
+            batch_num: 0,
+            batch_acks: BTreeMap::new(),
             too_large: false,
             started_ms: now,
             last_gc_ms: now,
@@ -1712,6 +1778,18 @@ impl Router {
         admit: Option<MessageRecord>,
         out: &mut Vec<Action>,
     ) -> bool {
+        self.send_all(link, to, body, admit.into_iter().collect(), out)
+    }
+
+    /// As [`Router::send`], for a body that carries any number of messages.
+    fn send_all(
+        &mut self,
+        link: &LinkId,
+        to: [u8; 16],
+        body: Body,
+        admit: Vec<MessageRecord>,
+        out: &mut Vec<Action>,
+    ) -> bool {
         self.last_air_ms = 0;
         self.last_frag = None;
         self.too_large = false;
@@ -1839,7 +1917,7 @@ impl Router {
         to: [u8; 16],
         kind: &'static str,
         pieces: Vec<Vec<u8>>,
-        admit: Option<MessageRecord>,
+        admit: Vec<MessageRecord>,
         class: TxClass,
         key: Option<u64>,
         is_ident: bool,
@@ -1848,7 +1926,6 @@ impl Router {
         let Some(carrier) = self.links.get(link).map(|l| l.carrier) else {
             return;
         };
-        let admit = admit.map(Box::new);
         if !is_ident {
             if let Some(info) = self.links.get_mut(link) {
                 info.last_tx_ms = self.now_ms;
@@ -1904,7 +1981,7 @@ impl Router {
         out.push(Action::Transmit {
             link: link.clone(),
             frames: pieces,
-            message: admit,
+            messages: admit,
             class,
             key,
         });
@@ -1966,6 +2043,10 @@ impl Router {
                 .collect(),
             views: self.view_tags(now),
             area: self.own_area(link, gateway),
+            // Said where they are used, so other links' hellos stay as they were.
+            batches: self.links.get(link).is_some_and(|l| {
+                crate::radiolog::is_radio(l.carrier) && l.bitrate_bps > 0 && l.slots.is_none()
+            }),
         }
     }
 
@@ -2041,6 +2122,8 @@ impl Router {
             send_key: false,
             failures: 0,
             lost: None,
+            peer_batches: false,
+            batch: dtn_core::BATCH,
         });
         c.link = link.clone();
         c.hello_sent_ms = now;
@@ -2275,6 +2358,8 @@ impl Router {
                 send_key: false,
                 failures: 0,
                 lost: None,
+                peer_batches: false,
+                batch: dtn_core::BATCH,
             },
         );
         tracing::info!(peer = %hex(peer), %link, "leaf contact open");
@@ -2563,6 +2648,9 @@ impl Router {
                 piece,
             } => {
                 let to_me = f.to == self.me.0;
+                if to_me && self.batch_piece_again(link, peer, msg, index + 1 == count, now, out) {
+                    return;
+                }
                 let whole = self
                     .links
                     .get_mut(link)
@@ -2582,9 +2670,19 @@ impl Router {
                     // Count the joined frame's bytes once, as the pieces already were.
                     self.stats.frames_in -= 1;
                     self.stats.bytes_in -= whole.len() as u64;
-                    if Frame::decode(&whole).is_some_and(|g| !matches!(g.body, Body::Frag { .. })) {
+                    let body = Frame::decode(&whole).map(|g| g.body);
+                    if body
+                        .as_ref()
+                        .is_some_and(|b| !matches!(b, Body::Frag { .. }))
+                    {
                         self.rejoined = true;
                         self.frame(link, &whole, meta, now, out);
+                    }
+                    if let Some(Body::Batch { num, .. }) = body {
+                        // Any of these pieces again means that our ack was lost.
+                        if let Some(a) = self.batch_acks.get_mut(&peer).filter(|a| a.num == num) {
+                            a.msg = Some(msg);
+                        }
                     }
                 }
             }
@@ -2625,6 +2723,10 @@ impl Router {
                 self.overheard(peer, link, now, out);
                 self.on_bundle(peer, carrier, link, *b, now, out);
             }
+            Body::Batch { num, bundles } => {
+                self.overheard(peer, link, now, out);
+                self.on_batch(peer, carrier, link, num, bundles, now, out);
+            }
             Body::Ack {
                 src,
                 seq,
@@ -2634,6 +2736,17 @@ impl Router {
             } => {
                 if let Some(have) = have {
                     self.on_piece_report(peer, carrier, src, seq, &have, now, out);
+                }
+            }
+            Body::Ack {
+                src,
+                seq,
+                status: AckStatus::Batch,
+                have,
+                ..
+            } => {
+                if let (true, Ok(num)) = (src == self.me.0, u16::try_from(seq)) {
+                    self.on_batch_ack(peer, num, &have.unwrap_or_default(), now, out);
                 }
             }
             Body::Ack {
@@ -2809,6 +2922,10 @@ impl Router {
             self.peer_views.insert(peer, wh.views.clone());
         }
         let key = (peer, carrier);
+        if self.contacts.get(&key).and_then(|c| c.peer_session) != Some(wh.session) {
+            // It numbers its frames afresh.
+            self.batch_acks.remove(&peer);
+        }
         if !wh.refresh
             && !self.shared(link)
             && self
@@ -2953,6 +3070,7 @@ impl Router {
             c.hello_rcvd_ms = Some(now);
             c.peer_leaf = wh.leaf;
             c.peer_channels = wh.channels.len();
+            c.peer_batches = wh.batches;
             if first {
                 c.logged_open = true;
                 tracing::info!(peer = %hex(peer), link = %c.link, carrier = carrier_name(carrier), "contact open");
@@ -2983,13 +3101,113 @@ impl Router {
         out: &mut Vec<Action>,
     ) {
         let (src, seq) = (w.src(), w.seq);
+        let status = self.take_bundle(peer, carrier, link, w, now, out);
+        self.send(
+            link,
+            peer.0,
+            Body::Ack {
+                src,
+                seq,
+                status,
+                have: None,
+                sig: None,
+            },
+            None,
+            out,
+        );
+    }
+
+    /// Several bundles from `peer` in one frame: take each, then answer once.
+    #[allow(clippy::too_many_arguments)]
+    fn on_batch(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        link: &LinkId,
+        num: u16,
+        bundles: Vec<Result<WireBundle, AckStatus>>,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        self.stats.batches_received += 1;
+        if crate::radiolog::is_radio(carrier) {
+            self.radio
+                .batch(peer, crate::radiolog::Dir::Received, bundles.len());
+        }
+        let codes = bundles
+            .into_iter()
+            .map(|b| match b {
+                Ok(w) => self.take_bundle(peer, carrier, link, w, now, out),
+                Err(status) => status,
+            })
+            .map(AckStatus::code)
+            .collect();
+        self.batch_acks.insert(
+            peer,
+            BatchAck {
+                num,
+                codes,
+                msg: None,
+                at_ms: now,
+            },
+        );
+        self.send_batch_ack(link, peer, out);
+    }
+
+    /// Give `peer` the ack for its last batch.
+    fn send_batch_ack(&mut self, link: &LinkId, peer: NodeId, out: &mut Vec<Action>) {
+        let Some(a) = self.batch_acks.get(&peer) else {
+            return;
+        };
+        let body = Body::Ack {
+            src: peer.0,
+            seq: u32::from(a.num),
+            status: AckStatus::Batch,
+            have: Some(a.codes.clone()),
+            sig: None,
+        };
+        self.send(link, peer.0, body, None, out);
+    }
+
+    /// Whether a piece from `peer` belongs to the batch it last sent, which arrived
+    /// whole: then our ack was lost, and goes again on the last piece.
+    fn batch_piece_again(
+        &mut self,
+        link: &LinkId,
+        peer: NodeId,
+        msg: u32,
+        last: bool,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let again = self
+            .batch_acks
+            .get(&peer)
+            .is_some_and(|a| a.msg == Some(msg) && now.saturating_sub(a.at_ms) < LATE_ACK_MS);
+        if again && last {
+            self.stats.batch_acks_repeated += 1;
+            self.send_batch_ack(link, peer, out);
+        }
+        again
+    }
+
+    /// Take in one bundle from `peer`; the status is for the ack.
+    fn take_bundle(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        link: &LinkId,
+        w: WireBundle,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) -> AckStatus {
         let checked = w
             .verify()
             .then(|| crate::payload::decode(&w))
             .flatten()
             .and_then(|p| meta_of(&w, &p).map(|m| (p, m)))
             .map(|(p, m)| (p, self.restamp_leaf(link, peer, m)));
-        let status = match checked {
+        match checked {
             None => {
                 self.stats.invalid += 1;
                 tracing::warn!(peer = %hex(peer), "bundle with a bad signature or encoding dropped");
@@ -3049,20 +3267,7 @@ impl Router {
                     }
                 }
             }
-        };
-        self.send(
-            link,
-            peer.0,
-            Body::Ack {
-                src,
-                seq,
-                status,
-                have: None,
-                sig: None,
-            },
-            None,
-            out,
-        );
+        }
     }
 
     /// A bundle a leaf originated, arriving on its leaf link, gets this router's copy
@@ -3080,6 +3285,7 @@ impl Router {
         m
     }
 
+    /// The ack for a bundle that went on its own.
     fn on_ack(
         &mut self,
         peer: NodeId,
@@ -3088,15 +3294,43 @@ impl Router {
         now: u64,
         out: &mut Vec<Action>,
     ) {
-        let Some((&key, _)) = self
-            .contacts
-            .iter()
-            .find(|((p, _), c)| *p == peer && c.flight.as_ref().is_some_and(|f| f.id == id))
-        else {
-            self.on_late_ack(peer, id, status, now, out);
-            return;
+        let is_it = |batch: Option<u16>, items: &[(BundleId, bool)]| {
+            batch.is_none() && items.first().is_some_and(|(i, _)| *i == id)
         };
-        let Some(c) = self.contacts.get_mut(&key) else {
+        self.on_receipt(peer, is_it, &[status], now, out);
+    }
+
+    /// The one ack for a batch: a status code for each of its bundles, in order.
+    fn on_batch_ack(
+        &mut self,
+        peer: NodeId,
+        num: u16,
+        codes: &[u8],
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        // One we do not know is a no.
+        let statuses: Vec<_> = codes
+            .iter()
+            .map(|c| AckStatus::from_code(*c).unwrap_or(AckStatus::Rejected))
+            .collect();
+        self.on_receipt(peer, |batch, _| batch == Some(num), &statuses, now, out);
+    }
+
+    /// The peer answered the flight that `is_it` picks out, by its batch number and
+    /// bundles, with a status for each bundle.
+    fn on_receipt(
+        &mut self,
+        peer: NodeId,
+        is_it: impl Fn(Option<u16>, &[(BundleId, bool)]) -> bool,
+        statuses: &[AckStatus],
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        let Some((&key, c)) = self.contacts.iter_mut().find(|((p, _), c)| {
+            *p == peer && c.flight.as_ref().is_some_and(|f| is_it(f.batch, &f.items))
+        }) else {
+            self.on_late_receipt(peer, is_it, statuses, now, out);
             return;
         };
         let Some(flight) = c.flight.take() else {
@@ -3105,85 +3339,104 @@ impl Router {
         // A resend still waiting in the link's queue is not needed any more.
         out.push(Action::Withdraw {
             link: c.link.clone(),
-            key: bundle_tx_key(peer.0, &flight.wire),
+            key: flight.key,
         });
-        let ok = status.taken();
-        if ok && crate::radiolog::is_radio(key.1) {
-            self.radio.confirmed(now, peer);
-        }
-        if ok {
+        let taken = statuses.iter().filter(|s| s.taken()).count();
+        if taken > 0 {
             if c.failures >= ONE_WAY_AFTER {
                 self.notices.push(no_acks_cleared(&c.link, peer));
             }
-            c.sent += 1;
+            c.sent += taken as u64;
             c.failures = 0;
             c.lost = None;
-        } else if status == AckStatus::UnknownKey {
+            if flight.sends == 1 && !flight.repaired {
+                c.batch = (c.batch * 2).min(dtn_core::BATCH);
+            }
+        }
+        if statuses.contains(&AckStatus::UnknownKey) {
             // Send it again at once, with our key.
             c.send_key = true;
         }
-        let dst = self.engine.store().get(&id).map(|m| m.dst);
-        self.engine.tx_done(peer, key.1, ok, ts(now));
-        if !ok {
-            if status != AckStatus::UnknownKey {
+        for (i, (id, delivery)) in flight.items.iter().enumerate() {
+            let Some(&status) = statuses.get(i) else {
+                // Not in the answer: offered again.
+                self.engine.tx_done_for(peer, key.1, *id, false, ts(now));
+                continue;
+            };
+            if status.taken() && crate::radiolog::is_radio(key.1) {
+                self.radio.confirmed(now, peer);
+            }
+            let dst = self.engine.store().get(id).map(|m| m.dst);
+            self.engine
+                .tx_done_for(peer, key.1, *id, status.taken(), ts(now));
+            if status.taken() {
+                self.stats.bundles_acked += 1;
+                if !self.engine.store().contains(id) {
+                    self.unhold(id);
+                }
+                self.report_taken(*id, *delivery, dst, out);
+            } else if status != AckStatus::UnknownKey {
                 // A definite no: not this bundle to this peer again during this
                 // contact; the next one goes at once (issue 66).
                 self.engine
-                    .defer(peer, key.1, id, dtn_core::Failure::Refused, ts(now));
+                    .defer(peer, key.1, *id, dtn_core::Failure::Refused, ts(now));
                 self.stats.bundles_refused_by_peer += 1;
-                tracing::info!(peer = %hex(peer), id = %short(&id), ?status, "peer refused a bundle; not offering it again on this contact");
+                tracing::info!(peer = %hex(peer), id = %short(id), ?status, "peer refused a bundle; not offering it again on this contact");
             }
-            return;
         }
-        self.stats.bundles_acked += 1;
-        if !self.engine.store().contains(&id) {
-            self.unhold(&id);
-        }
-        self.report_taken(id, flight.delivery, dst, out);
     }
 
     /// An ack with no flight open for it: taken if it is for the flight given up last
     /// on that contact (it was slower than the time-out, not lost).
-    fn on_late_ack(
+    fn on_late_receipt(
         &mut self,
         peer: NodeId,
-        id: BundleId,
-        status: AckStatus,
+        is_it: impl Fn(Option<u16>, &[(BundleId, bool)]) -> bool,
+        statuses: &[AckStatus],
         now: u64,
         out: &mut Vec<Action>,
     ) {
-        let Some((&key, _)) = self.contacts.iter().find(|((p, _), c)| {
-            *p == peer && c.lost.is_some_and(|l| l.id == id && now <= l.until_ms)
+        let Some((&key, c)) = self.contacts.iter_mut().find(|((p, _), c)| {
+            *p == peer
+                && c.lost
+                    .as_ref()
+                    .is_some_and(|l| is_it(l.batch, &l.items) && now <= l.until_ms)
         }) else {
-            return;
-        };
-        let Some(c) = self.contacts.get_mut(&key) else {
             return;
         };
         let Some(lost) = c.lost.take() else {
             return;
         };
-        if !status.taken() {
+        let taken: Vec<_> = lost
+            .items
+            .iter()
+            .zip(statuses)
+            .filter(|(_, s)| s.taken())
+            .map(|(i, _)| *i)
+            .collect();
+        if taken.is_empty() {
             return;
         }
         if c.failures >= ONE_WAY_AFTER {
             self.notices.push(no_acks_cleared(&c.link, peer));
         }
-        c.sent += 1;
+        c.sent += taken.len() as u64;
         c.failures = 0;
         c.paused_until = c.paused_until.min(now);
         self.stats.late_acks += 1;
-        if crate::radiolog::is_radio(key.1) {
-            self.radio.confirmed(now, peer);
+        for (id, delivery) in taken {
+            if crate::radiolog::is_radio(key.1) {
+                self.radio.confirmed(now, peer);
+            }
+            let dst = self.engine.store().get(&id).map(|m| m.dst);
+            // The flight was given up, so the engine still holds the copy. If the peer
+            // was the destination, it has done its job.
+            if delivery && dst.is_some_and(|d| d.node() == Some(peer)) {
+                self.engine.discard(&id);
+                self.unhold(&id);
+            }
+            self.report_taken(id, delivery, dst, out);
         }
-        let dst = self.engine.store().get(&id).map(|m| m.dst);
-        // The flight was given up, so the engine still holds the copy. If the peer was
-        // the destination, it has done its job.
-        if lost.delivery && dst.is_some_and(|d| d.node() == Some(peer)) {
-            self.engine.discard(&id);
-            self.unhold(&id);
-        }
-        self.report_taken(id, lost.delivery, dst, out);
     }
 
     /// Tell the host what became of one of its own bundles that a peer took.
@@ -3401,7 +3654,7 @@ impl Router {
             (k.0 == peer)
                 .then_some(())
                 .and(c.flight.as_ref())
-                .filter(|f| bundle_tx_key(peer.0, &f.wire) == key)
+                .filter(|f| f.key == key)
                 .map(|_| *k)
         });
         if let Some(k) = found {
@@ -3440,7 +3693,7 @@ impl Router {
             .filter(|((p, _), c)| *p == peer && &c.link == link)
             .filter_map(|(_, c)| c.flight.as_ref())
             .filter(|f| !f.sent)
-            .map(|f| f.wire.payload.len() + BUNDLE_OVERHEAD_BYTES)
+            .map(|f| f.payload + f.items.len() * BUNDLE_OVERHEAD_BYTES)
             .sum();
         let bytes = held + flying;
         // Each piece a full frame at most, with its key-up: an upper estimate.
@@ -3499,7 +3752,7 @@ impl Router {
                         .unwrap_or_default();
                     for h in held {
                         let (body, admit) = h.frame;
-                        self.send(link, h.to.map_or(EVERYONE, |n| n.0), body, admit, out);
+                        self.send_all(link, h.to.map_or(EVERYONE, |n| n.0), body, admit, out);
                     }
                 }
             }
@@ -3559,7 +3812,7 @@ impl Router {
             }
             if c.flight.as_ref().is_some_and(|f| {
                 !f.sent
-                    && f.wire.tier != Priority::Sos as u8
+                    && !f.sos
                     && self
                         .links
                         .get(&c.link)
@@ -3666,6 +3919,8 @@ impl Router {
         }
         if now.saturating_sub(self.last_gc_ms) >= GC_MS {
             self.last_gc_ms = now;
+            self.batch_acks
+                .retain(|_, a| now.saturating_sub(a.at_ms) < LATE_ACK_MS);
             let min = minute(now);
             self.map.retain(|_, e| e.record.expires > min);
             let map = &self.map;
@@ -4047,11 +4302,12 @@ impl Router {
         else {
             return;
         };
-        let Some(f) = self.contacts.iter_mut().find_map(|((p, _), c)| {
+        let Some((peer, f)) = self.contacts.iter_mut().find_map(|((p, _), c)| {
             (&c.link == link)
                 .then_some(())
                 .and(c.flight.as_mut())
-                .filter(|f| bundle_tx_key(p.0, &f.wire) == key)
+                .filter(|f| f.key == key)
+                .map(|f| (*p, f))
         }) else {
             return;
         };
@@ -4065,6 +4321,10 @@ impl Router {
         let off_air = now + frame + f.air_ms;
         let ack = 2 * frame + airtime_ms(ACK_AIR_BYTES as usize, bitrate);
         let allowance = f.air_ms.max(2_000) << u32::from(f.sends.saturating_sub(1)).min(4);
+        if f.batch.is_some() && f.sends == 1 && !f.repaired {
+            self.radio
+                .batch(peer, crate::radiolog::Dir::Sent, f.items.len());
+        }
         f.sent = true;
         f.deadline_ms = f.deadline_ms.max(off_air + ack + allowance);
     }
@@ -4133,7 +4393,7 @@ impl Router {
         c.sos_only_until = frees.unwrap_or(now + 60_000).max(now + 10_000);
         out.push(Action::Withdraw {
             link: c.link.clone(),
-            key: bundle_tx_key(key.0 .0, &f.wire),
+            key: f.key,
         });
         self.stats.held_for_airtime += 1;
         self.engine.tx_done(key.0, key.1, false, ts(now));
@@ -4185,7 +4445,12 @@ impl Router {
         let Some(f) = c.flight.as_ref().filter(|f| f.sent) else {
             return;
         };
-        let Some(pieces) = f.frag.as_ref().filter(|(m, _)| *m == msg).map(|(_, p)| p) else {
+        let Some(pieces) = f
+            .frag
+            .as_ref()
+            .filter(|(m, _)| *m & 0xffff == msg & 0xffff)
+            .map(|(_, p)| p)
+        else {
             return;
         };
         let missing: Vec<Vec<u8>> = crate::wire::missing_pieces(have, pieces.len())
@@ -4195,20 +4460,11 @@ impl Router {
         if missing.is_empty() || self.links.get(&link).is_some_and(|l| l.slots.is_some()) {
             return;
         }
-        let (class, tx) = tx_class_key(peer.0, &Body::Bundle(f.wire.clone()));
-        let admit = (*f.admit).clone();
+        let (class, tx) = tx_class_key(peer.0, &f.body);
+        let kind = body_kind(&f.body);
+        let admit = f.admit.clone();
         let n = missing.len() as u64;
-        self.queue_pieces(
-            &link,
-            peer.0,
-            "bundle",
-            missing,
-            Some(admit),
-            class,
-            tx,
-            false,
-            out,
-        );
+        self.queue_pieces(&link, peer.0, kind, missing, admit, class, tx, false, out);
         self.stats.pieces_resent += n;
         self.link_stats
             .entry(link.clone())
@@ -4218,6 +4474,8 @@ impl Router {
             // The ack is awaited again once these have gone.
             fl.sent = false;
             fl.queued_ms = now;
+            fl.air_ms = self.last_air_ms;
+            fl.repaired = true;
         }
     }
 
@@ -4228,9 +4486,10 @@ impl Router {
         if crate::radiolog::is_radio(key.1) {
             self.radio.lost(key.0);
         }
-        let Some(c) = self.contacts.get(&key) else {
+        let Some(c) = self.contacts.get_mut(&key) else {
             return;
         };
+        c.batch = 1;
         let link = c.link.clone();
         let Some(f) = c.flight.clone() else {
             return;
@@ -4243,14 +4502,19 @@ impl Router {
         if f.sends < FLIGHT_SENDS && !slotted {
             if let Some((_, pieces)) = &f.frag {
                 // The same pieces under the same message number, so that the receiver
-                // joins them with any it already holds (issue 65).
-                let (class, tx) = tx_class_key(key.0 .0, &Body::Bundle(f.wire.clone()));
+                // joins them with any it already holds (issue 65). Of a batch only the
+                // last: the receiver answers it with its ack or with what it lacks.
+                let (class, tx) = tx_class_key(key.0 .0, &f.body);
+                let again = match (f.batch, pieces.last()) {
+                    (Some(_), Some(last)) => vec![last.clone()],
+                    _ => pieces.clone(),
+                };
                 self.queue_pieces(
                     &link,
                     key.0 .0,
-                    "bundle",
-                    pieces.clone(),
-                    Some((*f.admit).clone()),
+                    body_kind(&f.body),
+                    again,
+                    f.admit.clone(),
                     class,
                     tx,
                     false,
@@ -4259,8 +4523,10 @@ impl Router {
                 self.stats.bundle_resends += 1;
                 self.link_stats.entry(link.clone()).or_default().resends += 1;
                 let deadline_ms = self.ack_deadline(&link, f.sends + 1, now);
+                let air_ms = self.last_air_ms;
                 if let Some(fl) = self.contacts.get_mut(&key).and_then(|c| c.flight.as_mut()) {
                     fl.sends += 1;
+                    fl.air_ms = air_ms;
                     fl.deadline_ms = deadline_ms;
                     fl.queued_ms = now;
                     fl.sent = false;
@@ -4269,13 +4535,7 @@ impl Router {
             }
         }
         if f.sends < FLIGHT_SENDS
-            && self.send(
-                &link,
-                key.0 .0,
-                Body::Bundle(f.wire.clone()),
-                Some((*f.admit).clone()),
-                out,
-            )
+            && self.send_all(&link, key.0 .0, f.body.clone(), f.admit.clone(), out)
         {
             self.stats.bundle_resends += 1;
             self.link_stats.entry(link.clone()).or_default().resends += 1;
@@ -4295,7 +4555,7 @@ impl Router {
         // A last copy still waiting in the link's queue is no use now.
         out.push(Action::Withdraw {
             link: link.clone(),
-            key: bundle_tx_key(key.0 .0, &f.wire),
+            key: f.key,
         });
         let Some(c) = self.contacts.get_mut(&key) else {
             return;
@@ -4304,8 +4564,8 @@ impl Router {
         c.retries += 1;
         c.failures += 1;
         c.lost = Some(Lost {
-            id: f.id,
-            delivery: f.delivery,
+            items: f.items.clone(),
+            batch: f.batch,
             until_ms: now + LATE_ACK_MS,
         });
         c.paused_until = now + failure_pause_ms(c.failures);
@@ -4330,24 +4590,26 @@ impl Router {
             .or_default()
             .flights_given_up += 1;
         self.engine.tx_done(key.0, key.1, false, ts(now));
-        // Hold this bundle back on this contact so the others get their turn (issue 66).
-        let n = self
-            .engine
-            .defer(key.0, key.1, f.id, dtn_core::Failure::NoAnswer, ts(now));
-        self.stats.bundles_held_back += 1;
-        if n >= 3 {
-            tracing::warn!(peer = %hex(key.0), id = %short(&f.id), failures = n, "stuck bundle: no answer to it on this contact");
-            if n == 3 {
-                self.notices.push(Notice {
-                    link: Some(link.clone()),
-                    condition: "stuck-bundle",
-                    detail: format!(
-                        "bundle {} to {} went unanswered {n} times",
-                        short(&f.id),
-                        hex(key.0)
-                    ),
-                    cleared: false,
-                });
+        // Hold these bundles back on this contact so the others get their turn (issue 66).
+        for (id, _) in &f.items {
+            let n = self
+                .engine
+                .defer(key.0, key.1, *id, dtn_core::Failure::NoAnswer, ts(now));
+            self.stats.bundles_held_back += 1;
+            if n >= 3 {
+                tracing::warn!(peer = %hex(key.0), id = %short(id), failures = n, "stuck bundle: no answer to it on this contact");
+                if n == 3 {
+                    self.notices.push(Notice {
+                        link: Some(link.clone()),
+                        condition: "stuck-bundle",
+                        detail: format!(
+                            "bundle {} to {} went unanswered {n} times",
+                            short(id),
+                            hex(key.0)
+                        ),
+                        cleared: false,
+                    });
+                }
             }
         }
     }
@@ -4393,44 +4655,58 @@ impl Router {
             let Some(offer) = self.engine.next_for_tier(key.0, key.1, tier, ts(now)) else {
                 continue;
             };
-            let id = offer.meta.id;
-            let Some(h) = self.held.get(&id) else {
-                tracing::warn!(id = %short(&id), "held bundle has no payload; dropping it");
+            let first = offer.meta.id;
+            let Some((wire, admit)) = self.outgoing(&offer, now) else {
                 self.engine.tx_done(key.0, key.1, false, ts(now));
-                self.engine.discard(&id);
+                self.engine.discard(&first);
                 continue;
             };
-            let mut w = h.wire.clone();
-            w.tier = offer.meta.tier as u8;
-            w.copies = offer.meta.copies;
-            w.hops = offer.meta.hops;
-            w.backboned = offer.meta.backboned;
-            // The host checks every frame against the link's envelope and the policy;
-            // the record's id is blank so the host leaves lifecycle to the router.
-            let mut admit = record(&h.payload, id.src, Flow::Outbound, now);
-            admit.id = MessageId([0; 16]);
-            let wire = Box::new(w);
-            if self.send(
-                &link,
-                key.0 .0,
-                Body::Bundle(wire.clone()),
-                Some(admit.clone()),
-                out,
-            ) {
-                self.stats.bundles_sent += 1;
+            let sos = offer.meta.tier == Priority::Sos;
+            let mut items = vec![(first, offer.delivery)];
+            let mut admits = vec![admit];
+            let mut wires = vec![wire];
+            if !sos {
+                self.fill_batch(
+                    key,
+                    offer.meta.tier,
+                    &mut items,
+                    &mut wires,
+                    &mut admits,
+                    now,
+                );
+            }
+            let payload = wires.iter().map(|w| w.payload.len()).sum();
+            let (batch, body) = if wires.len() > 1 {
+                self.batch_num = self.batch_num.wrapping_add(1);
+                let bundles = wires.into_iter().map(Ok).collect();
+                let num = self.batch_num;
+                (Some(num), Body::Batch { num, bundles })
+            } else {
+                match wires.pop() {
+                    Some(w) => (None, Body::Bundle(Box::new(w))),
+                    None => continue,
+                }
+            };
+            if self.send_all(&link, key.0 .0, body.clone(), admits.clone(), out) {
+                self.stats.bundles_sent += items.len() as u64;
+                self.stats.batches_sent += u64::from(batch.is_some());
                 let deadline_ms = self.ack_deadline(&link, 1, now);
                 if let Some(c) = self.contacts.get_mut(&key) {
                     c.flight = Some(Flight {
-                        id,
+                        items,
+                        batch,
+                        key: tx_class_key(key.0 .0, &body).1.unwrap_or(0),
+                        sos,
                         deadline_ms,
                         sends: 1,
-                        delivery: offer.delivery,
-                        wire,
+                        repaired: false,
+                        body,
+                        payload,
                         air_ms: self.last_air_ms,
                         queued_ms: now,
                         sent: false,
                         frag: self.last_frag.take(),
-                        admit: Box::new(admit),
+                        admit: admits,
                     });
                 }
             } else if self.too_large {
@@ -4438,7 +4714,7 @@ impl Router {
                 // contact, not offer it again every few seconds (issue 65).
                 self.engine.tx_done(key.0, key.1, false, ts(now));
                 self.engine
-                    .defer(key.0, key.1, id, dtn_core::Failure::Refused, ts(now));
+                    .defer(key.0, key.1, first, dtn_core::Failure::Refused, ts(now));
                 self.stats.too_large_for_link += 1;
             } else {
                 self.engine.tx_done(key.0, key.1, false, ts(now));
@@ -4446,6 +4722,97 @@ impl Router {
                     c.paused_until = now + PAUSE_MS;
                 }
             }
+        }
+    }
+
+    /// The bundle of `offer` as it goes on the wire, and the record the host checks
+    /// against the link's envelope and the policy; `None` if its payload is not held.
+    fn outgoing(&self, offer: &dtn_core::Offer, now: u64) -> Option<(WireBundle, MessageRecord)> {
+        let id = offer.meta.id;
+        let Some(h) = self.held.get(&id) else {
+            tracing::warn!(id = %short(&id), "held bundle has no payload; dropping it");
+            return None;
+        };
+        let mut w = h.wire.clone();
+        w.tier = offer.meta.tier as u8;
+        w.copies = offer.meta.copies;
+        w.hops = offer.meta.hops;
+        w.backboned = offer.meta.backboned;
+        // The record's id is blank so the host leaves lifecycle to the router.
+        let mut admit = record(&h.payload, id.src, Flow::Outbound, now);
+        admit.id = MessageId([0; 16]);
+        Some((w, admit))
+    }
+
+    /// Bytes of bundles that may go to a neighbour on `link` before listening for the
+    /// ack: [`BATCH_AIR_MS`] of airtime, or less where the duty-cycle budget left for
+    /// ordinary traffic is smaller. 0 on links that take no batches.
+    fn batch_room(&self, link: &LinkId) -> usize {
+        let Some(l) = self.links.get(link).filter(|l| {
+            crate::radiolog::is_radio(l.carrier)
+                && l.bitrate_bps > 0
+                && !l.leaf
+                && l.slots.is_none()
+        }) else {
+            return 0;
+        };
+        let piece = l
+            .mtu
+            .saturating_sub(crate::wire::HEADER_SHORT + crate::wire::FRAG_HEADER_V3);
+        let on_air = l.mtu + LINK_OVERHEAD_BYTES as usize;
+        let raw = (BATCH_AIR_MS - KEYUP_MS) * u64::from(l.bitrate_bps) / 8_000;
+        let mut room = usize::try_from(raw).unwrap_or(usize::MAX / 1024) / on_air.max(1) * piece
+            + usize::try_from(raw).unwrap_or(usize::MAX / 1024) % on_air.max(1) * piece
+                / on_air.max(1);
+        while room > 0 && !bulk_room(&l.queue, room, l.bitrate_bps) {
+            room = room.saturating_sub(piece.max(1));
+        }
+        room.saturating_sub(BATCH_OVERHEAD)
+    }
+
+    /// Add more bundles of the same tier for the same neighbour to a flight that holds
+    /// one, while they fit (see "Batches on radio channels").
+    fn fill_batch(
+        &mut self,
+        key: (NodeId, CarrierClass),
+        tier: Priority,
+        items: &mut Vec<(BundleId, bool)>,
+        wires: &mut Vec<WireBundle>,
+        admits: &mut Vec<MessageRecord>,
+        now: u64,
+    ) {
+        let Some(c) = self.contacts.get(&key).filter(|c| c.peer_batches) else {
+            return;
+        };
+        let most = c.batch.min(usize::from(self.cfg.radio_batch));
+        if most < 2 {
+            return;
+        }
+        let elide = !c.send_key;
+        let me = self.me.0;
+        let size = |w: &WireBundle| {
+            w.encode_v3_to(!(elide && w.src() == me), elide.then_some(key.0 .0))
+                .len()
+                + 2
+        };
+        let room = self.batch_room(&c.link.clone());
+        let mut used: usize = wires.iter().map(size).sum();
+        while wires.len() < most && used + BATCH_ITEM_OVERHEAD < room {
+            let max = u32::try_from(room - used - BATCH_ITEM_OVERHEAD).unwrap_or(u32::MAX);
+            let Some(offer) = self.engine.next_alongside(key.0, key.1, tier, max, ts(now)) else {
+                return;
+            };
+            let id = offer.meta.id;
+            let next = self.outgoing(&offer, now);
+            let Some((w, admit)) = next.filter(|(w, _)| used + size(w) <= room) else {
+                // Its turn comes in a later flight.
+                self.engine.tx_done_for(key.0, key.1, id, false, ts(now));
+                return;
+            };
+            used += size(&w);
+            items.push((id, offer.delivery));
+            wires.push(w);
+            admits.push(admit);
         }
     }
 
@@ -4511,7 +4878,7 @@ impl Router {
             (&c.link == link)
                 .then_some(())
                 .and(c.flight.as_ref())
-                .filter(|f| bundle_tx_key(p.0, &f.wire) == key)
+                .filter(|f| f.key == key)
                 .map(|_| (*p, *carrier))
         });
         if let Some(k) = flight {
@@ -4563,6 +4930,8 @@ impl Router {
             if let Some(c) = self.contacts.get_mut(&key) {
                 c.flight = None;
                 c.paused_until = now + 10 * PAUSE_MS;
+                // If the host refused one message of a batch, the others go without it.
+                c.batch = 1;
             }
             self.engine.tx_done(key.0, key.1, false, ts(now));
         }
@@ -4793,7 +5162,9 @@ impl Forwarder for Router {
                     "last_heard_s": secs(c.last_heard_ms),
                     "bundles_sent": c.sent,
                     "bundles_received": c.received,
-                    "in_flight": c.flight.as_ref().map(|f| short(&f.id)),
+                    "in_flight": c.flight.as_ref().and_then(|f| f.items.first()).map(|(id, _)| short(id)),
+                    "in_flight_bundles": c.flight.as_ref().map_or(0, |f| f.items.len()),
+                    "reads_batches": c.peer_batches,
                     "flight_sends": c.flight.as_ref().map(|f| f.sends),
                     "retries": c.retries,
                     "failures_in_a_row": c.failures,
@@ -4975,6 +5346,19 @@ fn tx_class_key(to: [u8; 16], body: &Body) -> (TxClass, Option<u64>) {
             };
             (class, Some(bundle_tx_key(to, b)))
         }
+        Body::Batch { num, bundles } => {
+            // Never an SOS: those go on their own.
+            let responder = bundles
+                .iter()
+                .flatten()
+                .all(|b| b.tier == Priority::Responder as u8);
+            let class = if responder {
+                TxClass::Priority
+            } else {
+                TxClass::Bulk
+            };
+            (class, Some(tx_key(b"batch", &to, &num.to_be_bytes())))
+        }
         Body::Hello(h) => (
             TxClass::Control,
             Some(tx_key(b"hello", &to, &[u8::from(h.public.is_some())])),
@@ -5068,6 +5452,7 @@ const fn body_kind(b: &Body) -> &'static str {
         Body::Ident { .. } => "ident",
         Body::Hello(_) => "hello",
         Body::Bundle(_) => "bundle",
+        Body::Batch { .. } => "batch",
         Body::Ack { .. } => "ack",
         Body::Frag { .. } => "fragment",
         Body::Name(_) => "name",
