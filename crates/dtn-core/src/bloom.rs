@@ -2,8 +2,9 @@
 //!
 //! Hellos carry this instead of a list of digests: about 10 bits per bundle rather than
 //! 64, which matters on duty-cycled links. A false positive means the peer is not
-//! offered a bundle it lacks during this contact (about 1 % at the sizing used here);
-//! it never causes a send the law forbids.
+//! offered a bundle it lacks during this contact (from under 1 % to about 9 %, most when
+//! it holds a few bundles in a row from the same sender); it never causes a send the law
+//! forbids. The engine ignores the summary for its own bundles until they are first sent.
 
 use heapless::Vec;
 

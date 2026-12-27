@@ -215,6 +215,9 @@ pub enum Failure {
     Refused,
 }
 
+/// Own bundles remembered as not yet sent to anyone.
+const UNSENT: usize = 32;
+
 /// Distinct upstream neighbours tracked per link for fair service order.
 const SERVED: usize = 16;
 
@@ -306,6 +309,9 @@ pub struct Engine<P, const N: usize, const PEERS: usize> {
     /// (digest, expiry) of cancelled bundles.
     tombstones: Vec<Tombstone, TOMBSTONES>,
     tombstones_refused: u32,
+    /// Digests of own bundles not yet sent to anyone, oldest first: no neighbour can
+    /// hold one, whatever its summary seems to say.
+    unsent: Vec<u64, UNSENT>,
 }
 
 impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS> {
@@ -328,6 +334,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             channels: Vec::new(),
             tombstones: Vec::new(),
             tombstones_refused: 0,
+            unsent: Vec::new(),
         }
     }
 
@@ -485,6 +492,10 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         match self.store.insert(meta, now) {
             Insert::Stored | Insert::StoredEvicting(_) => {
                 self.next_seq = self.next_seq.wrapping_add(1);
+                if self.unsent.is_full() {
+                    self.unsent.remove(0);
+                }
+                let _ = self.unsent.push(meta.id.digest());
                 if meta
                     .dst
                     .channel()
@@ -743,7 +754,11 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         );
         let mut best: Option<Candidate> = None;
         for ((m, d), via) in self.store.iter_with_digest().zip(self.store.vias()) {
-            if m.is_expired(now) || m.copies == 0 || p.knows(d) || busy_elsewhere(&m.id) {
+            if m.is_expired(now) || m.copies == 0 || busy_elsewhere(&m.id) {
+                continue;
+            }
+            // A summary now and then matches a bundle the peer lacks.
+            if p.knows(d) && !self.unsent.contains(&d) {
                 continue;
             }
             if m.tier > tier || m.size > max_size || p.held_back(&m.id, now) {
@@ -858,6 +873,8 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         }
         let (_, offer, give, handoff, via) = best?;
         self.peers[si].note_served(via);
+        let d = offer.meta.id.digest();
+        self.unsent.retain(|u| *u != d);
         let mut prior = 0;
         // Reserve the tokens now, so concurrent contacts cannot hand out the same ones.
         if give > 0 || handoff {
@@ -1465,6 +1482,30 @@ mod tests {
         assert_eq!(a.next_for(n(2), lf, later).unwrap().meta.id, sos);
         a.tx_done(n(2), lf, true, later);
         assert_eq!(a.next_for(n(2), lf, later).unwrap().meta.id, first);
+    }
+
+    #[test]
+    fn a_new_bundle_goes_even_if_the_peers_summary_seems_to_hold_it() {
+        let reg = RegProfile::default();
+        let lf = CarrierClass::LicenceFree;
+        let mut a: Engine<Epidemic, 8, 4> = Engine::new(n(1), reg, Epidemic);
+        let mut b: Engine<Epidemic, 8, 4> = Engine::new(n(2), reg, Epidemic);
+        let t = Timestamp(1);
+        a.contact_up(n(2), LF, t).unwrap();
+        let mut hello = b.contact_up(n(1), LF, t).unwrap();
+        // The worst false positive: a summary that matches everything.
+        hello.knows = Summary::saturated();
+        a.on_hello(&hello, lf, t).unwrap();
+        let to = Destination::Node(n(2));
+        let (class, tier) = (MessageClass::Chat, Priority::Civilian);
+        let id = a
+            .originate(to, class, tier, Protection::SignedOnly, 100, None, t)
+            .unwrap()
+            .id;
+        assert_eq!(a.next_for(n(2), lf, t).map(|o| o.meta.id), Some(id));
+        // Sent once, the peer may hold it although no answer came: its word counts.
+        a.tx_done(n(2), lf, false, t);
+        assert!(a.next_for(n(2), lf, t).is_none());
     }
 
     #[test]
