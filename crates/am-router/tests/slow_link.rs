@@ -727,6 +727,51 @@ async fn five_idle_nodes_leave_the_channel_mostly_free() {
     }
 }
 
+/// Issue 64: ten stations that meet on a channel greet each other with hellos to
+/// everyone, not with one for each pair and direction (90 of them, still under way after
+/// 90 s).
+#[tokio::test(flavor = "multi_thread")]
+async fn ten_stations_meet_with_few_hellos() {
+    let (ns, log) = nodes(10, lossless()).await;
+    until("contacts", 75, || {
+        ns.iter().all(|n| open_contacts(n) == 9).then_some(())
+    })
+    .await;
+    let hellos = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == K_HELLO)
+        .count();
+    assert!(hellos <= 60, "{hellos} hellos to open 45 contacts");
+    for n in &ns {
+        let c = counters(n);
+        assert!(c["hellos_to_everyone"].as_u64().unwrap() >= 1, "{c}");
+        n.shutdown();
+    }
+}
+
+/// Issue 64: six stations meet on a channel where hellos collide. A lost hello is asked
+/// for again with one to everyone, so repeats do not keep the channel busy.
+#[tokio::test(flavor = "multi_thread")]
+async fn stations_meet_on_a_channel_with_collisions() {
+    let medium = Medium {
+        bps: BPS,
+        sense_ms: 300,
+    };
+    let (ns, log) = nodes_on(6, lossless(), "", medium).await;
+    until("most contacts", 100, || {
+        let open: usize = ns.iter().map(open_contacts).sum();
+        (open >= 24).then_some(())
+    })
+    .await;
+    let sent = log.lock().unwrap().len();
+    assert!(sent <= 70, "{sent} frames for 24 of 30 contact sides");
+    for n in &ns {
+        n.shutdown();
+    }
+}
+
 /// Issue 61: a station that cannot be heard (every frame it sends is lost) stops
 /// greeting a neighbour it hears after a few hellos, instead of one every 3 s.
 #[tokio::test(flavor = "multi_thread")]
