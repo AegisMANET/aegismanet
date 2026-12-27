@@ -55,6 +55,8 @@ pub struct Hello<G> {
     pub reg: RegProfile,
     /// Bundles the sender holds or recently had delivered to it.
     pub knows: Summary,
+    /// The sender reads salted summaries (see [`crate::bloom`]). v0.1.0 does not.
+    pub reads_salted: bool,
     /// Routing-policy state.
     pub gossip: Option<G>,
     /// A periodic refresh on a long-lived link rather than a new contact.
@@ -184,6 +186,8 @@ struct Peer {
     deferred: Vec<Deferred, DEFERRED>,
     /// The peer answers on this link (see [`Engine::set_answering`]).
     answering: bool,
+    /// Its hello said it reads the plain summary hash only.
+    plain_only: bool,
 }
 
 /// A bundle held back from one link after failing on it (see [`Engine::defer`]).
@@ -312,6 +316,8 @@ pub struct Engine<P, const N: usize, const PEERS: usize> {
     /// Digests of own bundles not yet sent to anyone, oldest first: no neighbour can
     /// hold one, whatever its summary seems to say.
     unsent: Vec<u64, UNSENT>,
+    /// The salt of the last salted summary; 0 before the first.
+    salt: u8,
 }
 
 impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS> {
@@ -335,6 +341,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             tombstones: Vec::new(),
             tombstones_refused: 0,
             unsent: Vec::new(),
+            salt: 0,
         }
     }
 
@@ -553,10 +560,11 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
                     served: Vec::new(),
                     deferred: Vec::new(),
                     answering: false,
+                    plain_only: false,
                 })
                 .map_err(|_| Error::TooManyPeers)?;
         }
-        Ok(self.make_hello(false, now))
+        Ok(self.make_hello(false, link.carrier, now))
     }
 
     /// A fresh hello for an open link, to send periodically while a contact lasts
@@ -569,15 +577,35 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         now: Timestamp,
     ) -> Option<Hello<P::Gossip>> {
         self.slot(peer, carrier)?;
-        Some(self.make_hello(true, now))
+        Some(self.make_hello(true, carrier, now))
     }
 
-    fn make_hello(&mut self, refresh: bool, now: Timestamp) -> Hello<P::Gossip> {
+    fn make_hello(
+        &mut self,
+        refresh: bool,
+        carrier: CarrierClass,
+        now: Timestamp,
+    ) -> Hello<P::Gossip> {
         self.tombstones.retain(|t| t.expires > now);
+        // One hello may go to every peer on the link, so one that reads the plain hash
+        // only decides for all: it would take a salted summary for an empty one and
+        // send everything again. A peer not heard yet is taken to read salts.
+        let plain = self
+            .peers
+            .iter()
+            .any(|p| p.link.carrier == carrier && p.plain_only);
+        let salt = if plain {
+            0
+        } else {
+            // 1 to 255, another in each hello.
+            self.salt = self.salt.checked_add(1).unwrap_or(1);
+            self.salt
+        };
         Hello {
             node: self.me,
             reg: self.reg,
             knows: Summary::build(
+                salt,
                 self.store.len() + self.delivered.buf.len() + self.tombstones.len(),
                 self.store
                     .iter_with_digest()
@@ -585,6 +613,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
                     .chain(self.delivered.buf.iter().copied())
                     .chain(self.tombstones.iter().map(|t| t.id.digest())),
             ),
+            reads_salted: true,
             gossip: self.policy.gossip(now),
             refresh,
             decl: self.mode.advertise(now),
@@ -596,8 +625,9 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
 
     /// Size of a hello on the wire, for overhead accounting.
     pub fn hello_wire_len(&self, h: &Hello<P::Gossip>) -> usize {
-        // node id + reg flags + summary length + summary + gossip.
+        // node id + reg flags + summary salt + summary length + summary + gossip.
         16 + 1
+            + 1
             + 2
             + h.knows.wire_len()
             + h.gossip
@@ -638,6 +668,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         let env = envelope_in(&self.legal, &p.link, &reg, &hello.reg);
         p.env = Some(env);
         p.summary.clone_from(&hello.knows);
+        p.plain_only = !hello.reads_salted;
         p.learned.clear();
         p.leaf = hello.leaf;
         p.channels.clone_from(&hello.channels);
@@ -1506,6 +1537,81 @@ mod tests {
         // Sent once, the peer may hold it although no answer came: its word counts.
         a.tx_done(n(2), lf, false, t);
         assert!(a.next_for(n(2), lf, t).is_none());
+    }
+
+    #[test]
+    fn a_relayed_bundle_wrongly_listed_in_one_hello_goes_after_the_next() {
+        let reg = RegProfile::default();
+        let lf = CarrierClass::LicenceFree;
+        let t = Timestamp(1);
+        let to = Destination::Node(n(3));
+        // `c` holds six bundles in a row from `s`; `a` relays the next three. The
+        // plain hash takes some of those for bundles `c` holds, in every hello.
+        let mut wrong = 0;
+        for src in 10..200 {
+            let mut s: Engine<Epidemic, 64, 4> = Engine::new(n(src), reg, Epidemic);
+            let mut a: Engine<Epidemic, 64, 4> = Engine::new(n(1), reg, Epidemic);
+            let mut c: Engine<Epidemic, 64, 4> = Engine::new(n(3), reg, Epidemic);
+            let mut metas: Vec<_, 9> = Vec::new();
+            for _ in 0..9 {
+                let (class, tier) = (MessageClass::Chat, Priority::Civilian);
+                let m = s
+                    .originate(to, class, tier, Protection::SignedOnly, 100, None, t)
+                    .unwrap();
+                metas.push(m).unwrap();
+            }
+            for m in &metas[..6] {
+                c.receive(n(9), *m, t);
+            }
+            for m in &metas[6..] {
+                a.receive(n(9), *m, t);
+            }
+            a.contact_up(n(3), LF, t).unwrap();
+            let first = c.contact_up(n(1), LF, t).unwrap();
+            let second = c.refresh_hello(n(1), lf, t).unwrap();
+            assert_ne!(first.knows.salt(), second.knows.salt());
+            let listed = |h: &Hello<_>| {
+                let l = metas[6..].iter().map(|m| h.knows.contains(m.id.digest()));
+                l.collect::<Vec<_, 9>>()
+            };
+            wrong += listed(&first).iter().filter(|l| **l).count();
+            let both = listed(&first)
+                .iter()
+                .zip(listed(&second))
+                .any(|(x, y)| *x && y);
+            assert!(!both, "sender {src}");
+            a.on_hello(&first, lf, t).unwrap();
+            let mut sent = 0;
+            while a.next_for(n(3), lf, t).is_some() {
+                a.tx_done(n(3), lf, true, t);
+                sent += 1;
+            }
+            a.on_hello(&second, lf, t).unwrap();
+            while a.next_for(n(3), lf, t).is_some() {
+                a.tx_done(n(3), lf, true, t);
+                sent += 1;
+            }
+            assert_eq!(sent, 3, "sender {src}");
+        }
+        assert!(wrong > 0, "no false match to test with");
+    }
+
+    #[test]
+    fn a_peer_that_reads_the_plain_hash_only_gets_it() {
+        let reg = RegProfile::default();
+        let lf = CarrierClass::LicenceFree;
+        let t = Timestamp(1);
+        let mut a: Engine<Epidemic, 8, 4> = Engine::new(n(1), reg, Epidemic);
+        let mut old: Engine<Epidemic, 8, 4> = Engine::new(n(2), reg, Epidemic);
+        assert_ne!(a.contact_up(n(2), LF, t).unwrap().knows.salt(), 0);
+        let mut hello = old.contact_up(n(1), LF, t).unwrap();
+        hello.reads_salted = false;
+        a.on_hello(&hello, lf, t).unwrap();
+        a.contact_up(n(3), LF, t).unwrap();
+        // A refresh made for one goes to both.
+        assert_eq!(a.refresh_hello(n(3), lf, t).unwrap().knows.salt(), 0);
+        a.contact_down(n(2), lf, t);
+        assert_ne!(a.refresh_hello(n(3), lf, t).unwrap().knows.salt(), 0);
     }
 
     #[test]
