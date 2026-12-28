@@ -268,7 +268,8 @@ use am_host::{util, HostError, LinkId};
 use am_types::{CarrierClass, MeshMode, MessageClass, NodeId, Priority, Protection, Timestamp};
 use dtn_core::bloom::Summary;
 use dtn_core::policy::{
-    Backbone, BackboneGossip, BackboneParams, Epidemic, ExitRoute, SprayAndWait,
+    Backbone, BackboneGossip, BackboneParams, Epidemic, ExitRoute, Renewal, SprayAndRenew,
+    SprayAndWait,
 };
 use dtn_core::{
     AirCost, Auth, BundleId, BundleMeta, Ctx, Engine, Forward, ForwardingPolicy, LinkProfile,
@@ -393,6 +394,8 @@ pub enum HostPolicy {
     Epidemic(Epidemic),
     /// Binary spray-and-wait.
     Spray(SprayAndWait),
+    /// Binary spray-and-wait with renewed copies.
+    Renew(SprayAndRenew),
 }
 
 impl ForwardingPolicy for HostPolicy {
@@ -402,6 +405,7 @@ impl ForwardingPolicy for HostPolicy {
         match self {
             Self::Epidemic(p) => p.name(),
             Self::Spray(p) => p.name(),
+            Self::Renew(p) => p.name(),
         }
     }
 
@@ -409,6 +413,15 @@ impl ForwardingPolicy for HostPolicy {
         match self {
             Self::Epidemic(p) => p.initial_copies(meta),
             Self::Spray(p) => p.initial_copies(meta),
+            Self::Renew(p) => p.initial_copies(meta),
+        }
+    }
+
+    fn renewal(&self) -> Option<Renewal> {
+        match self {
+            Self::Epidemic(p) => p.renewal(),
+            Self::Spray(p) => p.renewal(),
+            Self::Renew(p) => p.renewal(),
         }
     }
 
@@ -416,6 +429,7 @@ impl ForwardingPolicy for HostPolicy {
         match self {
             Self::Epidemic(p) => p.decide(meta, ctx),
             Self::Spray(p) => p.decide(meta, ctx),
+            Self::Renew(p) => p.decide(meta, ctx),
         }
     }
 }
@@ -1349,7 +1363,17 @@ impl Router {
         let me = NodeId(key.node_id());
         let policy = match cfg.policy {
             PolicyKind::Epidemic => HostPolicy::Epidemic(Epidemic),
-            PolicyKind::SprayAndWait => HostPolicy::Spray(SprayAndWait { copies: cfg.copies }),
+            PolicyKind::SprayAndWait => {
+                let spray = SprayAndWait { copies: cfg.copies };
+                if cfg.renew_copies_s == 0 {
+                    HostPolicy::Spray(spray)
+                } else {
+                    HostPolicy::Renew(SprayAndRenew {
+                        spray,
+                        every_ms: cfg.renew_copies_s.saturating_mul(1000),
+                    })
+                }
+            }
         };
         let region = cfg.position.and_then(|[lat, lng]| {
             am_geo::Cell::from_lat_lng(lat, lng, am_geo::Cell::REGION_RES)

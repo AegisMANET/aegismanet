@@ -23,7 +23,7 @@ use am_types::{CarrierClass, NodeId, Protection, Timestamp};
 use heapless::{Deque, Vec};
 
 use super::prophet::powi;
-use super::{Ctx, Forward, ForwardingPolicy};
+use super::{Ctx, Forward, ForwardingPolicy, Renewal};
 use crate::bundle::{BundleId, BundleMeta};
 use crate::law::Envelope;
 use crate::UNLIMITED_COPIES;
@@ -209,6 +209,17 @@ impl<R: ForwardingPolicy, const K: usize, const X: usize, const S: usize> Forwar
 
     fn initial_copies(&self, meta: &BundleMeta) -> u16 {
         self.inner.initial_copies(meta)
+    }
+
+    /// A gateway serves a whole region over few links, so it renews nothing itself: the
+    /// nodes around it do.
+    fn renewal(&self) -> Option<Renewal> {
+        let r = self.inner.renewal()?;
+        Some(if self.gateway {
+            Renewal { copies: 0, ..r }
+        } else {
+            r
+        })
     }
 
     fn gossip(&mut self, now: Timestamp) -> Option<Self::Gossip> {

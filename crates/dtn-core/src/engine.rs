@@ -339,6 +339,8 @@ pub struct Engine<P, const N: usize, const PEERS: usize> {
     delivered: Ring<N>,
     /// Bundles known to have reached their destination, oldest first.
     settled: List<Settled, N>,
+    /// Last call of [`Engine::tick`].
+    ticked: Option<Timestamp>,
     settled_ever: u32,
     next_seq: u32,
     police: Police<64>,
@@ -369,6 +371,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             peers: Vec::new(),
             delivered: Ring::new(),
             settled: List::new(),
+            ticked: None,
             settled_ever: 0,
             next_seq: 0,
             police: Police::default(),
@@ -943,13 +946,14 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         };
         // (ordering key, offer, tokens given, handoff, upstream neighbour)
         type Candidate = (
-            (u8, bool, u16, u8, Timestamp),
+            (u8, bool, u8, u16, u8, Timestamp),
             Offer,
             u16,
             bool,
             Option<NodeId>,
         );
         let mut best: Option<Candidate> = None;
+        let renewal = self.policy.renewal();
         for ((m, d), via) in self.store.iter_with_digest().zip(self.store.vias()) {
             if m.is_expired(now) || m.copies == 0 || busy_elsewhere(&m.id) {
                 continue;
@@ -1032,7 +1036,8 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
                     }
                 }
             };
-            // Tier first, then deliveries before relays, then the upstream neighbour
+            // Tier first, then deliveries before relays, then bundles renewed less often
+            // (so that second tries never hold up first ones), then the upstream neighbour
             // served least on this link (round-robin, so one flooding neighbour cannot
             // monopolise a contact), then carrier preference, then earliest expiry.
             let served = if self.police.cfg.enabled && self.police.cfg.per_neighbour {
@@ -1043,6 +1048,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             let key = (
                 m.tier as u8,
                 !delivery,
+                renewal.map_or(0, |r| r.count(m.created, now)),
                 served,
                 route.preference,
                 m.expires(),
@@ -1340,9 +1346,19 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         }
     }
 
-    /// Purge expired bundles, calling `f` on each.
+    /// Purge expired bundles, calling `f` on each, and renew the copies of those under way
+    /// when the policy says so ([`ForwardingPolicy::renewal`]).
     pub fn tick(&mut self, now: Timestamp, f: impl FnMut(&BundleMeta)) {
         self.store.purge_expired(now, f);
+        // A leaf has handed its bundles to a relay, which renews them.
+        if let (Some(r), Some(last), false) = (self.policy.renewal(), self.ticked, self.leaf) {
+            for m in self.store.iter_mut() {
+                if m.dst.node().is_some() && r.count(m.created, now) > r.count(m.created, last) {
+                    m.copies = m.copies.max(r.copies);
+                }
+            }
+        }
+        self.ticked = Some(now);
         self.settled.retain(|s| s.expires > now);
         self.sync_mode(now);
     }
@@ -1523,7 +1539,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{Epidemic, SprayAndWait};
+    use crate::policy::{Backbone, BackboneParams, Epidemic, SprayAndRenew, SprayAndWait};
 
     const LF: LinkProfile = LinkProfile {
         carrier: CarrierClass::LicenceFree,
@@ -2014,6 +2030,73 @@ mod tests {
         assert_eq!(a.store().get(&m.id).unwrap().copies, 1);
         connect(&mut a, &mut d, LF);
         assert_eq!(pump(&mut a, &mut d), 0, "wait phase");
+    }
+
+    #[test]
+    fn copies_are_renewed_as_a_bundle_under_way_ages() {
+        type E = Engine<SprayAndRenew, 8, 4>;
+        let policy = SprayAndRenew {
+            spray: SprayAndWait { copies: 2 },
+            every_ms: 100,
+        };
+        let engine = |i| E::new(n(i), RegProfile::default(), policy);
+        let (mut a, mut b, mut c) = (engine(1), engine(2), engine(3));
+        let send = |a: &mut E, to, at| {
+            a.originate(
+                to,
+                MessageClass::Chat,
+                Priority::Civilian,
+                Protection::SignedOnly,
+                10,
+                None,
+                Timestamp(at),
+            )
+            .unwrap()
+        };
+        let old = send(&mut a, Destination::Node(n(9)), 0);
+        let channel = send(&mut a, Destination::Channel(7), 0);
+        let copies = |e: &E, m: &BundleMeta| e.store().get(&m.id).unwrap().copies;
+        let budget = copies(&a, &channel);
+        a.tick(Timestamp(1), |_| {});
+        connect(&mut a, &mut b, LF);
+        pump(&mut a, &mut b);
+        assert_eq!(copies(&a, &old), 1);
+        a.tick(Timestamp(99), |_| {});
+        assert_eq!(copies(&a, &old), 1);
+        a.tick(Timestamp(100), |_| {});
+        assert_eq!(copies(&a, &old), 2);
+        assert!(
+            copies(&a, &channel) <= budget,
+            "channels have their own budget"
+        );
+        // First tries go before second ones, although the old bundle expires earlier.
+        let new = send(&mut a, Destination::Node(n(9)), 100);
+        connect(&mut a, &mut c, LF);
+        let first = a.next_for(n(3), LF.carrier, Timestamp(100)).unwrap();
+        assert_eq!(first.meta.id, new.id);
+        a.tx_done(n(3), LF.carrier, true, Timestamp(100));
+        pump(&mut a, &mut c);
+        assert_eq!(copies(&a, &old), 1);
+        // Next at 200 and 400, not at 300; ticking again changes nothing.
+        a.tick(Timestamp(200), |_| {});
+        assert_eq!(copies(&a, &old), 2);
+        a.store.get_mut(&old.id).unwrap().copies = 1;
+        for (t, want) in [(200, 1), (300, 1), (399, 1), (400, 2)] {
+            a.tick(Timestamp(t), |_| {});
+            assert_eq!(copies(&a, &old), want, "at {t}");
+        }
+    }
+
+    #[test]
+    fn a_gateway_renews_nothing() {
+        let inner = SprayAndRenew {
+            spray: SprayAndWait { copies: 2 },
+            every_ms: 100,
+        };
+        let mut p: Backbone<SprayAndRenew, 4, 4> = Backbone::new(inner, BackboneParams::default());
+        assert_eq!(p.renewal().map(|r| r.copies), Some(2));
+        p.set_backbone(None, true);
+        assert_eq!(p.renewal().map(|r| (r.every_ms, r.copies)), Some((100, 0)));
     }
 
     #[test]

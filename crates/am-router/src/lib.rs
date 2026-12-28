@@ -40,9 +40,9 @@ pub use router::Router;
 #[serde(rename_all = "kebab-case")]
 pub enum PolicyKind {
     /// Every peer that lacks a bundle gets a copy. Best for small meshes.
-    #[default]
     Epidemic,
-    /// Binary spray-and-wait with `copies` tokens.
+    /// Binary spray-and-wait with `copies` tokens, renewed every `renew_copies_s`.
+    #[default]
     SprayAndWait,
 }
 
@@ -56,6 +56,11 @@ pub struct RouterConfig {
     /// Initial tokens for `spray-and-wait`.
     #[serde(default = "d_copies")]
     pub copies: u16,
+    /// With `spray-and-wait`: a bundle still under way at this age, and at twice, four
+    /// times, eight times it and so on, gets `copies` tokens again at every node that
+    /// holds it (a gateway leaves this to the nodes around it). 0: never.
+    #[serde(default = "d_renew")]
+    pub renew_copies_s: u64,
     /// Copy budget of a fan-out (channel, role) bundle among non-members.
     #[serde(default = "d_fanout")]
     pub fanout_copies: u16,
@@ -235,6 +240,9 @@ impl RadioCaps {
 const fn d_copies() -> u16 {
     8
 }
+const fn d_renew() -> u64 {
+    2 * 3600
+}
 const fn d_fanout() -> u16 {
     32
 }
@@ -352,7 +360,8 @@ mod tests {
     #[test]
     fn config_defaults_and_caps() {
         let c = RouterConfig::default();
-        assert_eq!(c.policy, PolicyKind::Epidemic);
+        assert_eq!(c.policy, PolicyKind::SprayAndWait);
+        assert_eq!((c.copies, c.renew_copies_s), (8, 7200));
         assert_eq!(c.fanout_copies, 32);
         assert_eq!(c.lifetime_cap_s(MessageClass::Chat, true), 6 * 3600);
         assert_eq!(c.lifetime_cap_s(MessageClass::Chat, false), 24 * 3600);

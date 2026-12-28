@@ -172,6 +172,11 @@ impl<const N: usize> Store<N> {
         self.items.iter()
     }
 
+    /// Iterate mutably over held bundles. Their identity must stay as it is.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut BundleMeta> {
+        self.items.iter_mut()
+    }
+
     /// Iterate over held bundles with their summary digests.
     pub fn iter_with_digest(&self) -> impl Iterator<Item = (&BundleMeta, u64)> {
         self.items.iter().zip(self.digests.iter().copied())
