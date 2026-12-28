@@ -96,6 +96,29 @@ fn clean(s: &str) -> String {
     s.replace(['\r', '\n'], " ")
 }
 
+/// Header text for old and new clients alike: as it is if plain ASCII, else as encoded
+/// words (RFC 2047). They stay on one line, which RFC 5322 allows up to 998 characters.
+#[must_use]
+pub fn encode_words(s: &str) -> String {
+    use base64::Engine as _;
+    if s.is_ascii() {
+        return s.to_string();
+    }
+    // 45 bytes make 60 characters; a word has at most 75.
+    let mut words: Vec<String> = Vec::new();
+    let mut part = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        part.push(c);
+        if chars.peek().is_none_or(|n| part.len() + n.len_utf8() > 45) {
+            let b = base64::engine::general_purpose::STANDARD.encode(&part);
+            words.push(format!("=?utf-8?B?{b}?="));
+            part.clear();
+        }
+    }
+    words.join(" ")
+}
+
 /// Render a record.
 #[must_use]
 pub fn render(r: &MessageRecord, domain: &str) -> Rendered {
@@ -110,8 +133,13 @@ pub fn render(r: &MessageRecord, domain: &str) -> Rendered {
     let message_id = format!("<{}@{domain}>", r.id);
     let date = rfc5322_date(r.created_ms);
     let header = format!(
-        "Date: {date}\r\nFrom: \"{}\" <{from_addr}>\r\nTo: <{to}>\r\nSubject: {subject}\r\nMessage-ID: {message_id}\r\nX-Aegis-Class: {}\r\nX-Aegis-State: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n",
-        from_name.replace('"', "'"),
+        "Date: {date}\r\nFrom: {} <{from_addr}>\r\nTo: <{to}>\r\nSubject: {}\r\nMessage-ID: {message_id}\r\nX-Aegis-Class: {}\r\nX-Aegis-State: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n",
+        if from_name.is_ascii() {
+            format!("\"{}\"", from_name.replace('"', "'"))
+        } else {
+            encode_words(&from_name)
+        },
+        encode_words(&subject),
         r.message.class.name(),
         state_name(&r.state),
     );
@@ -133,6 +161,16 @@ pub fn render(r: &MessageRecord, domain: &str) -> Rendered {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_text_is_encoded_only_when_it_must_be() {
+        assert_eq!(encode_words("Water"), "Water");
+        assert_eq!(encode_words("Café"), "=?utf-8?B?Q2Fmw6k=?=");
+        let long = "Niños y mañanas en la escuela, ".repeat(5);
+        let e = encode_words(&long);
+        assert!(e.split(' ').all(|w| w.len() <= 75), "{e}");
+        assert_eq!(crate::address::decode_words(&e), long);
+    }
 
     #[test]
     fn dates() {

@@ -22,7 +22,9 @@
 //! marked for end-to-end encryption unless `X-Aegis-Protection: signed`; group mail is
 //! signed and readable unless `Sensitivity: private` or `X-Aegis-Protection: encrypted`.
 //! Only plain text is accepted: a radio mesh cannot carry attachments, so they are
-//! refused at submission with a clear error instead of being queued for days.
+//! refused at submission with a clear error instead of being queued for days. Text in any
+//! character set that web browsers know is turned into UTF-8, and so are encoded subjects
+//! and names; mail in another one is refused.
 //!
 //! Delivery state shows in the IMAP `Sent` folder as an `X-Aegis-State` header.
 //! Neither server has TLS yet, so both refuse to start on a non-loopback address unless
