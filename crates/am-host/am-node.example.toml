@@ -89,7 +89,9 @@ store = { kind = "file" }           # or "memory"
 kind = "dtn"
 
 [components.forwarder.config]
-policy = "epidemic"         # unicast: "epidemic" or "spray-and-wait" (with `copies`)
+policy = "spray-and-wait"   # unicast: "spray-and-wait", or "epidemic" (copy to everyone)
+copies = 8                  # copies a message for one node starts with
+renew_copies_s = 7200       # still under way at this age, then twice it...: copies again; 0 = never
 fanout_copies = 32          # copy budget of channel and role messages among non-members
 channels = []               # open channels this node receives, such as ["village"]
 roles = []                  # roles this node receives for, such as ["medical"]

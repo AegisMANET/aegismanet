@@ -23,7 +23,7 @@ pub use encounter::{EncounterParams, EncounterWeighted};
 pub use epidemic::Epidemic;
 pub use law_aware::LawAwareProphet;
 pub use prophet::{Prophet, ProphetParams};
-pub use spray::SprayAndWait;
+pub use spray::{SprayAndRenew, SprayAndWait};
 pub use spray_focus::SprayAndFocus;
 
 /// Context for one forwarding decision.
@@ -55,6 +55,30 @@ pub enum Forward {
     Handoff,
 }
 
+/// Giving copies again to a bundle that is still under way: when it is `every_ms` old,
+/// then at twice, four times and eight times that age, and so on. The mesh drops a bundle
+/// once word of its delivery arrives, so one that is still held has probably not arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Renewal {
+    /// Age at the first renewal (ms, at least 1).
+    pub every_ms: u64,
+    /// Copies the bundle may be given again on this node. 0: none, but the node still
+    /// offers bundles renewed less often first.
+    pub copies: u16,
+}
+
+impl Renewal {
+    /// Renewals due by `now` for a bundle created at `created`.
+    #[must_use]
+    pub fn count(&self, created: Timestamp, now: Timestamp) -> u8 {
+        let periods = now.0.saturating_sub(created.0) / self.every_ms.max(1);
+        // At most 64, so the cast is exact.
+        #[allow(clippy::cast_possible_truncation)]
+        let n = (u64::BITS - periods.leading_zeros()) as u8;
+        n
+    }
+}
+
 /// A routing scheme plugged into the engine.
 pub trait ForwardingPolicy {
     /// Routing state exchanged in the hello at contact start.
@@ -66,6 +90,12 @@ pub trait ForwardingPolicy {
     /// Replication tokens a newly originated bundle starts with.
     fn initial_copies(&self, _meta: &BundleMeta) -> u16 {
         crate::UNLIMITED_COPIES
+    }
+
+    /// How this node gives copies again to a bundle for one node that is still under way.
+    /// `None`: never.
+    fn renewal(&self) -> Option<Renewal> {
+        None
     }
 
     /// Routing state to put in the hello, if any.

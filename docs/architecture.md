@@ -52,8 +52,14 @@ flowchart TB
 A node on a computer carries up to 8192 messages. They are kept on disk, so they survive
 a restart: a few megabytes, and at most about 40 MB.
 
-By default, every node that lacks a message for a single node gets a copy ("epidemic"
-routing). Large meshes can limit the number of copies ("spray-and-wait").
+A message for a single node starts with eight copies ("spray-and-wait" routing). A node
+that holds several gives half of them to a neighbour that lacks the message, and a node
+with one copy left keeps it for the destination. A message that is still under way after
+two hours, and again after four, eight and so on, gets eight copies again at the nodes that
+hold it, unless a receipt has stopped it. Gateways leave this to the nodes around them. In
+the simulator this delivers well both where people walk about and where nodes stay put,
+with a fraction of the transmissions of copying everything to everyone ("epidemic"
+routing), which small meshes can still choose.
 
 A message can go to one node, a channel, a role, or the nodes nearby. Addressing an area on
 the map is planned: the page offers it, but the router refuses it for now.
