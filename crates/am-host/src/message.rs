@@ -170,13 +170,61 @@ pub enum Destination {
         #[serde(default)]
         area: Option<String>,
     },
+    /// One person, at the node where they are believed to be. Only that person can read
+    /// the message there, once they sign in. The sender gives the address; the node fills
+    /// in the rest from the directory.
+    Person {
+        /// `name-NNNNNN@user.aegis.mesh`. Never goes on the air: empty at every node but
+        /// the sender's.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        address: String,
+        /// Node id (hex) the message goes to.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        node: String,
+        /// The person's recipient tag for the day the message was written, 16 hex digits
+        /// (see [`person_tag`]).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tag: String,
+    },
+}
+
+/// The tag that names the person `identity_id` (hex) in a message written at
+/// `created_ms`. It changes every day, so that it is no lasting name for them.
+#[must_use]
+pub fn person_tag(identity_id: &str, created_ms: u64) -> Option<String> {
+    let id = am_identity::IdentityId(util::unhex(identity_id)?);
+    let day = am_identity::utc_day(created_ms / 1000);
+    Some(util::hex(&am_identity::recipient_tag(&id, day).0))
 }
 
 impl Destination {
-    /// The message goes to a group rather than one node.
+    /// The message goes to a group rather than one node or person.
     #[must_use]
     pub const fn is_group(&self) -> bool {
-        !matches!(self, Self::Node { .. })
+        !matches!(self, Self::Node { .. } | Self::Person { .. })
+    }
+
+    /// The one node (hex id) the message goes to, if it does not go to a group.
+    #[must_use]
+    pub fn node(&self) -> Option<&str> {
+        match self {
+            Self::Node { id } => Some(id),
+            Self::Person { node, .. } => Some(node),
+            _ => None,
+        }
+    }
+
+    /// As it leaves this node: without a person's address.
+    #[must_use]
+    pub fn on_air(self) -> Self {
+        match self {
+            Self::Person { node, tag, .. } => Self::Person {
+                address: String::new(),
+                node,
+                tag,
+            },
+            d => d,
+        }
     }
 }
 
@@ -342,6 +390,20 @@ impl Destination {
                 return Err("a neighbourhood needs at least 1 hop".into())
             }
             d @ Self::Neighbourhood { .. } => d,
+            // The node and the tag are for this node to find.
+            Self::Person { address, .. } => Self::Person {
+                address: am_identity::Handle::parse_address(&address)
+                    .map_err(|_| {
+                        format!(
+                            "'{}' is not a person's address (name-123456@{})",
+                            address.trim(),
+                            am_identity::PERSON_DOMAIN
+                        )
+                    })?
+                    .address(),
+                node: String::new(),
+                tag: String::new(),
+            },
         })
     }
 }
@@ -500,7 +562,28 @@ impl MessageRecord {
     /// Whether this record is addressed to the given node.
     #[must_use]
     pub fn is_for_node(&self, node_id: &str) -> bool {
-        matches!(&self.message.destination, Destination::Node { id } if id.eq_ignore_ascii_case(node_id))
+        self.message
+            .destination
+            .node()
+            .is_some_and(|id| id.eq_ignore_ascii_case(node_id))
+    }
+
+    /// Whether this is mail for one person rather than for everyone at a node.
+    #[must_use]
+    pub const fn is_personal(&self) -> bool {
+        matches!(self.message.destination, Destination::Person { .. })
+    }
+
+    /// Whether this is mail for the person behind `who`.
+    #[must_use]
+    pub fn is_for_person(&self, who: &Principal) -> bool {
+        let Destination::Person { tag, .. } = &self.message.destination else {
+            return false;
+        };
+        who.person
+            .as_ref()
+            .and_then(|p| person_tag(&p.identity_id, self.created_ms))
+            .is_some_and(|t| t == *tag)
     }
 }
 

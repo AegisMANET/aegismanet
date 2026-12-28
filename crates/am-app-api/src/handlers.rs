@@ -75,10 +75,17 @@ pub struct ListParams {
 }
 
 fn visible(st: &AppState, p: &Principal, r: &am_host::MessageRecord) -> bool {
-    p.admin
-        || r.owner.as_deref() == Some(&p.name)
-        || r.flow == Flow::Inbound
-        || r.is_for_node(st.node.node_id())
+    may_see(&st.node, p, r)
+}
+
+/// Mail to a person is for its sender and that person alone, not even an admin; the rest
+/// of what arrives is for everyone signed in.
+fn may_see(node: &am_host::Node, p: &Principal, r: &am_host::MessageRecord) -> bool {
+    let own = r.owner.as_deref() == Some(&p.name);
+    if r.is_personal() {
+        return own || r.is_for_person(p);
+    }
+    p.admin || own || r.flow == Flow::Inbound || r.is_for_node(node.node_id())
 }
 
 pub async fn list_messages(
@@ -90,6 +97,7 @@ pub async fn list_messages(
     let mut query = Query {
         after_seq: q.after_seq,
         limit: q.limit.unwrap_or(200).min(1000),
+        reader: Some(p.clone()),
         ..Query::default()
     };
     match q.view.as_deref().unwrap_or("inbox") {
@@ -226,6 +234,9 @@ pub async fn cancel_message(
 ) -> R<am_host::MessageRecord> {
     let p = principal(&st, &h)?;
     let id = MessageId::parse(&id).ok_or_else(|| ApiError::bad("bad message id"))?;
+    if st.node.message(&id).is_some_and(|r| !visible(&st, &p, &r)) {
+        return Err(am_host::HostError::NotFound(format!("message {id}")).into());
+    }
     Ok(Json(st.node.cancel(&p, &id)?))
 }
 
@@ -392,20 +403,14 @@ pub async fn events(
                 Err(_) => break,
             };
             let show = match &ev {
-                NodeEvent::Message { record } => {
-                    p.admin
-                        || record.owner.as_deref() == Some(&p.name)
-                        || record.flow == Flow::Inbound
-                        || record.is_for_node(node.node_id())
+                NodeEvent::Message { record } => may_see(&node, &p, record),
+                NodeEvent::MessageState { id, .. } => node.message(id).map_or(p.admin, |r| {
+                    r.owner.as_deref() == Some(&p.name) || (p.admin && !r.is_personal())
+                }),
+                // Alerts come from inbound messages: whoever may read one hears of it.
+                NodeEvent::Alert { id, .. } => {
+                    node.message(id).is_none_or(|r| may_see(&node, &p, &r))
                 }
-                NodeEvent::MessageState { id, .. } => {
-                    p.admin
-                        || node
-                            .message(id)
-                            .is_some_and(|r| r.owner.as_deref() == Some(&p.name))
-                }
-                // Alerts come from inbound messages, which every signed-in person sees.
-                NodeEvent::Alert { .. } => true,
                 _ => p.admin,
             };
             if show {

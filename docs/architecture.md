@@ -65,8 +65,18 @@ the simulator this delivers well both where people walk about and where nodes st
 with a fraction of the transmissions of copying everything to everyone ("epidemic"
 routing), which small meshes can still choose.
 
-A message can go to one node, a channel, a role, or the nodes nearby. Addressing an area on
+A message can go to one person, one node, a channel, a role, or the nodes nearby. Addressing an area on
 the map is planned: the page offers it, but the router refuses it for now.
+
+### Mail for a person
+
+Mail for `name-123456@user.aegis.mesh` goes to the node where that person signed in, or to
+the gateway that knows them. It waits there until they come, and only they and the sender
+can open it in the app. On the air it names the person by a tag that changes every day, not
+by their address.
+
+*Delivered* means that the mail reached the node it was addressed to. It does not say that
+the person has read it.
 
 ### Priority
 

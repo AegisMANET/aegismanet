@@ -1048,3 +1048,84 @@ async fn replayed_and_forged_contact_frames_are_ignored() {
     assert_eq!(held(&a), 1, "a keeps its copy");
     a.shutdown();
 }
+
+/// Mail to a person at another node goes there, under a tag instead of the address, and
+/// waits until they sign in.
+#[tokio::test(flavor = "multi_thread")]
+async fn mail_to_a_person_waits_at_their_node() {
+    use am_host::am_identity::archive::{self, Contents, KdfParams};
+    let m = unique("person");
+    let a = node(&[&m], "").await;
+    let b = node(&[&m], "").await;
+    until("contacts", || {
+        (open_contacts(&a) == 1 && open_contacts(&b) == 1).then_some(())
+    })
+    .await;
+    // What a gateway would answer when asked for Jane.
+    let (c, _) = Contents::create("jane", 0).unwrap();
+    let address = c.identity.handle().address();
+    a.directory().heard(
+        &[am_host::dirmsg::Found {
+            identity: c.identity.identity_id().0,
+            address: address.clone(),
+            full_name: String::new(),
+            seq: am_host::util::now_ms() / 1000,
+        }],
+        b.node_id(),
+    );
+    let to = Destination::Person {
+        address: address.clone(),
+        node: String::new(),
+        tag: String::new(),
+    };
+    let rec = a
+        .submit(&Principal::user("alice"), msg(to, "come home"), None)
+        .unwrap();
+    until("delivered state", || {
+        (a.message(&rec.id)?.state == Lifecycle::Delivered).then_some(())
+    })
+    .await;
+    let got = b.message(&rec.id).unwrap();
+    let Destination::Person {
+        address: none,
+        node,
+        tag,
+    } = &got.message.destination
+    else {
+        panic!("{got:?}");
+    };
+    assert_eq!((none.as_str(), node.as_str()), ("", b.node_id()));
+    assert_eq!(tag.len(), 16);
+    let read_by = |p: &Principal| {
+        b.messages(&Query {
+            inbox_of: Some(b.node_id().into()),
+            reader: Some(p.clone()),
+            ..Query::default()
+        })
+    };
+    assert!(read_by(&Principal::user("bob")).is_empty());
+    let archive = archive::seal(&c, b"pw", false, KdfParams::LOW_MEMORY).unwrap();
+    let n = b.clone();
+    let jane = tokio::task::spawn_blocking(move || {
+        n.sign_in(&am_host::SignIn {
+            archive: &archive,
+            password: b"pw",
+            card: None,
+            list_in_directory: true,
+            keep: false,
+        })
+        .unwrap()
+        .principal
+    })
+    .await
+    .unwrap();
+    let mail = read_by(&jane);
+    assert_eq!(mail.len(), 1);
+    assert_eq!(mail[0].message.body, "come home");
+    assert!(
+        matches!(&mail[0].message.destination, Destination::Person { address: x, .. } if *x == address)
+    );
+    for n in [a, b] {
+        n.shutdown();
+    }
+}

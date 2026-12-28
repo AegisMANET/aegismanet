@@ -111,6 +111,13 @@ async fn smtp_submit_then_imap_read() {
     assert!(s.line().await.starts_with("250"));
     s.send("RCPT TO:<bob@example.com>").await;
     assert!(s.line().await.starts_with("550"));
+    // An address of a person, but nobody is listed under it.
+    s.send("RCPT TO:<jane-123456@user.aegis.mesh>").await;
+    let r = s.line().await;
+    assert!(
+        r.starts_with("550") && r.contains("nobody is listed"),
+        "{r}"
+    );
     let me = n.node_id().to_string();
     s.send(&format!("RCPT TO:<{me}@aegis.mesh>")).await;
     assert!(s.line().await.starts_with("250"));

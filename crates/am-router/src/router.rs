@@ -4219,7 +4219,7 @@ impl Router {
 
     fn destination(&self, d: &Destination) -> Result<(dtn_core::Destination, u8, bool), String> {
         Ok(match d {
-            Destination::Node { id } => {
+            Destination::Node { id } | Destination::Person { node: id, .. } => {
                 let n = util::unhex::<16>(id.trim())
                     .ok_or_else(|| format!("'{id}' is not a 32-digit hex node id"))?;
                 (dtn_core::Destination::Node(NodeId(n)), 0, false)
@@ -4353,7 +4353,10 @@ impl Router {
         let payload = Payload {
             mid: rec.id,
             sender_name: rec.sender_name.clone(),
-            message: rec.message.clone(),
+            message: am_host::Submission {
+                destination: rec.message.destination.clone().on_air(),
+                ..rec.message.clone()
+            },
             label: rec.label,
             created_ms: meta.created.0,
             receipt,

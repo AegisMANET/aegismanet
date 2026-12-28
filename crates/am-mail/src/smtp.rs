@@ -165,10 +165,19 @@ async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<(
                 } else if rcpts.len() >= MAX_RCPT {
                     c.say("452 4.5.3 too many recipients").await?;
                 } else if let Some(d) = parse_address(addr, domain) {
-                    rcpts.push(d);
-                    c.say("250 2.1.5 ok").await?;
+                    let known = match &d {
+                        Destination::Person { address, .. } => node.check_person(address),
+                        _ => Ok(()),
+                    };
+                    match known {
+                        Ok(()) => {
+                            rcpts.push(d);
+                            c.say("250 2.1.5 ok").await?;
+                        }
+                        Err(e) => c.say(&format!("550 5.1.1 {e}")).await?,
+                    }
                 } else {
-                    c.say(&format!("550 5.1.1 not a mesh address (use ...@{domain}, @channel.{domain}, @area.{domain}, @role.{domain})")).await?;
+                    c.say(&format!("550 5.1.1 not a mesh address (use ...@{domain}, @user.{domain}, @channel.{domain}, @area.{domain}, @role.{domain})")).await?;
                 }
             }
             "DATA" => {

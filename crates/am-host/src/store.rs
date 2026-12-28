@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+use crate::auth::Principal;
 use crate::error::HostError;
 use crate::message::{Flow, Lifecycle, MessageId, MessageRecord};
 
@@ -18,6 +19,9 @@ pub struct Query {
     pub owner: Option<String>,
     /// The inbox view of a node: inbound messages plus local ones addressed to it.
     pub inbox_of: Option<String>,
+    /// Leave out mail for persons that this principal neither wrote nor is the recipient
+    /// of; from an inbox, all that is not for them.
+    pub reader: Option<Principal>,
     /// Only messages with `seq` greater than this.
     pub after_seq: Option<u64>,
     /// At most this many, newest kept (0 = no limit).
@@ -35,6 +39,11 @@ impl Query {
                 r.flow == Flow::Inbound || (r.is_for_node(n) && r.state == Lifecycle::Delivered)
             })
             && self.after_seq.is_none_or(|s| r.seq > s)
+            && self.reader.as_ref().is_none_or(|p| {
+                !r.is_personal()
+                    || r.is_for_person(p)
+                    || (self.inbox_of.is_none() && r.owner.as_deref() == Some(&p.name))
+            })
     }
 }
 

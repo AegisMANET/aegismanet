@@ -231,12 +231,14 @@ impl Session {
         let q = if name == "INBOX" {
             Query {
                 inbox_of: Some(self.node.node_id().to_string()),
+                reader: self.user.clone(),
                 ..Query::default()
             }
         } else {
             Query {
                 flow: Some(Flow::Outbound),
                 owner: user,
+                reader: self.user.clone(),
                 ..Query::default()
             }
         };

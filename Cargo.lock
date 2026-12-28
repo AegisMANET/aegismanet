@@ -270,6 +270,7 @@ version = "0.1.1"
 dependencies = [
  "am-geo",
  "am-host",
+ "am-identity",
  "base64 0.23.1",
  "tokio",
  "tokio-util",
