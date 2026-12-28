@@ -49,6 +49,10 @@ flowchart TB
    cancels it. The destination answers with a receipt, which spreads to the nodes that
    still carry copies, so that they drop them, and back to the sender.
 
+On a shared radio channel every station in range hears a frame, whoever it is addressed to.
+So a message for up to four neighbours there goes on air once, in a frame that names them
+all, and each answers in turn. One that does not answer gets the message again on its own.
+
 A node on a computer carries up to 8192 messages. They are kept on disk, so they survive
 a restart: a few megabytes, and at most about 40 MB.
 

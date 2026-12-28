@@ -114,6 +114,11 @@ pub struct RouterConfig {
     /// router module.
     #[serde(default = "d_radio_batch")]
     pub radio_batch: u8,
+    /// Most neighbours on a shared radio channel that one bundle is sent to in one frame
+    /// (1 to 4; 1: each gets its own). See "One frame for several neighbours" in the
+    /// router module.
+    #[serde(default = "d_radio_receivers")]
+    pub radio_receivers: u8,
 }
 
 /// Size caps for messages on licence-free and amateur links, so one big message does
@@ -252,6 +257,9 @@ const fn d_store() -> usize {
 const fn d_refresh() -> u64 {
     30
 }
+const fn d_radio_receivers() -> u8 {
+    4
+}
 const fn d_radio_batch() -> u8 {
     dtn_core::BATCH as u8
 }
@@ -313,6 +321,12 @@ impl RouterConfig {
             return Err(HostError::Config(format!(
                 "dtn: radio_batch must be 1 to {}",
                 dtn_core::BATCH
+            )));
+        }
+        if !(1..=wire::ALSO_MAX + 1).contains(&usize::from(self.radio_receivers)) {
+            return Err(HostError::Config(format!(
+                "dtn: radio_receivers must be 1 to {}",
+                wire::ALSO_MAX + 1
             )));
         }
         if self.copies == 0 || self.fanout_copies == 0 {

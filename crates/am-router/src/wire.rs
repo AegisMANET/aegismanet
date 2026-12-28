@@ -132,6 +132,7 @@ const K_GATEWAY: u8 = 8;
 const K_QSY: u8 = 9;
 const K_BATCH: u8 = 10;
 const K_RECEIPTS: u8 = 11;
+const K_SHARED: u8 = 12;
 /// Most delivery receipts in one frame.
 pub const RECEIPTS_MAX: usize = dtn_core::RECEIPTS;
 /// Most bundles read from one batch.
@@ -202,6 +203,16 @@ pub enum Body {
     Hello(WireHello),
     /// A bundle.
     Bundle(Box<WireBundle>),
+    /// Version 3 only: one bundle for the station the frame is addressed to and for the
+    /// others it names. Each answers with its own ack, the addressed station first and
+    /// the others in the order named.
+    Shared {
+        /// The other stations' short ids, and the copies each may make (the bundle's own
+        /// count is for the addressed station). At most [`ALSO_MAX`].
+        also: Vec<(u32, u16)>,
+        /// The bundle.
+        bundle: Box<WireBundle>,
+    },
     /// Version 3 only: several bundles for one neighbour, answered with one ack.
     Batch {
         /// Sender-local number, echoed in the ack.
@@ -385,8 +396,11 @@ pub struct WireHello {
 pub const HELLO_VIEWS: usize = 4;
 /// In place of a view tag in a hello: the next and last one is the sender's area.
 pub const AREA_TAG: [u8; 4] = *b"area";
-/// In place of a view tag in a hello: the sender reads batches.
-pub const BATCH_TAG: [u8; 4] = *b"btch";
+/// In place of a view tag in a hello: the sender reads batches and frames for several
+/// stations.
+pub const BATCH_TAG: [u8; 4] = *b"bshr";
+/// Most stations besides the one it is addressed to that a [`Body::Shared`] names.
+pub const ALSO_MAX: usize = 3;
 
 /// The bits of an H3 index that every cell at [`am_geo::Cell::AREA_RES`] shares: mode 1,
 /// resolution 5, and the unused digits 6 to 15 all set.
@@ -592,6 +606,36 @@ fn read_receipts(r: &mut Reader<'_>) -> Option<Vec<WireReceipt>> {
         return None;
     }
     (0..n).map(|_| WireReceipt::read(r)).collect()
+}
+
+/// The other stations a [`Body::Shared`] names.
+fn read_also(r: &mut Reader<'_>) -> Option<Vec<(u32, u16)>> {
+    let n = usize::from(r.u8()?);
+    if n == 0 || n > ALSO_MAX {
+        return None;
+    }
+    (0..n)
+        .map(|_| Some((r.u32()?, u16::try_from(r.var()?).ok()?)))
+        .collect()
+}
+
+/// Whether `piece`, the first piece of a longer frame, begins a [`Body::Shared`] that
+/// names the station `me` besides the one it is addressed to.
+#[must_use]
+pub fn shares_with(piece: &[u8], me: u32) -> bool {
+    let named = || {
+        let mut r = Reader(piece);
+        if r.arr::<2>()? != MAGIC || r.u8()? != VERSION {
+            return None;
+        }
+        let k = r.u8()?;
+        if k & !LONG_IDS != K_SHARED {
+            return None;
+        }
+        r.take(if k & LONG_IDS != 0 { 32 } else { 8 })?;
+        read_also(&mut r)
+    };
+    named().is_some_and(|also| also.iter().any(|(s, _)| *s == me))
 }
 
 /// Where a bundle goes.
@@ -1258,6 +1302,7 @@ impl Frame {
             Body::Gateway(_) => K_GATEWAY,
             Body::Qsy { .. } => K_QSY,
             Body::Receipts(_) => K_RECEIPTS,
+            Body::Shared { .. } => K_SHARED,
             // Never sent; kind 0 is refused by every reader.
             Body::NeedKey { .. } => 0,
         };
@@ -1326,6 +1371,17 @@ impl Frame {
                 let elide_key = enc.elide && b.src() == self.from;
                 let to = (enc.elide && self.to != EVERYONE).then_some(self.to);
                 w.extend_from_slice(&b.encode_v3_to(!elide_key, to));
+            }
+            Body::Shared { also, bundle } => {
+                let also = &also[..also.len().min(ALSO_MAX)];
+                w.push(u8::try_from(also.len()).unwrap_or(0));
+                for (station, copies) in also {
+                    w.extend_from_slice(&station.to_be_bytes());
+                    put_var(&mut w, u64::from(*copies));
+                }
+                // The destination stays: it is not the same station for every reader.
+                let elide_key = enc.elide && bundle.src() == self.from;
+                w.extend_from_slice(&bundle.encode_v3_to(!elide_key, None));
             }
             Body::Batch { num, bundles } => {
                 let to = (enc.elide && self.to != EVERYONE).then_some(self.to);
@@ -1591,6 +1647,17 @@ impl Frame {
                 let recipient = (to != EVERYONE).then_some(to);
                 match WireBundle::read_v3_or_need_key(&mut r, key, recipient)? {
                     Ok(b) => Body::Bundle(Box::new(b)),
+                    Err(seq) => Body::NeedKey { seq },
+                }
+            }
+            K_SHARED => {
+                let also = read_also(&mut r)?;
+                let key = (!is_unresolved(&from)).then(|| dir.key(&from)).flatten();
+                match WireBundle::read_v3_or_need_key(&mut r, key, None)? {
+                    Ok(b) => Body::Shared {
+                        also,
+                        bundle: Box::new(b),
+                    },
                     Err(seq) => Body::NeedKey { seq },
                 }
             }
@@ -1900,7 +1967,9 @@ impl Frame {
             Body::Gateway(_) => K_GATEWAY,
             Body::Qsy { .. } => K_QSY,
             // Version 3 only.
-            Body::Batch { .. } | Body::Receipts(_) | Body::NeedKey { .. } => 0,
+            Body::Batch { .. } | Body::Shared { .. } | Body::Receipts(_) | Body::NeedKey { .. } => {
+                0
+            }
         });
         w.extend_from_slice(&self.from);
         w.extend_from_slice(&self.to);
@@ -1976,7 +2045,8 @@ impl Frame {
                     w.extend_from_slice(&t.to_be_bytes());
                 }
             }
-            Body::Batch { .. } | Body::Receipts(_) | Body::NeedKey { .. } => {}
+            Body::Batch { .. } | Body::Shared { .. } | Body::Receipts(_) | Body::NeedKey { .. } => {
+            }
         }
         w
     }
@@ -2037,11 +2107,11 @@ impl Reassembly {
         now_ms: u64,
     ) -> Option<Vec<u8>> {
         if self.partial.len() >= MAX_PARTIAL && !self.partial.contains_key(&(from, msg)) {
-            // Drop the partial frame heard from longest ago.
+            // Drop the partial frame heard from longest ago, one for another station first.
             let oldest = self
                 .partial
                 .iter()
-                .min_by_key(|(_, p)| p.last_ms)
+                .min_by_key(|(_, p)| (p.to_me, p.last_ms))
                 .map(|(k, _)| *k)?;
             self.partial.remove(&oldest);
         }
@@ -2063,6 +2133,12 @@ impl Reassembly {
             return Some(p.pieces.into_iter().flatten().flatten().collect());
         }
         None
+    }
+
+    /// Whether pieces of message `msg` from `from` are held.
+    #[must_use]
+    pub fn holds(&self, from: [u8; 16], msg: u32) -> bool {
+        self.partial.contains_key(&(from, msg))
     }
 
     /// The pieces held of a partial frame addressed to this node, for a gap report
@@ -2972,6 +3048,50 @@ mod tests {
                 Frame::decode(&[&e[..], &[1, 2, 3]].concat()),
                 Some(hello(Some(salt)))
             );
+        }
+    }
+
+    #[test]
+    fn a_frame_for_several_stations_round_trips() {
+        let me = am_crypto::NodeKey::from_seed(&[1; 32]);
+        let to = am_crypto::NodeKey::from_seed(&[3; 32]);
+        let known = Known(vec![(me.clone(), true), (to.clone(), true)]);
+        let mut b = bundle(&me, b"for all of you");
+        // Its destination is the addressed station: still named, for the others.
+        b.dst = WireDst::Node(to.node_id());
+        b.sign(&me);
+        let f = Frame {
+            from: me.node_id(),
+            to: to.node_id(),
+            body: Body::Shared {
+                also: vec![(0x0102_0304, 2), (0x0506_0708, 300)],
+                bundle: Box::new(b),
+            },
+        };
+        let e = f.encode_with(Enc::COMPACT);
+        assert_eq!(e[3], 12);
+        assert_eq!(Frame::decode_with(&e, &known), Some(f.clone()));
+        // A reader that does not know the addressed station reads the same bundle.
+        let Some(Frame {
+            body: Body::Shared { bundle, .. },
+            ..
+        }) = Frame::decode_with(&e, &Known(vec![(me, true)]))
+        else {
+            panic!("a shared frame");
+        };
+        assert!(bundle.verify());
+        // The first piece says whom it names, with short and with full ids.
+        for enc in [Enc::COMPACT, Enc::default()] {
+            let first = &f.encode_with(enc)[..60];
+            assert!(shares_with(first, 0x0506_0708));
+            assert!(!shares_with(first, 0x0506_0709));
+            assert!(!shares_with(&first[..HEADER_SHORT + 3], 0x0506_0708));
+        }
+        // Nobody or too many named: not a frame.
+        for n in [0, 4, 255] {
+            let mut bad = e.clone();
+            bad[HEADER_SHORT] = n;
+            assert_eq!(Frame::decode_with(&bad, &known), None);
         }
     }
 

@@ -905,7 +905,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         if !self.peers[si].in_flight.is_empty() {
             return None;
         }
-        self.pick(si, tier, u32::MAX, now)
+        self.pick(si, tier, u32::MAX, now, None)
     }
 
     /// Another bundle to send to `peer` over `carrier` together with those already in
@@ -923,11 +923,37 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         if self.peers[si].in_flight.is_full() {
             return None;
         }
-        self.pick(si, tier, max_size, now)
+        self.pick(si, tier, max_size, now, None)
     }
 
-    /// The best bundle for the link in slot `si`, now in flight there.
-    fn pick(&mut self, si: usize, tier: Priority, max_size: u32, now: Timestamp) -> Option<Offer> {
+    /// Bundle `id`, already on its way to another neighbour, for `peer` over `carrier`
+    /// too, if that link is open and idle and the peer should have it: for a frame that
+    /// several neighbours take at once. It is then in flight on this link as well, and
+    /// finishes there on its own ([`Engine::tx_done`]).
+    pub fn also_for(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        id: BundleId,
+        now: Timestamp,
+    ) -> Option<Offer> {
+        let si = self.slot(peer, carrier)?;
+        if !self.peers[si].in_flight.is_empty() {
+            return None;
+        }
+        self.pick(si, Priority::Civilian, u32::MAX, now, Some(id))
+    }
+
+    /// The best bundle for the link in slot `si`, or `only` that one if it may go; now
+    /// in flight there.
+    fn pick(
+        &mut self,
+        si: usize,
+        tier: Priority,
+        max_size: u32,
+        now: Timestamp,
+        only: Option<BundleId>,
+    ) -> Option<Offer> {
         let me = self.me;
         let reg = self.reg;
         let p = &self.peers[si];
@@ -955,6 +981,9 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         let mut best: Option<Candidate> = None;
         let renewal = self.policy.renewal();
         for ((m, d), via) in self.store.iter_with_digest().zip(self.store.vias()) {
+            if only.is_some_and(|id| id != m.id) {
+                continue;
+            }
             if m.is_expired(now) || m.copies == 0 || busy_elsewhere(&m.id) {
                 continue;
             }
@@ -2097,6 +2126,51 @@ mod tests {
         assert_eq!(p.renewal().map(|r| r.copies), Some(2));
         p.set_backbone(None, true);
         assert_eq!(p.renewal().map(|r| (r.every_ms, r.copies)), Some((100, 0)));
+    }
+
+    #[test]
+    fn a_bundle_under_way_to_one_neighbour_goes_to_others_with_their_own_tokens() {
+        let reg = RegProfile::default();
+        let sw = SprayAndWait { copies: 8 };
+        let mut a: Engine<SprayAndWait, 8, 4> = Engine::new(n(1), reg, sw);
+        let mut b: Engine<SprayAndWait, 8, 4> = Engine::new(n(2), reg, sw);
+        let mut c: Engine<SprayAndWait, 8, 4> = Engine::new(n(3), reg, sw);
+        let send = |a: &mut Engine<SprayAndWait, 8, 4>, dst| {
+            a.originate(
+                Destination::Node(n(dst)),
+                MessageClass::Chat,
+                Priority::Civilian,
+                Protection::SignedOnly,
+                10,
+                None,
+                Timestamp(0),
+            )
+            .unwrap()
+            .id
+        };
+        let far = send(&mut a, 9);
+        let other = send(&mut a, 8);
+        connect(&mut a, &mut b, LF);
+        connect(&mut a, &mut c, LF);
+        let lf = CarrierClass::LicenceFree;
+        let first = a.next_for(n(2), lf, Timestamp(1)).unwrap();
+        let id = first.meta.id;
+        assert!(id == far || id == other);
+        assert_eq!(first.meta.copies, 4);
+        let second = a.also_for(n(3), lf, id, Timestamp(1)).unwrap();
+        assert_eq!((second.meta.id, second.meta.copies), (id, 2));
+        // The link is busy now, for this bundle or another.
+        assert!(a.also_for(n(3), lf, id, Timestamp(1)).is_none());
+        assert!(a.next_for(n(3), lf, Timestamp(1)).is_none());
+        // Each ends on its own: what the second did not get comes back.
+        a.tx_done(n(2), lf, true, Timestamp(2));
+        a.tx_done(n(3), lf, false, Timestamp(2));
+        let again = a.also_for(n(3), lf, id, Timestamp(3)).unwrap();
+        assert_eq!(again.meta.copies, 2);
+        assert!(
+            a.also_for(n(2), lf, id, Timestamp(3)).is_none(),
+            "it has it"
+        );
     }
 
     #[test]
