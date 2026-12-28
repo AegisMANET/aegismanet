@@ -80,7 +80,8 @@ fn holds(n: &Node, label: &str) -> usize {
 }
 
 async fn until(what: &str, mut f: impl FnMut() -> bool) {
-    for _ in 0..400 {
+    // A minute: a hello missed while a node starts is only sent again after a while.
+    for _ in 0..1200 {
         if f() {
             return;
         }
