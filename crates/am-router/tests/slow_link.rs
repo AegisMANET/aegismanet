@@ -1215,3 +1215,89 @@ async fn a_neighbour_that_stops_answering_is_reached_through_others() {
         n.shutdown();
     }
 }
+
+const K_BUNDLE: u8 = 3;
+const K_SHARED: u8 = 12;
+
+/// Four stations on one channel; the first has a message of `len` bytes for a station
+/// that is not there. Returns what went on air until all three others carry it and the
+/// first knows, and its counters.
+async fn for_someone_far(len: usize, loss: Loss) -> (Vec<OnAir>, Value) {
+    let (ns, log) = nodes(4, loss).await;
+    until("contacts", 120, || {
+        ns.iter().all(|n| open_contacts(n) == 3).then_some(())
+    })
+    .await;
+    // The hellos that opened the contacts may still be under way.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let before = log.lock().unwrap().len();
+    let mut s = chat(&ns[1], len);
+    s.destination = Destination::Node {
+        id: am_host::util::hex(&[9; 16]),
+    };
+    ns[0].submit(&Principal::user("u"), s, None).unwrap();
+    until("all three carry it", 90, || {
+        (ns[1..]
+            .iter()
+            .all(|n| counters(n)["stored_for_others"] == 1)
+            && counters(&ns[0])["bundles_acked"] == 3)
+            .then_some(())
+    })
+    .await;
+    let c = counters(&ns[0]);
+    let air = log.lock().unwrap()[before..].to_vec();
+    for n in ns {
+        n.shutdown();
+    }
+    (air, c)
+}
+
+fn sent_by_0(air: &[OnAir], kind: u8) -> usize {
+    air.iter().filter(|f| f.from == 0 && f.kind == kind).count()
+}
+
+/// A message to carry for a station that is not in range goes on air once, and each of
+/// the three neighbours answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_frame_serves_several_neighbours() {
+    let (air, c) = for_someone_far(40, lossless()).await;
+    let sent = sent_by_0(&air, K_SHARED) + sent_by_0(&air, K_FRAG);
+    assert!((1..=2).contains(&sent), "{air:?}");
+    assert_eq!(sent_by_0(&air, K_BUNDLE), 0, "{air:?}");
+    let acks = air.iter().filter(|f| f.kind == K_ACK).count();
+    assert_eq!(acks, 3, "{air:?}");
+    assert_eq!(c["shared_sent"], 1, "{c}");
+    assert_eq!(c["bundles_sent"], 3, "{c}");
+    assert_eq!(c["ack_timeouts"], 0, "{c}");
+}
+
+/// The same for a message longer than one frame: every neighbour joins the pieces.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_message_serves_several_neighbours_at_once() {
+    let (air, c) = for_someone_far(500, lossless()).await;
+    assert!(sent_by_0(&air, K_FRAG) <= 5, "{air:?}");
+    assert_eq!(c["shared_sent"], 1, "{c}");
+    assert_eq!(c["ack_timeouts"], 0, "{c}");
+}
+
+/// One neighbour's ack is lost: the message goes again to that neighbour alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_neighbour_that_did_not_answer_gets_the_message_on_its_own() {
+    let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // The third ack for it: a station named besides the addressed one.
+    let loss: Loss = Arc::new(move |_, kind, _, _| {
+        let n = lost.fetch_add(
+            usize::from(kind == K_ACK),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if kind == K_ACK && n == 2 {
+            Fate::Lost
+        } else {
+            Fate::Arrives
+        }
+    });
+    let (_, c) = for_someone_far(40, loss).await;
+    assert_eq!(c["shared_sent"], 1, "{c}");
+    assert_eq!(c["ack_timeouts"], 1, "{c}");
+    assert_eq!(c["bundle_resends"], 1, "{c}");
+}
