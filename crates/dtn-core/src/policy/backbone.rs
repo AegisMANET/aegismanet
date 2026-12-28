@@ -67,6 +67,11 @@ pub struct BackboneParams {
     /// A bundle becomes distant only this long after it was created, so radio gets
     /// the first chance (milliseconds; 0 = at once).
     pub patience_ms: u64,
+    /// With `direct_only`: the originator of a distant bundle this old also gives single
+    /// copies to nodes that are no gateways, as many as its copies allow, and they wait to
+    /// meet a gateway too. Without this, mail from a node that stays out of every
+    /// gateway's range never leaves it (milliseconds; `None`: never).
+    pub hand_on_ms: Option<u64>,
 }
 
 impl Default for BackboneParams {
@@ -82,6 +87,7 @@ impl Default for BackboneParams {
             open_min_rings: 1,
             sealed_min_rings: 1,
             patience_ms: 0,
+            hand_on_ms: Some(30 * 60_000),
         }
     }
 }
@@ -187,6 +193,16 @@ impl<R: ForwardingPolicy, const K: usize, const X: usize, const S: usize> Backbo
     /// Whether `peer`'s last hello said it is a gateway.
     fn peer_gateway(&self, peer: NodeId) -> bool {
         self.peers.iter().any(|(n, _, g)| *n == peer && *g)
+    }
+
+    /// The exits for `meta` over the backbone, if its region has any.
+    fn exits_for(&self, meta: &BundleMeta) -> Option<&[Option<NodeId>; 2]> {
+        let route = self.exits.iter().find(|e| Some(e.region) == meta.region)?;
+        Some(if meta.protection == Protection::EndToEnd {
+            &route.sealed
+        } else {
+            &route.open
+        })
     }
 
     fn give(meta: &BundleMeta) -> u16 {
@@ -322,13 +338,8 @@ impl<R: ForwardingPolicy, const K: usize, const X: usize, const S: usize> Forwar
             if !self.distant(meta, ctx.now) {
                 return Forward::No;
             }
-            let Some(route) = self.exits.iter().find(|e| Some(e.region) == meta.region) else {
+            let Some(list) = self.exits_for(meta) else {
                 return Forward::No;
-            };
-            let list = if meta.protection == Protection::EndToEnd {
-                &route.sealed
-            } else {
-                &route.open
             };
             let d = meta.id.digest();
             let again = self.sent.iter().any(|&(x, p)| x == d && p == ctx.peer);
@@ -341,6 +352,16 @@ impl<R: ForwardingPolicy, const K: usize, const X: usize, const S: usize> Forwar
             };
         }
         let distant = self.distant(meta, ctx.now);
+        if distant
+            && self.gateway
+            && self
+                .exits_for(meta)
+                .is_some_and(|l| l.iter().any(Option::is_some))
+        {
+            // It goes over the backbone. Radio copies back into this region would take the
+            // airtime that the gateway needs for the bundles that come in.
+            return Forward::No;
+        }
         if !distant || self.gateway {
             return self.inner.decide(meta, ctx);
         }
@@ -364,6 +385,15 @@ impl<R: ForwardingPolicy, const K: usize, const X: usize, const S: usize> Forwar
             Forward::Replicate {
                 give: Self::give(meta),
             }
+        } else if self.params.direct_only
+            && meta.id.src == ctx.me
+            && meta.copies > 1
+            && self
+                .params
+                .hand_on_ms
+                .is_some_and(|w| ctx.now.0.saturating_sub(meta.created.0) >= w)
+        {
+            Forward::Replicate { give: 1 }
         } else {
             Forward::No
         }
@@ -445,6 +475,51 @@ mod tests {
             p,
             gateway,
         }
+    }
+
+    #[test]
+    fn mail_that_meets_no_gateway_is_handed_on_by_its_originator() {
+        let mut b = B::new(NoRoute, BackboneParams::default());
+        b.set_backbone(Some(HERE), false);
+        let lf = env(CarrierClass::LicenceFree);
+        b.on_gossip(n(3), &gossip(0.0, false), Timestamp(0));
+        let mut far = meta(Some(THERE), Protection::EndToEnd);
+        far.copies = 8;
+        let at = |m: u64| Ctx {
+            now: Timestamp(m * 60_000),
+            ..ctx(3, &lf)
+        };
+        assert_eq!(b.decide(&far, &at(29)), Forward::No);
+        assert_eq!(b.decide(&far, &at(30)), Forward::Replicate { give: 1 });
+        // It keeps one copy, and a carrier passes its own only to a gateway.
+        let last = BundleMeta { copies: 1, ..far };
+        assert_eq!(b.decide(&last, &at(30)), Forward::No);
+        let mut carried = far;
+        carried.id.src = n(7);
+        assert_eq!(b.decide(&carried, &at(30)), Forward::No);
+    }
+
+    #[test]
+    fn a_gateway_with_an_exit_sends_no_radio_copies_of_distant_mail() {
+        let mut g: Backbone<Epidemic, 8, 4> = Backbone::new(Epidemic, BackboneParams::default());
+        g.set_backbone(Some(HERE), true);
+        let lf = env(CarrierClass::LicenceFree);
+        g.on_gossip(n(3), &gossip(0.0, false), Timestamp(0));
+        let sealed = meta(Some(THERE), Protection::EndToEnd);
+        let radio =
+            |g: &Backbone<Epidemic, 8, 4>, m: BundleMeta| g.decide(&m, &ctx(3, &lf)) != Forward::No;
+        assert!(radio(&g, sealed), "no exit known: radio is the only way");
+        g.set_exits(&[ExitRoute {
+            region: THERE,
+            sealed: [None, None],
+            open: [Some(n(5)), None],
+        }]);
+        assert!(radio(&g, sealed), "no exit for sealed bundles");
+        assert!(!radio(&g, meta(Some(THERE), Protection::SignedOnly)));
+        // Mail that came in over the backbone goes on by radio.
+        let mut came = meta(Some(HERE), Protection::SignedOnly);
+        came.backboned = true;
+        assert!(radio(&g, came));
     }
 
     #[test]
