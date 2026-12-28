@@ -964,6 +964,8 @@ struct Counters {
     receipts_taken: u64,
     /// Receipts for a message held here that did not check.
     receipts_refused: u64,
+    /// Mail sent on to the node where the person it is for is now.
+    sent_on: u64,
     /// Flights taken back because their bundle was waiting for duty-cycle budget.
     held_for_airtime: u64,
     /// Refresh hellos sent to everyone on shared radio channels.
@@ -1044,6 +1046,9 @@ pub struct Router {
     engine: Box<Eng>,
     dir: Option<PathBuf>,
     held: HashMap<BundleId, Held>,
+    /// Mail for persons delivered here, as it was signed, for sending it on if they move:
+    /// when it expires, and the bundle.
+    person_mail: HashMap<MessageId, (u64, Vec<u8>)>,
     /// Own messages: host id to bundle id and expiry.
     by_mid: HashMap<MessageId, (BundleId, u64)>,
     /// Own bundles: how many peers have taken a copy.
@@ -1373,7 +1378,7 @@ fn meta_of(w: &WireBundle, p: &Payload) -> Option<BundleMeta> {
         protection: protection_from(w.protection)?,
         created: ts(w.created_ms),
         lifetime_ms: w.lifetime_ms,
-        size: u32::try_from(p.message.body.len()).unwrap_or(u32::MAX),
+        size: u32::try_from(p.message.body.len() + p.sent_on.len()).unwrap_or(u32::MAX),
         copies: w.copies,
         hops: w.hops,
         hop_limit: w.hop_limit,
@@ -1467,6 +1472,7 @@ impl Router {
             engine,
             dir,
             held: HashMap::new(),
+            person_mail: HashMap::new(),
             by_mid: HashMap::new(),
             taken_by: HashMap::new(),
             settled: HashSet::new(),
@@ -1532,6 +1538,113 @@ impl Router {
             .as_ref()
             .filter(|_| self.cfg.persist)
             .map(|d| d.join("bundles"))
+    }
+
+    fn person_mail_path(&self, id: &MessageId) -> Option<PathBuf> {
+        self.dir
+            .as_ref()
+            .filter(|_| self.cfg.persist)
+            .map(|d| d.join("person-mail").join(format!("{id}.bundle")))
+    }
+
+    /// Keep the signed bundle of mail for a person that is delivered here.
+    fn keep_person_mail(&mut self, w: &WireBundle, p: &Payload) {
+        if !matches!(p.message.destination, Destination::Person { .. })
+            || self.person_mail.contains_key(&p.mid)
+        {
+            return;
+        }
+        if self.person_mail.len() >= self.cfg.store_limit {
+            if let Some(id) = self
+                .person_mail
+                .iter()
+                .min_by_key(|(_, (until, _))| *until)
+                .map(|(id, _)| *id)
+            {
+                self.drop_person_mail(&id);
+            }
+        }
+        let bytes = w.encode_v3(true);
+        if let Some(path) = self.person_mail_path(&p.mid) {
+            if let Err(e) = write_atomic(&path, &bytes) {
+                tracing::warn!(error = %e, "could not save mail held for a person");
+            }
+        }
+        self.person_mail
+            .insert(p.mid, (w.created_ms.saturating_add(w.lifetime_ms), bytes));
+    }
+
+    fn drop_person_mail(&mut self, id: &MessageId) {
+        if self.person_mail.remove(id).is_some() {
+            if let Some(path) = self.person_mail_path(id) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Mail for a person from its signed bundle, if that is genuine.
+    fn read_person_mail(bytes: &[u8]) -> Option<(WireBundle, Payload)> {
+        let w = WireBundle::decode_v3(bytes).filter(WireBundle::verify)?;
+        let p = crate::payload::decode(&w)?;
+        meta_of(&w, &p)?;
+        (p.sent_on.is_empty() && matches!(p.message.destination, Destination::Person { .. }))
+            .then_some((w, p))
+    }
+
+    fn load_person_mail(&mut self, dir: &Path, now: u64) -> std::io::Result<()> {
+        let dir = dir.join("person-mail");
+        std::fs::create_dir_all(&dir)?;
+        for entry in std::fs::read_dir(&dir)?.flatten() {
+            let path = entry.path();
+            let good = std::fs::read(&path).ok().and_then(|b| {
+                let (w, p) = Self::read_person_mail(&b)?;
+                let until = w.created_ms.saturating_add(w.lifetime_ms);
+                (until > now).then_some((p.mid, (until, b)))
+            });
+            match good {
+                Some((id, kept)) => {
+                    self.person_mail.insert(id, kept);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Send mail held here for a person on to `node`, where they are now.
+    fn send_on(
+        &mut self,
+        ctx: &ForwarderCtx<'_>,
+        rec: &MessageRecord,
+        node: &str,
+        now: u64,
+    ) -> Vec<Action> {
+        let mut on = rec.clone();
+        if let Destination::Person { node: n, .. } = &mut on.message.destination {
+            node.clone_into(n);
+        }
+        if rec.source_node == ctx.local_node {
+            return self.submit(ctx, &on, now);
+        }
+        let Some((until, bytes)) = self.person_mail.get(&rec.id).cloned() else {
+            tracing::warn!(id = %rec.id, "mail for a person who moved is not held any more");
+            return Vec::new();
+        };
+        let left_s = until.saturating_sub(now) / 1000;
+        if left_s == 0 {
+            return Vec::new();
+        }
+        on.message.destination = Destination::Node { id: node.into() };
+        on.message.lifetime_s = Some(u32::try_from(left_s).unwrap_or(u32::MAX));
+        on.message.content_type = "text/plain; charset=utf-8".into();
+        on.message.body.clear();
+        on.message.region = None;
+        on.sender_name = None;
+        on.created_ms = now;
+        self.stats.sent_on += 1;
+        self.originate(ctx, &on, bytes, now)
     }
 
     fn bundle_path(&self, id: &BundleId) -> Option<PathBuf> {
@@ -1609,6 +1722,8 @@ impl Router {
                 }
                 if m.id.src == self.me {
                     seq = seq.max(m.id.seq.wrapping_add(1));
+                }
+                if m.id.src == self.me && p.sent_on.is_empty() {
                     self.by_mid.insert(p.mid, (m.id, m.expires().0));
                 }
                 self.held.insert(
@@ -1621,6 +1736,7 @@ impl Router {
                 );
                 loaded += 1;
             }
+            self.load_person_mail(&dir, now)?;
             if loaded > 0 {
                 tracing::info!(bundles = loaded, "router restored held bundles");
             }
@@ -3794,12 +3910,17 @@ impl Router {
                     Received::Delivered => {
                         self.stats.delivered_here += 1;
                         tracing::info!(from = %hex(meta.id.src), id = %short(&meta.id), "bundle delivered here");
-                        out.push(Action::Deliver(Box::new(record(
-                            &p,
-                            meta.id.src,
-                            Flow::Inbound,
-                            now,
-                        ))));
+                        if p.sent_on.is_empty() {
+                            self.keep_person_mail(&w, &p);
+                            out.push(Action::Deliver(Box::new(record(
+                                &p,
+                                meta.id.src,
+                                Flow::Inbound,
+                                now,
+                            ))));
+                        } else {
+                            self.deliver_sent_on(&p.sent_on, now, out);
+                        }
                         keep(self, p);
                         AckStatus::Accepted
                     }
@@ -3807,6 +3928,18 @@ impl Router {
                         self.stats.stored_for_others += 1;
                         if let Received::StoredEvicting(v) = r {
                             self.unhold(&v.id);
+                        }
+                        // Word for the gateways of where a person is now: this node may
+                        // hold mail for them.
+                        if p.message.content_type == am_host::dirmsg::CONTENT_TYPE
+                            && meta.dst.channel().is_some()
+                        {
+                            out.push(Action::Deliver(Box::new(record(
+                                &p,
+                                meta.id.src,
+                                Flow::Inbound,
+                                now,
+                            ))));
                         }
                         keep(self, p);
                         AckStatus::Accepted
@@ -3826,6 +3959,30 @@ impl Router {
                 }
             }
         }
+    }
+
+    /// Mail for a person that the node they left sent on to this one.
+    fn deliver_sent_on(&mut self, bytes: &[u8], now: u64, out: &mut Vec<Action>) {
+        let Some((w, mut p)) = Self::read_person_mail(bytes) else {
+            self.stats.invalid += 1;
+            tracing::warn!("mail sent on with a bad signature or encoding dropped");
+            return;
+        };
+        if w.created_ms.saturating_add(w.lifetime_ms) <= now {
+            self.stats.arrived_expired += 1;
+            return;
+        }
+        self.learn_origin(NodeId(w.src()), w.public);
+        self.keep_person_mail(&w, &p);
+        if let Destination::Person { node, .. } = &mut p.message.destination {
+            *node = hex(self.me);
+        }
+        out.push(Action::Deliver(Box::new(record(
+            &p,
+            NodeId(w.src()),
+            Flow::Inbound,
+            now,
+        ))));
     }
 
     /// A bundle a leaf originated, arriving on its leaf link, gets this router's copy
@@ -4290,6 +4447,17 @@ impl Router {
     }
 
     fn submit(&mut self, ctx: &ForwarderCtx<'_>, rec: &MessageRecord, now: u64) -> Vec<Action> {
+        self.originate(ctx, rec, Vec::new(), now)
+    }
+
+    /// Start a bundle for `rec`, carrying `sent_on` if that is not empty.
+    fn originate(
+        &mut self,
+        ctx: &ForwarderCtx<'_>,
+        rec: &MessageRecord,
+        sent_on: Vec<u8>,
+        now: u64,
+    ) -> Vec<Action> {
         if rec.is_for_node(ctx.local_node) {
             return vec![Action::SetState {
                 id: rec.id,
@@ -4319,7 +4487,7 @@ impl Router {
             HostProtection::Signed => Protection::SignedOnly,
             HostProtection::Encrypted => Protection::EndToEnd,
         };
-        let size = u32::try_from(m.body.len()).unwrap_or(u32::MAX);
+        let size = u32::try_from(m.body.len() + sent_on.len()).unwrap_or(u32::MAX);
         let region = match self.region_for(dst, m.region.as_deref()) {
             Ok(r) => r,
             Err(e) => return refuse(e),
@@ -4360,6 +4528,7 @@ impl Router {
             label: rec.label,
             created_ms: meta.created.0,
             receipt,
+            sent_on,
         };
         let mut w = WireBundle {
             public: self.public,
@@ -4385,8 +4554,12 @@ impl Router {
         };
         w.payload = crate::payload::encode(&payload, &w);
         w.sign(&self.key);
+        // The state of a message sent on is its author's to follow, not this node's.
+        let own = payload.sent_on.is_empty();
         self.hold(meta.id, w, payload, now);
-        self.by_mid.insert(rec.id, (meta.id, meta.expires().0));
+        if own {
+            self.by_mid.insert(rec.id, (meta.id, meta.expires().0));
+        }
         self.save_seq();
         self.stats.originated += 1;
         tracing::info!(id = %short(&meta.id), class = m.class.name(), lifetime_s, "bundle originated");
@@ -4535,6 +4708,15 @@ impl Router {
         }
         let mut expired = 0;
         self.engine.tick(ts(now), |_| expired += 1);
+        let over: Vec<MessageId> = self
+            .person_mail
+            .iter()
+            .filter(|(_, (until, _))| *until <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in over {
+            self.drop_person_mail(&id);
+        }
         self.stats.expired_dropped += expired;
         let silent_ms = self.cfg.hello_refresh_s * 3_000 + 10_000;
         let refresh_ms = self.cfg.hello_refresh_s * 1000;
@@ -5883,6 +6065,9 @@ impl Forwarder for Router {
         self.sync(ctx, down, now, &mut out);
         match input {
             ForwarderInput::Submitted(rec) => out.extend(self.submit(ctx, rec, now)),
+            ForwarderInput::SendOn { message, node } => {
+                out.extend(self.send_on(ctx, message, node, now));
+            }
             ForwarderInput::Frame { link, data, meta } => {
                 self.frame(link, data, meta, now, &mut out);
             }
@@ -6428,6 +6613,85 @@ fn minute(now_ms: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mail_held_for_a_person_survives_a_restart_until_it_expires() {
+        let dir = std::env::temp_dir().join(format!(
+            "am-person-mail-{}",
+            util::hex(&util::random_bytes::<8>())
+        ));
+        let author = NodeKey::from_seed(&[1; 32]);
+        let me = NodeKey::from_seed(&[2; 32]);
+        // Bundles carry whole seconds.
+        let now = util::now_ms() / 1000 * 1000;
+        let p = Payload {
+            mid: MessageId([7; 16]),
+            sender_name: None,
+            message: am_host::Submission {
+                class: HostClass::Chat,
+                priority: Some(Priority::Civilian),
+                destination: Destination::Person {
+                    address: String::new(),
+                    node: util::hex(&me.node_id()),
+                    tag: "0123456789abcdef".into(),
+                },
+                lifetime_s: Some(3600),
+                protection: HostProtection::Signed,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: "hello".into(),
+                region: None,
+            },
+            label: am_host::message::OriginLabel::Unlabelled,
+            created_ms: now,
+            receipt: None,
+            sent_on: Vec::new(),
+        };
+        let mut w = WireBundle {
+            public: author.public(),
+            seq: 1,
+            dst: WireDst::Node(me.node_id()),
+            class: class_code(HostClass::Chat),
+            orig_tier: Priority::Civilian as u8,
+            protection: 0,
+            created_ms: now,
+            lifetime_ms: 3_600_000,
+            hop_limit: 8,
+            payload: Vec::new(),
+            region: None,
+            from_region: None,
+            sig: [0; 64],
+            tier: Priority::Civilian as u8,
+            copies: 1,
+            hops: 0,
+            backboned: false,
+            form: Form::V3,
+        };
+        w.payload = crate::payload::encode(&p, &w);
+        w.sign(&author);
+        let router = || {
+            Router::new(
+                NodeKey::from_seed(&[2; 32]),
+                RouterConfig::default(),
+                Some(dir.clone()),
+            )
+            .unwrap()
+        };
+        router().keep_person_mail(&w, &p);
+        let mut r = router();
+        let (until, bytes) = r.person_mail.get(&p.mid).cloned().unwrap();
+        assert_eq!(until, now + 3_600_000);
+        let (back, _) = Router::read_person_mail(&bytes).unwrap();
+        assert_eq!(back.public, author.public());
+        // A changed byte is not the author's word.
+        let mut bad = bytes.clone();
+        let i = bad.windows(5).position(|x| x == b"hello").unwrap();
+        bad[i] = b'j';
+        assert!(Router::read_person_mail(&bad).is_none());
+        r.tick(until + 1, &mut Vec::new());
+        assert!(r.person_mail.is_empty());
+        assert!(router().person_mail.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn channel_ids_are_stable_and_never_the_neighbourhood() {

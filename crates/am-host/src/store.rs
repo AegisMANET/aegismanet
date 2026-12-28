@@ -36,7 +36,9 @@ impl Query {
                 .as_ref()
                 .is_none_or(|o| r.owner.as_ref() == Some(o))
             && self.inbox_of.as_ref().is_none_or(|n| {
-                r.flow == Flow::Inbound || (r.is_for_node(n) && r.state == Lifecycle::Delivered)
+                // Mail written here for a person who came here since is theirs to read too.
+                r.flow == Flow::Inbound
+                    || (r.state == Lifecycle::Delivered && (r.is_for_node(n) || r.is_personal()))
             })
             && self.after_seq.is_none_or(|s| r.seq > s)
             && self.reader.as_ref().is_none_or(|p| {

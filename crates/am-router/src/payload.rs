@@ -19,6 +19,15 @@
 //! | 9 | originator's label for amateur links: 1 written by a licensed amateur, 2 emergency traffic | neither |
 //! | 10 | check of the delivery receipt, 12-byte string (`am_crypto::receipt_check`) | the destination signs its receipt |
 //!
+//! | 11 | a bundle sent on to the node where its reader is now, as it was signed: byte string | an ordinary message |
+//!
+//! **Mail sent on.** Mail for a person who has moved goes on from the node (or gateway) it
+//! was addressed to in a new bundle to the person's node. That carries the whole first
+//! bundle (key 11, wire version 3 with the originator's key), so the author's signature
+//! still proves who wrote it, and an empty body. A bundle inside another never holds a
+//! third: each node that sends it on wraps the first one again. The class, tier and label
+//! are those of the mail, so every link treats it alike. It is as readable as any other.
+//!
 //! Destinations: `[0, id]` a node, `[1, hops]` the neighbourhood, `[2, cell]` an area,
 //! `[3, name]` a channel, `[4, role]` or `[4, role, cell]` a role,
 //! `[5, tag]` a person at the bundle's node destination, by their recipient tag for the
@@ -57,6 +66,9 @@ pub(crate) struct Payload {
     /// What the secret in the delivery receipt must hash to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<[u8; RECEIPT_CHECK_LEN]>,
+    /// The bundle sent on in this one; empty for an ordinary message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_on: Vec<u8>,
 }
 
 const DEFAULT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
@@ -81,6 +93,7 @@ const P_REGION: u8 = 7;
 const P_ENCRYPTED: u8 = 8;
 const P_LABEL: u8 = 9;
 const P_RECEIPT: u8 = 10;
+const P_SENT_ON: u8 = 11;
 
 /// Encode `p` as the payload of `w` (whose form, destination, tier and lifetime are
 /// set).
@@ -136,7 +149,8 @@ fn encode_cbor(p: &Payload, w: &WireBundle) -> Result<Vec<u8>, EncError> {
         + u64::from(m.region.is_some())
         + u64::from(m.protection == HostProtection::Encrypted)
         + u64::from(p.label.code().is_some())
-        + u64::from(p.receipt.is_some());
+        + u64::from(p.receipt.is_some())
+        + u64::from(!p.sent_on.is_empty());
     let mut e = minicbor::Encoder::new(Vec::with_capacity(m.body.len() + 32));
     e.map(fields)?;
     e.u8(P_MID)?.bytes(&p.mid.0)?;
@@ -210,6 +224,9 @@ fn encode_cbor(p: &Payload, w: &WireBundle) -> Result<Vec<u8>, EncError> {
     if let Some(c) = &p.receipt {
         e.u8(P_RECEIPT)?.bytes(c)?;
     }
+    if !p.sent_on.is_empty() {
+        e.u8(P_SENT_ON)?.bytes(&p.sent_on)?;
+    }
     Ok(e.into_writer())
 }
 
@@ -232,6 +249,7 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
     let mut protection = HostProtection::Signed;
     let mut label = OriginLabel::Unlabelled;
     let mut receipt = None;
+    let mut sent_on = Vec::new();
     for _ in 0..n {
         match d.u8()? {
             P_MID => mid = <[u8; 16]>::try_from(d.bytes()?).ok().map(MessageId),
@@ -282,6 +300,7 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
                 };
             }
             P_RECEIPT => receipt = <[u8; RECEIPT_CHECK_LEN]>::try_from(d.bytes()?).ok(),
+            P_SENT_ON => sent_on = d.bytes()?.to_vec(),
             _ => d.skip()?,
         }
     }
@@ -319,6 +338,7 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
         label,
         created_ms: w.created_ms,
         receipt,
+        sent_on,
     }))
 }
 
@@ -429,6 +449,7 @@ mod tests {
             label: OriginLabel::Unlabelled,
             created_ms: 1_765_000_000_000,
             receipt: None,
+            sent_on: Vec::new(),
         }
     }
 

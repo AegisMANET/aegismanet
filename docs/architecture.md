@@ -75,8 +75,19 @@ the gateway that knows them. It waits there until they come, and only they and t
 can open it in the app. On the air it names the person by a tag that changes every day, not
 by their address.
 
+Signing in at another node sends word of it towards the gateways, signed by the person. The
+gateways share who is known at which gateway; only that gateway knows the node. So:
+
+- A gateway sends the mail it gets for a person on to that person's node.
+- A node that the person left sends on the mail it holds for them, as soon as such word
+  passes through it. If nobody comes for the mail, it asks the gateways after half an hour,
+  and then every six hours.
+
+The mail goes on inside a new message, with the author's signature intact. Each node sends
+it to the same place once and keeps its own copy, in case the person comes back.
+
 *Delivered* means that the mail reached the node it was addressed to. It does not say that
-the person has read it.
+the person has read it, or that it has reached the node they moved to.
 
 ### Priority
 

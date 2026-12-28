@@ -1129,3 +1129,209 @@ async fn mail_to_a_person_waits_at_their_node() {
         n.shutdown();
     }
 }
+
+/// Mail waiting for a person at the node they left follows them to the node where they
+/// sign in next, and so does mail that is still sent to the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn mail_follows_a_person_to_their_new_node() {
+    use am_host::am_identity::archive::{self, Contents, KdfParams};
+    let (m1, m2) = (unique("moved1"), unique("moved2"));
+    let a = node(&[&m1], "").await;
+    let old = node(&[&m1, &m2], "").await;
+    let new = node(&[&m2], "").await;
+    until("contacts", || {
+        (open_contacts(&a) == 1 && open_contacts(&old) == 2 && open_contacts(&new) == 1)
+            .then_some(())
+    })
+    .await;
+    let (c, _) = Contents::create("jane", 0).unwrap();
+    let identity = c.identity.identity_id();
+    let address = c.identity.handle().address();
+    // Jane was at `old` an hour ago, and `a` was told so.
+    let hour_ago = am_host::util::now_ms() / 1000 - 3600;
+    let mut entry = am_host::directory::DirectoryEntry::new(
+        &address,
+        &am_host::am_identity::fingerprint(&identity),
+        &am_host::util::hex(&identity.0),
+        true,
+    );
+    entry.identity_doc = am_host::util::hex(&c.identity.encode());
+    entry.changed_s = hour_ago;
+    assert!(old.directory().record_registration(entry, ""));
+    a.directory().heard(
+        &[am_host::dirmsg::Found {
+            identity: identity.0,
+            address: address.clone(),
+            full_name: String::new(),
+            seq: hour_ago,
+        }],
+        old.node_id(),
+    );
+    let send = |text: &str| {
+        let to = Destination::Person {
+            address: address.clone(),
+            node: String::new(),
+            tag: String::new(),
+        };
+        a.submit(&Principal::user("alice"), msg(to, text), None)
+            .unwrap()
+    };
+    let first = send("before she moved");
+    until("mail at the old node", || old.message(&first.id)).await;
+    assert!(new.message(&first.id).is_none());
+
+    let archive = archive::seal(&c, b"pw", false, KdfParams::LOW_MEMORY).unwrap();
+    let n = new.clone();
+    let jane = tokio::task::spawn_blocking(move || {
+        n.sign_in(&am_host::SignIn {
+            archive: &archive,
+            password: b"pw",
+            card: None,
+            list_in_directory: true,
+            keep: false,
+        })
+        .unwrap()
+        .principal
+    })
+    .await
+    .unwrap();
+    let read_by = |p: &Principal, id| {
+        new.messages(&Query {
+            inbox_of: Some(new.node_id().into()),
+            reader: Some(p.clone()),
+            ..Query::default()
+        })
+        .into_iter()
+        .find(|r| r.id == id)
+    };
+    let got = until("the mail she left behind", || read_by(&jane, first.id)).await;
+    assert_eq!(got.message.body, "before she moved");
+    assert_eq!(got.source_node, a.node_id());
+    assert!(read_by(&Principal::user("bob"), first.id).is_none());
+    assert!(matches!(
+        old.message(&first.id).unwrap().state,
+        Lifecycle::Forwarded { .. }
+    ));
+    let second = send("after she moved");
+    let got = until("mail sent to the old node", || read_by(&jane, second.id)).await;
+    assert_eq!(got.message.body, "after she moved");
+    assert_eq!(status(&old)["counters"]["sent_on"], 2);
+    for n in [a, old, new] {
+        n.shutdown();
+    }
+}
+
+/// A gateway knows the node where a person registered, and sends their mail on to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_sends_mail_on_to_the_persons_node() {
+    use am_host::am_identity::archive::{self, Contents, KdfParams};
+    let (m1, m2) = (unique("gwmail1"), unique("gwmail2"));
+    let a = node(&[&m1], "").await;
+    let gw = node(&[&m1, &m2], "gateway = true").await;
+    let b = node(&[&m2], "").await;
+    until("contacts", || {
+        (open_contacts(&a) == 1 && open_contacts(&gw) == 2 && open_contacts(&b) == 1).then_some(())
+    })
+    .await;
+    let (c, _) = Contents::create("jane", 0).unwrap();
+    let archive = archive::seal(&c, b"pw", false, KdfParams::LOW_MEMORY).unwrap();
+    let n = b.clone();
+    let jane = tokio::task::spawn_blocking(move || {
+        n.sign_in(&am_host::SignIn {
+            archive: &archive,
+            password: b"pw",
+            card: None,
+            list_in_directory: true,
+            keep: false,
+        })
+        .unwrap()
+        .principal
+    })
+    .await
+    .unwrap();
+    let identity = am_host::util::hex(&c.identity.identity_id().0);
+    until("registration", || {
+        (gw.directory().whereabouts(&identity)? == b.node_id()).then_some(())
+    })
+    .await;
+    // The sender finds her by asking the gateway.
+    let address = c.identity.handle().address();
+    until("an answer from the gateway", || {
+        a.lookup(&address).0.into_iter().next()
+    })
+    .await;
+    let to = Destination::Person {
+        address,
+        node: String::new(),
+        tag: String::new(),
+    };
+    let rec = a
+        .submit(
+            &Principal::user("alice"),
+            msg(to, "through the gateway"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(rec.message.destination.node(), Some(gw.node_id()));
+    let got = until("mail at her node", || {
+        b.messages(&Query {
+            inbox_of: Some(b.node_id().into()),
+            reader: Some(jane.clone()),
+            ..Query::default()
+        })
+        .into_iter()
+        .next()
+    })
+    .await;
+    assert_eq!(got.message.body, "through the gateway");
+    assert_eq!(got.source_node, a.node_id());
+    for n in [a, gw, b] {
+        n.shutdown();
+    }
+}
+
+/// Word of a person signing in at a gateway reaches the node they left, over radio.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_tells_the_nodes_around_it_who_came() {
+    use am_host::am_identity::archive::{self, Contents, KdfParams};
+    let m = unique("gwtells");
+    let old = node(&[&m], "").await;
+    let gw = node(&[&m], "gateway = true").await;
+    until("contacts", || {
+        (open_contacts(&old) == 1 && open_contacts(&gw) == 1).then_some(())
+    })
+    .await;
+    let (c, _) = Contents::create("jane", 0).unwrap();
+    let identity = am_host::util::hex(&c.identity.identity_id().0);
+    let mut entry = am_host::directory::DirectoryEntry::new(
+        &c.identity.handle().address(),
+        &am_host::am_identity::fingerprint(&c.identity.identity_id()),
+        &identity,
+        true,
+    );
+    entry.identity_doc = am_host::util::hex(&c.identity.encode());
+    entry.changed_s = am_host::util::now_ms() / 1000 - 3600;
+    assert!(old.directory().record_registration(entry, ""));
+    let archive = archive::seal(&c, b"pw", false, KdfParams::LOW_MEMORY).unwrap();
+    let n = gw.clone();
+    tokio::task::spawn_blocking(move || {
+        n.sign_in(&am_host::SignIn {
+            archive: &archive,
+            password: b"pw",
+            card: None,
+            list_in_directory: true,
+            keep: false,
+        })
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    until("word of her", || {
+        (old.directory().whereabouts(&identity)? == gw.node_id()).then_some(())
+    })
+    .await;
+    assert_eq!(gw.directory().whereabouts(&identity), None);
+    for n in [old, gw] {
+        n.shutdown();
+    }
+}

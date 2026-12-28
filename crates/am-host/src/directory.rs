@@ -551,6 +551,52 @@ impl PersonDirectory {
         Ok((e.identity_id, at.get(..32).map(str::to_string)))
     }
 
+    /// The node (hex id) where the person `identity_id` is now, as far as this node knows:
+    /// the node they registered from, or the gateway that listed them last. `None` when
+    /// that is this node, or nobody knows.
+    #[must_use]
+    pub fn whereabouts(&self, identity_id: &str) -> Option<String> {
+        let now = now_min();
+        let mut best = self
+            .entries
+            .read()
+            .expect("lock")
+            .get(identity_id)
+            .filter(|e| live(e, now))
+            .map(|e| (e.changed_s, e.via.clone()));
+        let me = *self.me.read().expect("lock");
+        if let Some(s) = util::unhex::<16>(identity_id)
+            .and_then(|id| self.shared.read().expect("lock").get(&id).cloned())
+            .filter(|s| s.publisher != me && s.expires_min >= now)
+        {
+            if best.as_ref().is_none_or(|(seq, _)| s.seq > *seq) {
+                let gateway = util::hex(&am_crypto::node_id_of(&s.publisher));
+                best = Some((s.seq, gateway));
+            }
+        }
+        if let Some(h) = self.heard.read().expect("lock").get(identity_id) {
+            if h.until_min >= now && best.as_ref().is_none_or(|(seq, _)| h.seq > *seq) {
+                best = Some((h.seq, h.entry.at.clone()));
+            }
+        }
+        best.map(|(_, node)| node).filter(|n| !n.is_empty())
+    }
+
+    /// The identities (hex) of everyone this node has a record of.
+    #[must_use]
+    pub fn identities(&self) -> Vec<String> {
+        let mut all: std::collections::BTreeSet<String> =
+            self.entries.read().expect("lock").keys().cloned().collect();
+        all.extend(
+            self.shared
+                .read()
+                .expect("lock")
+                .keys()
+                .map(|k| util::hex(k)),
+        );
+        all.into_iter().collect()
+    }
+
     /// Set this node's key, so lookups can tell its own shared records apart.
     pub fn set_self(&self, key: [u8; 32]) {
         *self.me.write().expect("lock") = key;
@@ -708,6 +754,45 @@ mod tests {
         let p = d.lookup_at("mcalsyn", 1003)[0].public();
         assert_eq!(p["full_name"], "Martin Calsyn");
         assert!(p.get("identity_id").is_none());
+    }
+
+    #[test]
+    fn the_newest_word_says_where_a_person_is() {
+        let d = PersonDirectory::in_memory();
+        let id = util::hex(&[7u8; 16]);
+        let now = now_min();
+        let s = u64::from(now) * 60;
+        assert_eq!(d.whereabouts(&id), None);
+        let at = |seq| {
+            let mut e = entry("jane-123456", &id);
+            e.changed_s = seq;
+            e
+        };
+        // Here, then at a node that registered her, then at another gateway.
+        assert!(d.record_registration(at(s - 300), ""));
+        assert_eq!(d.whereabouts(&id), None);
+        assert!(d.record_registration(at(s - 200), "aa"));
+        assert_eq!(d.whereabouts(&id).as_deref(), Some("aa"));
+        let shared = |seq, publisher| SharedEntry {
+            identity: [7; 16],
+            seq,
+            expires_min: now + 100,
+            listed: true,
+            address: "jane-123456@user.aegis.mesh".into(),
+            fingerprint: "fp".into(),
+            full_name: String::new(),
+            publisher,
+            record: Vec::new(),
+        };
+        d.offer(shared(s - 250, [3; 32]));
+        assert_eq!(d.whereabouts(&id).as_deref(), Some("aa"), "older word");
+        d.offer(shared(s - 100, [3; 32]));
+        let gateway = util::hex(&am_crypto::node_id_of(&[3; 32]));
+        assert_eq!(d.whereabouts(&id), Some(gateway));
+        // Back here.
+        d.record(at(0));
+        assert_eq!(d.whereabouts(&id), None);
+        assert_eq!(d.identities(), [id]);
     }
 
     #[test]
