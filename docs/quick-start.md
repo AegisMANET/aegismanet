@@ -245,7 +245,7 @@ Now the part that ordinary chat programs don't do:
 7. Within a few seconds, the message arrives in Bob's Inbox, and Alice's list changes to
    `delivered`.
 
-A chat message waits for up to 24 hours, then it expires.
+A chat message to one node waits for up to a week, then it expires.
 
 With more nodes, the same thing works through others: a node keeps a message for someone
 it can't reach, and passes it on when it meets a node that can take it further.

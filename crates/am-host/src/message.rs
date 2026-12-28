@@ -91,13 +91,10 @@ impl MessageClass {
     pub const fn default_lifetime_s(self) -> u32 {
         const H: u32 = 3600;
         match self {
-            Self::Sos | Self::SosAck => 72 * H,
-            Self::ResponderOps => 24 * H,
-            Self::Triage => 7 * 24 * H,
+            Self::Sos | Self::SosAck | Self::ResponderOps | Self::Triage | Self::Chat => 7 * 24 * H,
             Self::Bulletin => 48 * H,
             Self::Reunification => 14 * 24 * H,
             Self::Status | Self::Experiment => H,
-            Self::Chat => 24 * H,
         }
     }
 
@@ -645,7 +642,7 @@ mod tests {
     fn defaults_applied() {
         let s = chat("hi").normalise(&user()).unwrap();
         assert_eq!(s.priority, Some(Priority::Civilian));
-        assert_eq!(s.lifetime_s, Some(24 * 3600));
+        assert_eq!(s.lifetime_s, Some(7 * 24 * 3600));
     }
 
     #[test]

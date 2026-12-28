@@ -278,14 +278,14 @@ impl MessageClass {
     pub const fn rules(self) -> ClassRules {
         use Priority::{Civilian, Responder, Sos};
         let (default_tier, max_tier, max_size, hours) = match self {
-            Self::Sos => (Sos, Sos, 256, 72),
-            Self::SosAck => (Sos, Sos, 128, 72),
-            Self::ResponderOps => (Responder, Responder, 4096, 24),
+            Self::Sos => (Sos, Sos, 256, 7 * 24),
+            Self::SosAck => (Sos, Sos, 128, 7 * 24),
+            Self::ResponderOps => (Responder, Responder, 4096, 7 * 24),
             Self::Triage => (Responder, Responder, 2048, 7 * 24),
             Self::Bulletin => (Responder, Responder, 2048, 48),
             Self::Reunification => (Civilian, Responder, 1024, 14 * 24),
             Self::Status => (Civilian, Civilian, 256, 1),
-            Self::Chat => (Civilian, Civilian, 1024, 24),
+            Self::Chat => (Civilian, Civilian, 1024, 7 * 24),
             Self::Experiment => (Civilian, Civilian, 512, 1),
         };
         ClassRules {
