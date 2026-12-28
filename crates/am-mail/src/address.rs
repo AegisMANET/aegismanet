@@ -22,6 +22,13 @@ pub fn parse_address(addr: &str, domain: &str) -> Option<Destination> {
                 id: local.to_ascii_lowercase(),
             })
         }
+        "user" => am_identity::Handle::parse(&local)
+            .ok()
+            .map(|h| Destination::Person {
+                address: h.address(),
+                node: String::new(),
+                tag: String::new(),
+            }),
         "channel" if !local.is_empty() => Some(Destination::Channel { name: local }),
         "area" => cell(&local).map(|cell| Destination::Area { cell }),
         "role" if !local.is_empty() => {
@@ -65,6 +72,10 @@ pub fn format_address(d: &Destination, domain: &str) -> String {
         } => format!("{role}+{a}@role.{domain}"),
         Destination::Role { role, area: None } => format!("{role}@role.{domain}"),
         Destination::Neighbourhood { hops } => format!("{hops}@hops.{domain}"),
+        Destination::Person { address, .. } => match address.rsplit_once('@') {
+            Some((handle, _)) => format!("{handle}@user.{domain}"),
+            None => format!("undisclosed@user.{domain}"),
+        },
     }
 }
 
@@ -226,6 +237,7 @@ mod tests {
         let id = "00112233445566778899aabbccddeeff";
         for a in [
             format!("{id}@aegis.mesh"),
+            "jane-123456@user.aegis.mesh".into(),
             "village@channel.aegis.mesh".into(),
             "8539540bfffffff@area.aegis.mesh".into(),
             "medical@role.aegis.mesh".into(),

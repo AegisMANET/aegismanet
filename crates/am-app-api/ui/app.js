@@ -1934,7 +1934,7 @@ const views = {
       o.disabled = NEEDS_CREDENTIAL.has(k) && !me.responder;
       return o;
     }));
-    const KINDS = { node: ["a node", "node id (32 hex digits)"], channel: ["a channel", "channel name"], area: ["an area", "H3 cell, from the gateway map"],
+    const KINDS = { person: ["a person", "name-123456@user.aegis.mesh, listed in the directory"], node: ["a node", "node id (32 hex digits)"], channel: ["a channel", "channel name"], area: ["an area", "H3 cell, from the gateway map"],
       role: ["a role", "role name"], neighbourhood: ["nearby nodes", "hops (1 to 255, default 1)"] };
     const kind = el("select", { "aria-label": "Send to" }, Object.entries(KINDS).map(([k, [t]]) => el("option", { value: k }, t)));
     const to = el("input", { size: 36, "aria-label": "Address", autocomplete: "off" });
@@ -1945,7 +1945,7 @@ const views = {
     hint();
     const destination = () => {
       const k = kind.value, t = to.value.trim();
-      return k === "node" ? { kind: k, id: t } : k === "channel" ? { kind: k, name: t } : k === "area" ? { kind: k, cell: t }
+      return k === "person" ? { kind: k, address: t } : k === "node" ? { kind: k, id: t } : k === "channel" ? { kind: k, name: t } : k === "area" ? { kind: k, cell: t }
         : k === "role" ? { kind: k, role: t } : { kind: k, hops: t ? Number(t) : 1 };
     };
     // Why the address cannot be sent to, or null. The node checks again and refuses
@@ -1953,7 +1953,8 @@ const views = {
     const addressProblem = () => {
       const k = kind.value, t = to.value.trim();
       if (k === "neighbourhood") return /^\d+$/.test(t || "1") && Number(t || "1") >= 1 && Number(t || "1") <= 255 ? null : "Hops must be a whole number from 1 to 255.";
-      if (!t) return { node: "Enter the node id to send to.", channel: "Enter a channel name.", area: "Enter an H3 cell index.", role: "Enter a role." }[k];
+      if (!t) return { person: "Enter the person's address. The directory finds it by name.", node: "Enter the node id to send to.", channel: "Enter a channel name.", area: "Enter an H3 cell index.", role: "Enter a role." }[k];
+      if (k === "person" && !/^[^@\s]+-\d{6}@user\.aegis\.mesh$/i.test(t)) return "A person's address looks like name-123456@user.aegis.mesh.";
       if (k === "node" && !/^[0-9a-fA-F]{32}$/.test(t)) return "A node id is 32 hex digits.";
       if (k === "area" && !/^[0-9a-fA-F]{1,16}$/.test(t)) return "An area is an H3 cell index in hex.";
       return null;
@@ -2016,7 +2017,7 @@ const views = {
     }));
     const text = (b) => el("div", { class: "pre" }, b);
     const when = (m) => new Date(m.created_ms).toLocaleString();
-    const dest = (d) => d.kind === "node" ? nodeRef(d.id, "node ") : d.kind === "channel" ? "#" + d.name : d.kind === "role" ? "role " + d.role
+    const dest = (d) => d.kind === "person" ? d.address : d.kind === "node" ? nodeRef(d.id, "node ") : d.kind === "channel" ? "#" + d.name : d.kind === "role" ? "role " + d.role
       : d.kind === "area" ? "area " + d.cell : "nearby (" + d.hops + " hop" + (d.hops === 1 ? "" : "s") + ")";
     const from = (m) => m.sender_name ? [m.sender_name, " ", el("span", { class: "muted" }, nodeRef(m.source_node, "at "))] : nodeRef(m.source_node);
     const pending = (m) => m.state.state === "queued" || m.state.state === "forwarded";
@@ -2230,8 +2231,9 @@ const views = {
       const rs = await api("GET", "/directory?q=" + encodeURIComponent(name));
       const asked = lastHeaders && lastHeaders.get("x-aegis-asked-gateways") === "1";
       out.replaceChildren(rs.length
-        ? table(["Address", "Full name", "Fingerprint", "Listed at"], rs.map((r) => [addressLine(r.address), r.full_name || "", r.fingerprint,
-          r.at ? nodeRef(r.at, "gateway ") : "this node"]))
+        ? table(["Address", "Full name", "Fingerprint", "Listed at", ""], rs.map((r) => [addressLine(r.address), r.full_name || "", r.fingerprint,
+          r.at ? nodeRef(r.at, "gateway ") : "this node",
+          el("button", { class: "act", on: { click: () => composeMessage("person", r.address) } }, "Message")]))
         : el("p", {}, "Nobody listed under " + name + ". The person may not have signed in where this node can see, or chose not to be listed: ask them for their full address."));
       if (rs.length > 1) out.prepend(el("p", { class: "warn" }, rs.length + " people chose this name. Check the fingerprint with the person before you rely on one."));
       if (asked) out.append(el("p", { class: "muted" }, "Also asked the gateways over the mesh. Their answers can take minutes to come back over the mesh: look up the same name again later."));

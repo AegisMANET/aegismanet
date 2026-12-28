@@ -20,7 +20,9 @@
 //! | 10 | check of the delivery receipt, 12-byte string (`am_crypto::receipt_check`) | the destination signs its receipt |
 //!
 //! Destinations: `[0, id]` a node, `[1, hops]` the neighbourhood, `[2, cell]` an area,
-//! `[3, name]` a channel, `[4, role]` or `[4, role, cell]` a role.
+//! `[3, name]` a channel, `[4, role]` or `[4, role, cell]` a role,
+//! `[5, tag]` a person at the bundle's node destination, by their recipient tag for the
+//! day the message was written (8 bytes). The address of the person stays out.
 //!
 //! Content type codes (a public dictionary; new codes are only ever added): 0
 //! `text/plain; charset=utf-8`, 1 `text/plain`, 2 `text/vnd.aegis.form; charset=utf-8`.
@@ -64,6 +66,9 @@ const CONTENT_TYPES: [&str; 3] = [
     "text/plain",
     am_host::message::FORM_CONTENT_TYPE,
 ];
+
+/// Bytes of a person's recipient tag.
+const TAG_LEN: usize = 8;
 
 const P_MID: u8 = 0;
 const P_BODY: u8 = 1;
@@ -168,6 +173,10 @@ fn encode_cbor(p: &Payload, w: &WireBundle) -> Result<Vec<u8>, EncError> {
                 if let Some(a) = area {
                     e.str(a)?;
                 }
+            }
+            Destination::Person { tag, .. } => {
+                let tag = am_host::util::unhex::<TAG_LEN>(tag).unwrap_or_default();
+                e.array(2)?.u8(5)?.bytes(&tag)?;
             }
         }
     }
@@ -280,6 +289,12 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
         return Ok(None);
     }
     let destination = match (destination, w.dst) {
+        (Some(Some(Destination::Person { tag, .. })), WireDst::Node(n)) => Destination::Person {
+            address: String::new(),
+            node: node_hex(&n),
+            tag,
+        },
+        (Some(Some(Destination::Person { .. })), _) => return Ok(None),
         (Some(Some(dst)), _) => dst,
         (Some(None), _) => return Ok(None),
         (None, WireDst::Node(n)) => Destination::Node { id: node_hex(&n) },
@@ -337,6 +352,17 @@ fn destination_of(
                 None
             },
         },
+        (5, 2) => {
+            let tag = d.bytes()?;
+            if tag.len() != TAG_LEN {
+                return Ok(None);
+            }
+            Destination::Person {
+                address: String::new(),
+                node: String::new(),
+                tag: am_host::util::hex(tag),
+            }
+        }
         _ => {
             for _ in 1..n {
                 d.skip()?;
@@ -453,6 +479,14 @@ mod tests {
             (
                 Destination::Node {
                     id: "AB".repeat(16),
+                },
+                WireDst::Node(n),
+            ),
+            (
+                Destination::Person {
+                    address: String::new(),
+                    node: node_hex(&n),
+                    tag: "0123456789abcdef".into(),
                 },
                 WireDst::Node(n),
             ),

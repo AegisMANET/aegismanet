@@ -394,7 +394,9 @@ impl Forwarder for FloodTest {
                 }
                 let mut out = Vec::new();
                 let for_us = match &b.message.destination {
-                    Destination::Node { id } => id.eq_ignore_ascii_case(ctx.local_node),
+                    Destination::Node { id: node } | Destination::Person { node, .. } => {
+                        node.eq_ignore_ascii_case(ctx.local_node)
+                    }
                     _ => true,
                 };
                 if for_us {

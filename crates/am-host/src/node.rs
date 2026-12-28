@@ -1780,10 +1780,13 @@ impl Node {
         sub: Submission,
         sender_name: Option<String>,
     ) -> Result<MessageRecord, HostError> {
-        let message = sub.normalise(by)?;
+        let mut message = sub.normalise(by)?;
+        let now = util::now_ms();
+        if let crate::message::Destination::Person { address, .. } = message.destination {
+            message.destination = self.find_person(address, now)?;
+        }
         self.with_forwarder(|f, ctx| f.check_destination(ctx, &message.destination))
             .map_err(|e| HostError::Refused(format!("destination: {e}")))?;
-        let now = util::now_ms();
         let rec = MessageRecord {
             id: MessageId::random(),
             seq: 0,
@@ -1806,6 +1809,35 @@ impl Node {
         Ok(self.inner.store.get(&rec.id).unwrap_or(rec))
     }
 
+    /// Where a message to `address`, written at `now_ms`, goes.
+    fn find_person(
+        &self,
+        address: String,
+        now_ms: u64,
+    ) -> Result<crate::message::Destination, HostError> {
+        let (identity, at) = self.inner.directory.locate(&address)?;
+        let here = self
+            .inner
+            .persons
+            .signed_in()
+            .iter()
+            .any(|p| p.person.as_ref().is_some_and(|p| p.identity_id == identity));
+        let node = at
+            .filter(|_| !here)
+            .unwrap_or_else(|| self.inner.node_id.clone());
+        let tag = crate::message::person_tag(&identity, now_ms)
+            .ok_or_else(|| HostError::Refused("destination: bad directory entry".into()))?;
+        Ok(crate::message::Destination::Person { address, node, tag })
+    }
+
+    /// Whether mail to the person at `address` can be sent from here.
+    ///
+    /// # Errors
+    /// Why not, for the sender.
+    pub fn check_person(&self, address: &str) -> Result<(), HostError> {
+        self.inner.directory.locate(address).map(|_| ())
+    }
+
     /// One message.
     #[must_use]
     pub fn message(&self, id: &MessageId) -> Option<MessageRecord> {
@@ -1815,7 +1847,18 @@ impl Node {
     /// Messages matching a query, oldest first.
     #[must_use]
     pub fn messages(&self, q: &Query) -> Vec<MessageRecord> {
-        self.inner.store.list(q)
+        let mut found = self.inner.store.list(q);
+        // The address of the person never came with the message; they know their own.
+        for r in &mut found {
+            let me = q.reader.as_ref().filter(|p| r.is_for_person(p));
+            if let (Some(p), crate::message::Destination::Person { address, .. }) = (
+                me.and_then(|p| p.person.as_ref()),
+                &mut r.message.destination,
+            ) {
+                address.clone_from(&p.address);
+            }
+        }
+        found
     }
 
     // ---- links and forwarding --------------------------------------------------------

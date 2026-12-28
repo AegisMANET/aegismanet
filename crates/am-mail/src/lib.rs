@@ -12,6 +12,7 @@
 //! | --- | --- |
 //! | `<32 hex digits>@D` or `@node.D` | one node |
 //! | `admin@<32 hex digits>.D` | a node's admin (to that node) |
+//! | `<name>-<6 digits>@user.D` | one person, if they are listed in the directory |
 //! | `<name>@channel.D` | a channel |
 //! | `<h3 cell>@area.D` | an area (an H3 cell in hex, such as `8539540bfffffff`) |
 //! | `<role>@role.D`, `<role>+<h3 cell>@role.D` | a role, optionally in an area |

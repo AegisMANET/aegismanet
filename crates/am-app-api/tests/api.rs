@@ -1652,3 +1652,83 @@ async fn an_earlier_configuration_keeps_its_callsign() {
     assert!(n.status().amateur_mode);
     n.shutdown();
 }
+
+/// Mail to a person is seen by its sender and by that person, once signed in, and by
+/// nobody else: not the others at the node, nor its admin.
+#[tokio::test]
+async fn mail_to_a_person_is_theirs_alone() {
+    use am_host::am_identity::archive::{self, Contents, KdfParams};
+    let t = start().await;
+    let h = format!("127.0.0.1:{}", t.port);
+    let get = |token: String, path: String| {
+        let h = h.clone();
+        async move { req(t.port, "GET", &path, &h, Some(&token), None).await }
+    };
+    let send = |to: String| {
+        let (h, user) = (h.clone(), t.user.clone());
+        async move {
+            let body = format!(
+                r#"{{"class":"chat","destination":{{"kind":"person","address":"{to}"}},"body":"for your eyes"}}"#
+            );
+            req(
+                t.port,
+                "POST",
+                "/api/v1/messages",
+                &h,
+                Some(&user),
+                Some(&body),
+            )
+            .await
+        }
+    };
+    let (c, _) = Contents::create("jane", 0).unwrap();
+    let address = c.identity.handle().address();
+    let archive = archive::seal(&c, b"pw", false, KdfParams::LOW_MEMORY).unwrap();
+    let sign_in = || {
+        let (n, archive) = (t.node.clone(), archive.clone());
+        tokio::task::spawn_blocking(move || {
+            n.sign_in(&am_host::SignIn {
+                archive: &archive,
+                password: b"pw",
+                card: None,
+                list_in_directory: true,
+                keep: false,
+            })
+            .unwrap()
+            .token
+        })
+    };
+    // Nobody is listed under the address, or it is no address at all.
+    let (code, out) = send(address.clone()).await;
+    assert!(code != 200 && out.contains("nobody is listed"), "{out}");
+    let (code, out) = send("jane".into()).await;
+    assert!(
+        code != 200 && out.contains("not a person's address"),
+        "{out}"
+    );
+
+    let token = sign_in().await.unwrap();
+    t.node.persons().sign_out(&token);
+    let (code, out) = send(address.to_uppercase()).await;
+    assert_eq!(code, 200, "{out}");
+    let rec: serde_json::Value =
+        serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let id = rec["id"].as_str().unwrap().to_string();
+    assert_eq!(rec["message"]["destination"]["address"], address.as_str());
+
+    let text = "for your eyes";
+    let list = |view: &str| format!("/api/v1/messages?view={view}");
+    let one = format!("/api/v1/messages/{id}");
+    assert!(get(t.user.clone(), list("sent")).await.1.contains(text));
+    assert!(!get(t.user.clone(), list("inbox")).await.1.contains(text));
+    for view in ["inbox", "all"] {
+        assert!(!get(t.admin.clone(), list(view)).await.1.contains(text));
+    }
+    assert_eq!(get(t.admin.clone(), one.clone()).await.0, 404);
+    // It waited for her.
+    let jane = sign_in().await.unwrap();
+    let (_, inbox) = get(jane.clone(), list("inbox")).await;
+    assert!(inbox.contains(text) && inbox.contains(&address), "{inbox}");
+    assert_eq!(get(jane, one).await.0, 200);
+    t.node.shutdown();
+}

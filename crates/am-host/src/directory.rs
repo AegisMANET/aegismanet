@@ -528,6 +528,29 @@ impl PersonDirectory {
         found
     }
 
+    /// The person listed under `address`, and the node (hex id) to send their mail to:
+    /// where they signed in, as far as this node knows, or the gateway that listed them.
+    /// `None` for that node when it is this one.
+    ///
+    /// # Errors
+    /// Nobody, or more than one person, is listed under it.
+    pub fn locate(&self, address: &str) -> Result<(String, Option<String>), HostError> {
+        let mut found = self.lookup(address);
+        let Some(e) = found.pop() else {
+            return Err(HostError::Refused(format!(
+                "destination: nobody is listed in the directory as {address}"
+            )));
+        };
+        if !found.is_empty() {
+            return Err(HostError::Refused(format!(
+                "destination: more than one person is listed in the directory as {address}"
+            )));
+        }
+        // A gateway is named by its key, whose first half is its node id.
+        let at = if e.via.is_empty() { e.at } else { e.via };
+        Ok((e.identity_id, at.get(..32).map(str::to_string)))
+    }
+
     /// Set this node's key, so lookups can tell its own shared records apart.
     pub fn set_self(&self, key: [u8; 32]) {
         *self.me.write().expect("lock") = key;
