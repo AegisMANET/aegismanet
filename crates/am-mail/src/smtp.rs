@@ -63,6 +63,12 @@ struct Conn {
 
 impl Conn {
     async fn line(&mut self) -> std::io::Result<Option<String>> {
+        let line = self.bytes_line().await?;
+        Ok(line.map(|l| String::from_utf8_lossy(&l).into_owned()))
+    }
+
+    /// A line as it came: mail may be in any character set.
+    async fn bytes_line(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         let mut buf = Vec::new();
         let n = tokio::time::timeout(IDLE, (&mut self.r).take(4096).read_until(b'\n', &mut buf))
             .await
@@ -70,11 +76,10 @@ impl Conn {
         if n == 0 {
             return Ok(None);
         }
-        Ok(Some(
-            String::from_utf8_lossy(&buf)
-                .trim_end_matches(['\r', '\n'])
-                .to_string(),
-        ))
+        while matches!(buf.last(), Some(b'\r' | b'\n')) {
+            buf.pop();
+        }
+        Ok(Some(buf))
     }
 
     async fn say(&mut self, s: &str) -> std::io::Result<()> {
@@ -186,21 +191,21 @@ async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<(
                     continue;
                 };
                 c.say("354 end with <CRLF>.<CRLF>").await?;
-                let mut raw = String::new();
+                let mut raw = Vec::new();
                 let mut too_big = false;
                 loop {
-                    let Some(l) = c.line().await? else {
+                    let Some(l) = c.bytes_line().await? else {
                         return Ok(());
                     };
-                    if l == "." {
+                    if l == b"." {
                         break;
                     }
-                    let l = l.strip_prefix('.').unwrap_or(&l);
+                    let l = l.strip_prefix(b".").unwrap_or(&l);
                     if raw.len() + l.len() > MAX_RAW {
                         too_big = true;
                     } else {
-                        raw.push_str(l);
-                        raw.push_str("\r\n");
+                        raw.extend_from_slice(l);
+                        raw.extend_from_slice(b"\r\n");
                     }
                 }
                 let reply = if too_big {
@@ -229,7 +234,7 @@ async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<(
     Ok(())
 }
 
-fn deliver(node: &Node, p: &Principal, raw: &str, rcpts: Vec<Destination>) -> String {
+fn deliver(node: &Node, p: &Principal, raw: &[u8], rcpts: Vec<Destination>) -> String {
     let m = match parse_mail(raw) {
         Ok(m) => m,
         Err(e) => return format!("554 5.6.1 {e}"),

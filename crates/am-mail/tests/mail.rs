@@ -191,3 +191,32 @@ async fn smtp_submit_then_imap_read() {
     let _ = Principal::user("x");
     n.shutdown();
 }
+
+/// Mail in an older character set keeps its accents, sent as raw bytes.
+#[tokio::test]
+async fn latin_1_mail_keeps_its_accents() {
+    let (n, ana) = node().await;
+    let (l, port) = listener().await;
+    tokio::spawn(am_mail::smtp::run(n.clone(), l, "aegis.mesh".into()));
+    let mut s = Client::connect(port).await;
+    s.line().await;
+    let plain = base64::engine::general_purpose::STANDARD.encode(format!("\0{ana}\0secret"));
+    s.send(&format!("AUTH PLAIN {plain}")).await;
+    assert!(s.line().await.starts_with("235"));
+    s.send("MAIL FROM:<ana@example>").await;
+    s.line().await;
+    s.send(&format!("RCPT TO:<{}@aegis.mesh>", n.node_id()))
+        .await;
+    s.line().await;
+    s.send("DATA").await;
+    s.line().await;
+    s.w.write_all(
+        b"Subject: =?iso-8859-1?Q?Caf=E9?=\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\nma\xf1ana\r\n.\r\n",
+    )
+    .await
+    .unwrap();
+    assert!(s.line().await.starts_with("250"));
+    let sent = n.messages(&am_host::store::Query::default());
+    assert_eq!(sent.last().unwrap().message.body, "Café\n\nmañana");
+    n.shutdown();
+}

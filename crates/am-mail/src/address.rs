@@ -94,13 +94,18 @@ pub struct ParsedMail {
     pub protection: Option<Protection>,
 }
 
-/// Header fields, unfolded, in order.
+/// Header fields, unfolded, in order, and the body as it came.
 #[must_use]
-pub fn headers(raw: &str) -> (Vec<(String, String)>, &str) {
-    let (head, body) = raw
-        .split_once("\r\n\r\n")
-        .or_else(|| raw.split_once("\n\n"))
-        .unwrap_or((raw, ""));
+pub fn headers(raw: &[u8]) -> (Vec<(String, String)>, &[u8]) {
+    let split = |sep: &[u8]| {
+        raw.windows(sep.len())
+            .position(|w| w == sep)
+            .map(|i| (&raw[..i], &raw[i + sep.len()..]))
+    };
+    let (head, body) = split(b"\r\n\r\n")
+        .or_else(|| split(b"\n\n"))
+        .unwrap_or((raw, b""));
+    let head = undeclared(head);
     let mut out: Vec<(String, String)> = Vec::new();
     for line in head.lines() {
         if line.starts_with([' ', '\t']) {
@@ -121,9 +126,96 @@ fn header<'a>(h: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-fn decode_qp(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len());
-    let b = s.as_bytes();
+/// Text of an undeclared character set: UTF-8 if it reads as that, else Windows-1252,
+/// which is what older Western European clients send.
+fn undeclared(b: &[u8]) -> String {
+    match std::str::from_utf8(b) {
+        Ok(s) => s.to_string(),
+        Err(_) => encoding_rs::WINDOWS_1252.decode(b).0.into_owned(),
+    }
+}
+
+/// Text of the character set `label`; `None` for one that is not known.
+fn decode_charset(label: &str, b: &[u8]) -> Option<String> {
+    let label = label.trim();
+    if label.eq_ignore_ascii_case("us-ascii") {
+        return Some(undeclared(b));
+    }
+    let e = encoding_rs::Encoding::for_label_no_replacement(label.as_bytes())?;
+    Some(e.decode(b).0.into_owned())
+}
+
+/// The bytes and character set of one encoded word (RFC 2047), given without its `=?` and
+/// `?=`.
+fn encoded_word(w: &str) -> Option<(String, Vec<u8>)> {
+    let mut it = w.splitn(3, '?');
+    let (charset, enc, text) = (it.next()?, it.next()?, it.next()?);
+    // A language may follow the character set (RFC 2231).
+    let charset = charset.split('*').next()?.to_ascii_lowercase();
+    let bytes = match enc {
+        "B" | "b" => base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .ok()?,
+        "Q" | "q" => decode_qp(text.replace('_', " ").as_bytes()),
+        _ => return None,
+    };
+    Some((charset, bytes))
+}
+
+/// A header value with its encoded words (`=?iso-8859-1?Q?Caf=E9?=`) as text. What does
+/// not read as one stays as it is. Control characters become spaces.
+#[must_use]
+pub fn decode_words(s: &str) -> String {
+    let mut out = String::new();
+    // Words in a row whose spaces between them do not count, joined by character set, as
+    // some clients split a character over two.
+    let mut run: Option<(String, Vec<u8>, String)> = None;
+    let flush = |run: &mut Option<(String, Vec<u8>, String)>, out: &mut String| {
+        if let Some((cs, bytes, raw)) = run.take() {
+            out.push_str(&decode_charset(&cs, &bytes).unwrap_or(raw));
+        }
+    };
+    let mut rest = s;
+    while let Some(i) = rest.find("=?") {
+        // The end is the `?=` after the encoded text, as `?=` may also start that text.
+        let word = rest[i + 2..].match_indices('?').nth(1).and_then(|(t, _)| {
+            let text = i + 2 + t + 1;
+            let end = text + rest[text..].find("?=")?;
+            Some((&rest[i..end + 2], encoded_word(&rest[i + 2..end])?))
+        });
+        let Some((raw, (cs, bytes))) = word else {
+            flush(&mut run, &mut out);
+            out.push_str(&rest[..i + 2]);
+            rest = &rest[i + 2..];
+            continue;
+        };
+        let gap = &rest[..i];
+        if run.is_some() && !gap.trim().is_empty() {
+            flush(&mut run, &mut out);
+        }
+        if run.is_none() {
+            out.push_str(gap);
+        }
+        rest = &rest[i + raw.len()..];
+        match &mut run {
+            Some((c, b, r)) if *c == cs => {
+                b.extend_from_slice(&bytes);
+                r.push(' ');
+                r.push_str(raw);
+            }
+            _ => {
+                flush(&mut run, &mut out);
+                run = Some((cs, bytes, raw.to_string()));
+            }
+        }
+    }
+    flush(&mut run, &mut out);
+    out.push_str(rest);
+    out.replace(char::is_control, " ")
+}
+
+fn decode_qp(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'=' {
@@ -135,12 +227,11 @@ fn decode_qp(s: &str) -> Vec<u8> {
                 i += 2;
                 continue;
             }
-            if let Some(hex) = s.get(i + 1..i + 3) {
-                if let Ok(v) = u8::from_str_radix(hex, 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
+            let digit = |j: usize| b.get(j).and_then(|c| char::from(*c).to_digit(16));
+            if let (Some(hi), Some(lo)) = (digit(i + 1), digit(i + 2)) {
+                out.push(u8::try_from(hi * 16 + lo).unwrap_or_default());
+                i += 3;
+                continue;
             }
         }
         out.push(b[i]);
@@ -153,7 +244,7 @@ fn decode_qp(s: &str) -> Vec<u8> {
 ///
 /// # Errors
 /// A reason suitable for an SMTP 554 reply.
-pub fn parse_mail(raw: &str) -> Result<ParsedMail, String> {
+pub fn parse_mail(raw: &[u8]) -> Result<ParsedMail, String> {
     let (h, body) = headers(raw);
     let ctype = header(&h, "Content-Type")
         .unwrap_or("text/plain")
@@ -169,14 +260,27 @@ pub fn parse_mail(raw: &str) -> Result<ParsedMail, String> {
     let bytes = match cte.as_str() {
         "quoted-printable" => decode_qp(body),
         "base64" => base64::engine::general_purpose::STANDARD
-            .decode(body.split_whitespace().collect::<String>())
+            .decode(
+                body.iter()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .copied()
+                    .collect::<Vec<u8>>(),
+            )
             .map_err(|_| "bad base64 body")?,
-        _ => body.as_bytes().to_vec(),
+        _ => body.to_vec(),
     };
-    let text = String::from_utf8_lossy(&bytes)
-        .replace("\r\n", "\n")
-        .trim_end()
-        .to_string();
+    let charset = ctype
+        .split(';')
+        .skip(1)
+        .find_map(|p| p.trim().strip_prefix("charset"))
+        .and_then(|v| v.trim_start().strip_prefix('='))
+        .map(|v| v.trim().trim_matches('"'));
+    let text = match charset {
+        Some(c) => decode_charset(c, &bytes)
+            .ok_or_else(|| format!("unknown character set '{c}'; send the mail as UTF-8"))?,
+        None => undeclared(&bytes),
+    };
+    let text = text.replace("\r\n", "\n").trim_end().to_string();
     let class = match header(&h, "X-Aegis-Class") {
         Some(c) => MessageClass::parse(c).ok_or_else(|| format!("unknown X-Aegis-Class '{c}'"))?,
         None => MessageClass::Chat,
@@ -194,10 +298,10 @@ pub fn parse_mail(raw: &str) -> Result<ParsedMail, String> {
     };
     let from_name = header(&h, "From").and_then(|f| {
         let name = f.split('<').next()?.trim().trim_matches('"').trim();
-        (!name.is_empty() && !name.contains('@')).then(|| name.to_string())
+        (!name.is_empty() && !name.contains('@')).then(|| decode_words(name))
     });
     Ok(ParsedMail {
-        subject: header(&h, "Subject").unwrap_or("").to_string(),
+        subject: decode_words(header(&h, "Subject").unwrap_or("")),
         from_name,
         text,
         class,
@@ -273,7 +377,7 @@ mod tests {
     #[test]
     fn parses_plain_and_qp() {
         let raw = "From: \"Ana\" <ana@x>\r\nSubject: Water\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\nX-Aegis-Class: reunification\r\n\r\nAgua en la escuela=\r\n caf=C3=A9\r\n";
-        let m = parse_mail(raw).unwrap();
+        let m = parse_mail(raw.as_bytes()).unwrap();
         assert_eq!(m.subject, "Water");
         assert_eq!(m.from_name.as_deref(), Some("Ana"));
         assert_eq!(m.text, "Agua en la escuela café");
@@ -284,8 +388,78 @@ mod tests {
     }
 
     #[test]
+    fn other_character_sets_keep_their_accents() {
+        let mail = |charset: &str, cte: &str, body: &[u8]| {
+            let mut raw = format!(
+                "Content-Type: text/plain{charset}\r\nContent-Transfer-Encoding: {cte}\r\n\r\n"
+            )
+            .into_bytes();
+            raw.extend_from_slice(body);
+            parse_mail(&raw).map(|m| m.text)
+        };
+        let latin = "; charset=ISO-8859-1";
+        assert_eq!(
+            mail(latin, "8bit", b"caf\xe9 ma\xf1ana").unwrap(),
+            "café mañana"
+        );
+        assert_eq!(mail(latin, "quoted-printable", b"caf=E9").unwrap(), "café");
+        assert_eq!(mail(latin, "base64", b"Y2Fm\r\n6Q==").unwrap(), "café");
+        assert_eq!(
+            mail(
+                "; format=flowed; charset=\"windows-1252\"",
+                "8bit",
+                b"5 \x80"
+            )
+            .unwrap(),
+            "5 €"
+        );
+        assert_eq!(mail("; charset=koi8-r", "8bit", b"\xc4\xc1").unwrap(), "да");
+        // Undeclared, or wrongly declared as ASCII.
+        for none in ["", "; charset=us-ascii"] {
+            assert_eq!(mail(none, "8bit", "café".as_bytes()).unwrap(), "café");
+            assert_eq!(mail(none, "8bit", b"caf\xe9").unwrap(), "café");
+        }
+        let e = mail("; charset=x-klingon", "8bit", b"hi").unwrap_err();
+        assert!(e.contains("x-klingon"), "{e}");
+    }
+
+    #[test]
+    fn encoded_headers_become_text() {
+        for (raw, text) in [
+            ("Water at the school", "Water at the school"),
+            ("=?iso-8859-1?Q?Caf=E9_ma=F1ana?=", "Café mañana"),
+            (
+                "=?UTF-8?B?w4FndWE=?= para =?utf-8*es?q?ni=C3=B1os?=",
+                "Água para niños",
+            ),
+            // Spaces between words do not count, even where they split a character.
+            (
+                "=?utf-8?Q?caf=C3?= =?utf-8?Q?=A9_?=  =?utf-8?Q?sol?=",
+                "café sol",
+            ),
+            ("=?iso-8859-1?Q?a?= =?utf-8?Q?=C3=A9?= b", "aé b"),
+            // Not encoded words, or not readable: left alone.
+            ("is 2 =? 3 ?= 4", "is 2 =? 3 ?= 4"),
+            ("=?x-klingon?Q?Qapla?= ok", "=?x-klingon?Q?Qapla?= ok"),
+            ("=?utf-8?B?***?=", "=?utf-8?B?***?="),
+            ("=?utf-8?Q?one=0D=0ATwo?=", "one  Two"),
+        ] {
+            assert_eq!(decode_words(raw), text, "{raw}");
+        }
+        let m = parse_mail(
+            b"From: =?iso-8859-1?Q?Jos=E9?= <jose@x>\r\nSubject: =?utf-8?Q?Ni=C3=B1os?=\r\n =?utf-8?Q?_bien?=\r\n\r\nok",
+        )
+        .unwrap();
+        assert_eq!(m.from_name.as_deref(), Some("José"));
+        assert_eq!(m.subject, "Niños bien");
+        // Header text sent raw, in the older style.
+        let m = parse_mail(b"Subject: Caf\xe9\r\n\r\nok").unwrap();
+        assert_eq!(m.subject, "Café");
+    }
+
+    #[test]
     fn refuses_html_and_attachments() {
-        assert!(parse_mail("Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n").is_err());
-        assert!(parse_mail("Content-Type: text/html\r\n\r\n<p>hi</p>").is_err());
+        assert!(parse_mail(b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n").is_err());
+        assert!(parse_mail(b"Content-Type: text/html\r\n\r\n<p>hi</p>").is_err());
     }
 }

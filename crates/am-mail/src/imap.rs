@@ -19,7 +19,7 @@ use base64::Engine as _;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::render::{imap_date, render, Rendered};
+use crate::render::{encode_words, imap_date, render, Rendered};
 
 const IDLE_MAX: Duration = Duration::from_secs(29 * 60);
 const MAX_LITERAL: usize = 1024 * 1024;
@@ -692,7 +692,12 @@ fn nstring(s: &str) -> String {
 
 fn addr(name: &str, address: &str) -> String {
     let (mbox, host) = address.rsplit_once('@').unwrap_or((address, ""));
-    format!("(({} NIL {} {}))", nstring(name), qs(mbox), qs(host))
+    format!(
+        "(({} NIL {} {}))",
+        nstring(&encode_words(name)),
+        qs(mbox),
+        qs(host)
+    )
 }
 
 fn envelope(r: &Rendered) -> String {
@@ -700,7 +705,7 @@ fn envelope(r: &Rendered) -> String {
     format!(
         "({} {} {from} {from} {from} {} NIL NIL NIL {})",
         qs(&r.date),
-        nstring(&r.subject),
+        nstring(&encode_words(&r.subject)),
         addr("", &r.to),
         qs(&r.message_id)
     )
