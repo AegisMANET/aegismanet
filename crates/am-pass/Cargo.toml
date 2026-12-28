@@ -12,7 +12,7 @@ am-identity = { workspace = true, features = ["std"] }
 clap = { workspace = true }
 qrcodegen = { workspace = true }
 # Password prompts without echo (Apache-2.0).
-rpassword = "7"
+rpassword = "8"
 # Password strength estimate for the pass password (MIT).
 zxcvbn = "3"
 # Names in any script: installed fonts (MIT), shaping with HarfRust (MIT), font parsing
