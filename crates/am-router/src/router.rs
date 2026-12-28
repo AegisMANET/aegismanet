@@ -111,6 +111,35 @@
 //! - Only neighbours whose hellos say they read batches get them. Links with working
 //!   slots send bundles one at a time.
 //!
+//! ## Delivery receipts
+//!
+//! An ack ends one hop. The other copies of a message, which the mesh made to get it
+//! there, would be carried and copied on until they expire, and take the airtime and
+//! store room of messages still under way. So the destination answers a message for it
+//! with a *receipt* that only it can have made, and every node that carries a copy
+//! drops it when it sees the receipt:
+//!
+//! - The originator puts a check in the message; the destination shows the secret
+//!   behind it, which the two alone can compute from their node keys: 17 bytes. When
+//!   the originator does not hold the destination's key yet, the message carries no
+//!   check and the destination signs its receipt instead: about 115 bytes. The answer
+//!   teaches the originator the key. See [`crate::wire::WireReceipt`].
+//! - A message to a neighbour carries no check either: it goes straight there, and the
+//!   ack is enough. On radio links the originator gets no signed receipt with its ack.
+//! - A receipt goes with the ack to the last carrier, and with the ack to any neighbour
+//!   that offers a copy later. A neighbour whose hello lists a message that this node
+//!   holds a receipt for gets it at once (on a shared radio channel after a random
+//!   delay, and not if another node was heard giving it). On other links a new receipt
+//!   does not wait for the neighbour's next hello. No receipt goes to a node
+//!   that does not carry the message, so a receipt crosses each link about once.
+//! - A node takes a receipt only for a message it holds, checks it, and then drops the
+//!   copy, refuses others and passes the receipt on until the message would have
+//!   expired. It forgets receipts when it restarts; its neighbours give them again.
+//! - The originator, when a receipt reaches it, shows the message as delivered however
+//!   many hops away that was.
+//! - Messages to channels have no receipts, and none go on leaf links. A receipt hides
+//!   nothing, so amateur links may carry it.
+//!
 //! ## Sealed frames
 //!
 //! Bundles, cancels, names, beacons and gateway records are signed by whoever made
@@ -222,7 +251,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use am_catalog::beacon::{peek as peek_beacon, tag as view_tag, BeaconCache, ViewTag};
 use std::path::{Path, PathBuf};
 
-use am_crypto::NodeKey;
+use am_crypto::{NodeKey, RECEIPT_CHECK_LEN};
 use am_host::caps::{CarrierClass as HostCarrier, InterfaceKind};
 use am_host::driver::FrameMeta;
 use am_host::forwarder::{
@@ -250,7 +279,8 @@ use serde_json::{json, Value};
 
 use crate::payload::Payload;
 use crate::wire::{
-    AckStatus, Body, Enc, Form, Frame, WireBundle, WireDst, WireHello, WireTombstone, EVERYONE,
+    AckStatus, Body, Enc, Form, Frame, WireBundle, WireDst, WireHello, WireReceipt, WireTombstone,
+    EVERYONE, RECEIPTS_MAX,
 };
 use crate::{PolicyKind, RouterConfig};
 
@@ -313,6 +343,8 @@ const BATCH_AIR_MS: u64 = 7_000;
 const BATCH_ITEM_OVERHEAD: usize = 100;
 /// Batch number and count, and the frame header and seal around them, bytes.
 const BATCH_OVERHEAD: usize = 24;
+/// Public keys kept of nodes that wrote to or through this one.
+const ORIGIN_KEYS_KEPT: usize = 4096;
 /// Links this fast or faster carry node names whatever their carrier class.
 pub const NAME_MIN_BPS: u64 = 250_000;
 /// Most node names kept; the longest unheard are forgotten first.
@@ -691,6 +723,8 @@ struct Lost {
 struct BatchAck {
     num: u16,
     codes: Vec<u8>,
+    /// Its bundles, for the receipts of those known to have arrived.
+    ids: Vec<BundleId>,
     /// The message number of the batch's pieces, if it came in pieces.
     msg: Option<u32>,
     at_ms: u64,
@@ -857,6 +891,12 @@ struct Counters {
     bundles_held_back: u64,
     /// Of those, bundles the destination's summary later listed: delivered.
     delivered_by_summary: u64,
+    /// Delivery receipts sent, with acks and to neighbours still carrying the message.
+    receipts_sent: u64,
+    /// Copies dropped because a receipt showed that the message had arrived.
+    receipts_taken: u64,
+    /// Receipts for a message held here that did not check.
+    receipts_refused: u64,
     /// Flights taken back because their bundle was waiting for duty-cycle budget.
     held_for_airtime: u64,
     /// Refresh hellos sent to everyone on shared radio channels.
@@ -983,6 +1023,13 @@ pub struct Router {
     /// Public keys of stations heard with one (idents, first hellos, names), for
     /// version 3 bundles that leave the originator's key out.
     keys: HashMap<NodeId, [u8; 32]>,
+    /// Public keys of nodes further away, from the bundles they sent: a message to one
+    /// carries the check of its receipt.
+    origin_keys: HashMap<NodeId, [u8; 32]>,
+    /// Receipts of the bundles the engine knows to have arrived.
+    receipts: HashMap<BundleId, WireReceipt>,
+    /// A bundle was settled by the input being handled: its receipt is news.
+    receipt_news: bool,
     stats: Counters,
     /// Stations worked and frames sent or heard on radio links.
     radio: crate::radiolog::RadioLog,
@@ -1006,7 +1053,7 @@ pub struct Router {
     /// channels").
     greetings: BTreeMap<LinkId, Greetings>,
     /// Stations on shared radio channels whose hello to everyone is to be answered with
-    /// the beacons they lack, and when.
+    /// the beacons and receipts they lack, and when.
     beacons_due: BTreeMap<(NodeId, LinkId), u64>,
     saved_seq: u32,
     /// Counter of the sealed frames sent in this session (see "Sealed frames").
@@ -1365,6 +1412,9 @@ impl Router {
             map_is_catalog: false,
             map_sent: HashMap::new(),
             keys: HashMap::new(),
+            origin_keys: HashMap::new(),
+            receipts: HashMap::new(),
+            receipt_news: false,
             stats: Counters::default(),
             radio: crate::radiolog::RadioLog::new(None),
             now_ms: 0,
@@ -2456,6 +2506,7 @@ impl Router {
         for key in due {
             self.beacons_due.remove(&key);
             self.hand_beacons(key.0, &key.1, now, out);
+            self.hand_receipts(key.0, &key.1, out);
         }
     }
 
@@ -2875,6 +2926,10 @@ impl Router {
                 );
             }
         }
+        // A receipt proves itself, whoever it was sent to.
+        if let Body::Ack { receipts, .. } | Body::Receipts(receipts) = &f.body {
+            self.on_receipts(NodeId(f.from), NodeId(f.to), receipts, out);
+        }
         if overheard {
             // Overheard: the sender is a neighbour on this link, as good as an ident.
             self.overheard(NodeId(f.from), link, now, out);
@@ -2951,8 +3006,8 @@ impl Router {
             Body::Name(n) => self.on_name(peer, &n, now),
             Body::Beacon(b) => self.on_beacon(peer, &b, now, out),
             Body::Gateway(b) => self.on_gateway_record(peer, b, now, out),
-            // Handled by the slot logic above.
-            Body::Qsy { .. } => {}
+            // Handled above.
+            Body::Qsy { .. } | Body::Receipts(_) => {}
             Body::NeedKey { seq } => {
                 self.send(
                     link,
@@ -2962,7 +3017,7 @@ impl Router {
                         seq,
                         status: AckStatus::UnknownKey,
                         have: None,
-                        sig: None,
+                        receipts: Vec::new(),
                     },
                     None,
                     out,
@@ -3366,6 +3421,9 @@ impl Router {
         } else if news {
             self.hello_soon(link, now);
         }
+        if !(to_everyone && self.shared(link)) {
+            self.hand_receipts(peer, link, out);
+        }
         // Tombstones may have removed held bundles.
         let gone: Vec<_> = self
             .held
@@ -3389,6 +3447,11 @@ impl Router {
     ) {
         let (src, seq) = (w.src(), w.seq);
         let status = self.take_bundle(peer, carrier, link, w, now, out);
+        let id = BundleId {
+            src: NodeId(src),
+            seq,
+        };
+        let receipts = self.receipts_with_ack(link, peer, [id]);
         self.send(
             link,
             peer.0,
@@ -3397,7 +3460,7 @@ impl Router {
                 seq,
                 status,
                 have: None,
-                sig: None,
+                receipts,
             },
             None,
             out,
@@ -3421,6 +3484,14 @@ impl Router {
             self.radio
                 .batch(peer, crate::radiolog::Dir::Received, bundles.len());
         }
+        let ids = bundles
+            .iter()
+            .flatten()
+            .map(|w| BundleId {
+                src: NodeId(w.src()),
+                seq: w.seq,
+            })
+            .collect();
         let codes = bundles
             .into_iter()
             .map(|b| match b {
@@ -3434,6 +3505,7 @@ impl Router {
             BatchAck {
                 num,
                 codes,
+                ids,
                 msg: None,
                 at_ms: now,
             },
@@ -3446,12 +3518,14 @@ impl Router {
         let Some(a) = self.batch_acks.get(&peer) else {
             return;
         };
+        let (num, codes, ids) = (a.num, a.codes.clone(), a.ids.clone());
+        let receipts = self.receipts_with_ack(link, peer, ids);
         let body = Body::Ack {
             src: peer.0,
-            seq: u32::from(a.num),
+            seq: u32::from(num),
             status: AckStatus::Batch,
-            have: Some(a.codes.clone()),
-            sig: None,
+            have: Some(codes),
+            receipts,
         };
         self.send(link, peer.0, body, None, out);
     }
@@ -3507,7 +3581,11 @@ impl Router {
                 if let Some(r) = w.from_region {
                     self.learn_region(meta.id.src, r, meta.created.0);
                 }
+                self.learn_origin(meta.id.src, w.public);
                 let r = self.engine.receive(peer, meta, ts(now));
+                if r == Received::Delivered && meta.dst.is(self.me) {
+                    self.make_receipt(meta.id, &w.public, p.receipt);
+                }
                 let held_now = self.engine.store().get(&meta.id).copied();
                 let keep = |s: &mut Self, p: Payload| {
                     if let Some(m) = held_now {
@@ -3726,6 +3804,193 @@ impl Router {
         }
     }
 
+    // ---- delivery receipts ---------------------------------------------------------
+
+    /// Remember the key of a node that a bundle came from.
+    fn learn_origin(&mut self, node: NodeId, public: [u8; 32]) {
+        if node == self.me || self.keys.contains_key(&node) {
+            return;
+        }
+        if self.origin_keys.len() >= ORIGIN_KEYS_KEPT && !self.origin_keys.contains_key(&node) {
+            // Any one: at worst its next message goes without a check.
+            if let Some(n) = self.origin_keys.keys().next().copied() {
+                self.origin_keys.remove(&n);
+            }
+        }
+        self.origin_keys.insert(node, public);
+    }
+
+    /// The check that a bundle with number `seq` from here to `dst` carries, if the key
+    /// of `dst` is known.
+    fn receipt_check(&mut self, dst: NodeId, seq: u32) -> Option<[u8; RECEIPT_CHECK_LEN]> {
+        let pair = match self.pair_key(dst) {
+            Some(k) => k,
+            None => self.key.pair_key(self.origin_keys.get(&dst)?)?,
+        };
+        let secret = am_crypto::receipt_secret(&pair, &self.me.0, seq);
+        Some(am_crypto::receipt_check(&secret))
+    }
+
+    /// Bundle `id`, from the node whose key is `public`, is delivered here: make its
+    /// receipt, from the secret behind `check` or else signed.
+    fn make_receipt(
+        &mut self,
+        id: BundleId,
+        public: &[u8; 32],
+        check: Option<[u8; RECEIPT_CHECK_LEN]>,
+    ) {
+        let secret = check.and_then(|c| {
+            let pair = self.key.pair_key(public)?;
+            let s = am_crypto::receipt_secret(&pair, &id.src.0, id.seq);
+            (am_crypto::receipt_check(&s) == c).then_some(s)
+        });
+        let receipt = match secret {
+            Some(s) => WireReceipt::Secret(s),
+            None => WireReceipt::sign(&self.key, id.src.0, id.seq),
+        };
+        self.receipts.insert(id, receipt);
+        self.receipt_news = true;
+    }
+
+    /// The receipts that go with an ack to `peer` for these bundles.
+    fn receipts_with_ack(
+        &mut self,
+        link: &LinkId,
+        peer: NodeId,
+        ids: impl IntoIterator<Item = BundleId>,
+    ) -> Vec<WireReceipt> {
+        let Some(l) = self.links.get(link).filter(|l| !l.leaf) else {
+            return Vec::new();
+        };
+        let radio = crate::radiolog::is_radio(l.carrier);
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(r) = self.receipts.get(&id) {
+                // To the originator the ack itself says it all, unless it gave copies to
+                // others too: not worth a signature on a slow channel.
+                if radio && id.src == peer && matches!(r, WireReceipt::Signed { .. }) {
+                    continue;
+                }
+                out.push(*r);
+                self.engine.receipt_told(peer, &id);
+            }
+        }
+        self.stats.receipts_sent += out.len() as u64;
+        out
+    }
+
+    /// Give `peer` the receipts of bundles that it still carries: on radio at most what
+    /// fits one frame, elsewhere up to [`RECEIPTS_MAX`] at a time.
+    fn hand_receipts(&mut self, peer: NodeId, link: &LinkId, out: &mut Vec<Action>) {
+        let Some((carrier, max)) = self.links.get(link).filter(|l| !l.leaf).map(|l| {
+            let max = if crate::radiolog::is_radio(l.carrier) {
+                let each = 1 + am_crypto::RECEIPT_LEN;
+                (l.mtu.saturating_sub(crate::wire::HEADER + 1) / each).clamp(1, RECEIPTS_MAX)
+            } else {
+                RECEIPTS_MAX
+            };
+            (l.carrier, max)
+        }) else {
+            return;
+        };
+        let give: Vec<_> = self
+            .engine
+            .receipts_due(peer, carrier, max)
+            .iter()
+            .filter_map(|id| self.receipts.get(id).copied())
+            .collect();
+        if give.is_empty() {
+            return;
+        }
+        let n = give.len() as u64;
+        if self.send(link, peer.0, Body::Receipts(give), None, out) {
+            self.stats.receipts_sent += n;
+        }
+    }
+
+    /// A receipt just made or taken goes at once to the neighbours that carry the
+    /// message, except on shared radio channels: there it waits for their next hello.
+    fn pass_on_receipts(&mut self, out: &mut Vec<Action>) {
+        if !std::mem::take(&mut self.receipt_news) {
+            return;
+        }
+        let open: Vec<(NodeId, LinkId)> = self
+            .contacts
+            .iter()
+            .filter(|(_, c)| c.hello_rcvd_ms.is_some() && !self.shared(&c.link))
+            .map(|((p, _), c)| (*p, c.link.clone()))
+            .collect();
+        for (peer, link) in open {
+            self.hand_receipts(peer, &link, out);
+        }
+    }
+
+    /// Receipts that `from` gave `to` (this node or another in earshot): drop the copies
+    /// of the bundles they prove delivered, and pass them on.
+    fn on_receipts(
+        &mut self,
+        from: NodeId,
+        to: NodeId,
+        receipts: &[WireReceipt],
+        out: &mut Vec<Action>,
+    ) {
+        for r in receipts {
+            let (id, ok) = match r {
+                WireReceipt::Secret(s) => {
+                    let check = am_crypto::receipt_check(s);
+                    // It names its bundle by its check. None is not an error: the copy
+                    // may be gone, or the summary that brought the receipt mistaken.
+                    let Some(id) = self
+                        .held
+                        .iter()
+                        .find(|(_, h)| h.payload.receipt == Some(check))
+                        .map(|(id, _)| *id)
+                    else {
+                        continue;
+                    };
+                    (id, true)
+                }
+                WireReceipt::Signed {
+                    src,
+                    seq,
+                    public,
+                    sig,
+                } => {
+                    let id = BundleId {
+                        src: NodeId(*src),
+                        seq: *seq,
+                    };
+                    let Some(h) = self.held.get(&id) else {
+                        continue;
+                    };
+                    let ok = h.wire.dst == WireDst::Node(am_crypto::node_id_of(public))
+                        && am_crypto::verify(public, &WireReceipt::signed_bytes(src, *seq), sig);
+                    if ok {
+                        self.learn_origin(NodeId(am_crypto::node_id_of(public)), *public);
+                    }
+                    (id, ok)
+                }
+            };
+            if !ok {
+                self.stats.receipts_refused += 1;
+                tracing::warn!(from = %hex(from), id = %short(&id), "a delivery receipt that is not the destination's was refused");
+                continue;
+            }
+            // Both ends of that link know now.
+            self.engine.receipt_told(from, &id);
+            self.engine.receipt_told(to, &id);
+            let Some(m) = self.engine.settle(&id) else {
+                continue;
+            };
+            self.receipts.insert(id, *r);
+            self.receipt_news = true;
+            self.unhold(&id);
+            self.stats.receipts_taken += 1;
+            tracing::info!(id = %short(&id), "receipt from the destination: delivered, copy dropped");
+            self.report_taken(id, true, Some(m.dst), out);
+        }
+    }
+
     /// Tell the host what became of one of its own bundles that a peer took.
     fn report_taken(
         &mut self,
@@ -3886,12 +4151,19 @@ impl Router {
             Err(dtn_core::Error::TooLarge) => return refuse("too large for its class".into()),
             Err(e) => return refuse(format!("router store refused it: {e:?}")),
         };
+        let receipt = meta
+            .dst
+            .node()
+            // A neighbour gets it straight from here, and answers for itself.
+            .filter(|n| !self.contacts.keys().any(|(p, _)| p == n))
+            .and_then(|n| self.receipt_check(n, meta.id.seq));
         let payload = Payload {
             mid: rec.id,
             sender_name: rec.sender_name.clone(),
             message: rec.message.clone(),
             label: rec.label,
             created_ms: meta.created.0,
+            receipt,
         };
         let mut w = WireBundle {
             public: self.public,
@@ -4218,6 +4490,10 @@ impl Router {
             self.last_gc_ms = now;
             self.batch_acks
                 .retain(|_, a| now.saturating_sub(a.at_ms) < LATE_ACK_MS);
+            if self.receipts.len() > self.engine.settled().count() {
+                let live: HashSet<BundleId> = self.engine.settled().collect();
+                self.receipts.retain(|id, _| live.contains(id));
+            }
             let min = minute(now);
             self.map.retain(|_, e| e.record.expires > min);
             let map = &self.map;
@@ -4719,7 +4995,7 @@ impl Router {
             seq: msg,
             status: AckStatus::Pieces,
             have: Some(have),
-            sig: None,
+            receipts: Vec::new(),
         };
         if self.send(link, to, body, None, out) {
             self.stats.piece_reports_sent += 1;
@@ -5335,6 +5611,7 @@ impl Forwarder for Router {
             }
             ForwarderInput::ProfileChanged => {}
         }
+        self.pass_on_receipts(&mut out);
         self.pump(now, &mut out);
         out.extend(self.notices.drain(..).map(Action::Notify));
         for a in &out {
@@ -5630,6 +5907,7 @@ impl Forwarder for Router {
             "hello_refresh_s": self.cfg.hello_refresh_s,
             "counters": self.stats,
             "store": { "held": store.len(), "limit": store.limit(), "by_tier": by_tier, "bundles": bundles },
+            "receipts": self.receipts.len(),
             "contacts": contacts,
             "gateway": self.cfg.gateway,
             "gateways": gateways,
@@ -5698,6 +5976,7 @@ fn tx_class_key(to: [u8; 16], body: &Body) -> (TxClass, Option<u64>) {
             TxClass::Control,
             Some(tx_key(b"hello", &to, &[u8::from(h.public.is_some())])),
         ),
+        Body::Receipts(_) => (TxClass::Control, None),
         Body::Ident { .. } => (TxClass::Control, Some(tx_key(b"ident", &to, &[]))),
         Body::Name(_) | Body::Qsy { .. } | Body::NeedKey { .. } | Body::Frag { .. } => {
             (TxClass::Control, None)
@@ -5794,6 +6073,7 @@ const fn body_kind(b: &Body) -> &'static str {
         Body::Beacon(_) => "beacon",
         Body::Gateway(_) => "gateway",
         Body::Qsy { .. } => "qsy",
+        Body::Receipts(_) => "receipts",
         Body::NeedKey { .. } => "bundle",
     }
 }

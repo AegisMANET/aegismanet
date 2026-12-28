@@ -80,7 +80,7 @@ impl Neighbour {
             seq: u32::from(num),
             status: AckStatus::Batch,
             have: Some(statuses.iter().map(|s| s.code()).collect()),
-            sig: None,
+            receipts: Vec::new(),
         })
         .await;
     }
@@ -142,7 +142,7 @@ impl Neighbour {
             seq: b.seq,
             status: AckStatus::Accepted,
             have: None,
-            sig: None,
+            receipts: Vec::new(),
         })
         .await;
     }

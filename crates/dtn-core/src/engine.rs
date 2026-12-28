@@ -175,6 +175,10 @@ struct Peer {
     link: LinkProfile,
     env: Option<Envelope>,
     summary: Summary,
+    /// The summary before it on this link, and the number the next settled bundle had
+    /// when the last was checked (see [`Engine::receipts_due`]).
+    earlier: Option<Summary>,
+    checked: u32,
     learned: Vec<u64, LEARNED>,
     in_flight: Vec<InFlight, BATCH>,
     leaf: bool,
@@ -188,6 +192,8 @@ struct Peer {
     answering: bool,
     /// Its hello said it reads the plain summary hash only.
     plain_only: bool,
+    /// Bundles whose receipts were handed to it on this link.
+    told: Ring<TOLD>,
 }
 
 /// A bundle held back from one link after failing on it (see [`Engine::defer`]).
@@ -263,6 +269,23 @@ impl Peer {
     }
 }
 
+/// Receipts due to one neighbour at once (see [`Engine::receipts_due`]).
+pub const RECEIPTS: usize = 32;
+
+/// Receipts remembered per link as handed over.
+const TOLD: usize = 64;
+
+/// A bundle for one node that is known to have reached it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Settled {
+    id: BundleId,
+    digest: u64,
+    dst: NodeId,
+    expires: Timestamp,
+    /// How many were settled before it.
+    number: u32,
+}
+
 /// Fixed-size ring of delivered-bundle digests.
 #[derive(Debug, Clone)]
 struct Ring<const N: usize> {
@@ -302,6 +325,9 @@ pub struct Engine<P, const N: usize, const PEERS: usize> {
     store: Store<N>,
     peers: Vec<Peer, PEERS>,
     delivered: Ring<N>,
+    /// Bundles known to have reached their destination, oldest first.
+    settled: Vec<Settled, N>,
+    settled_ever: u32,
     next_seq: u32,
     police: Police<64>,
     credentialed: bool,
@@ -330,6 +356,8 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             store: Store::default(),
             peers: Vec::new(),
             delivered: Ring::new(),
+            settled: Vec::new(),
+            settled_ever: 0,
             next_seq: 0,
             police: Police::default(),
             credentialed: false,
@@ -408,6 +436,100 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
     /// Drop a held bundle without sending it anywhere.
     pub fn discard(&mut self, id: &BundleId) -> Option<BundleMeta> {
         self.store.remove(id)
+    }
+
+    /// Bundle `id`, held here, has reached its destination: the caller holds a receipt
+    /// that only the destination can have made. Drops the copy and returns it. Until it
+    /// would have expired, the bundle is refused as a duplicate, and
+    /// [`Engine::receipts_due`] names the neighbours' copies that can go too.
+    ///
+    /// `None`, and nothing changes, if the bundle is not held or is for a channel (one
+    /// member having it says nothing of the others).
+    pub fn settle(&mut self, id: &BundleId) -> Option<BundleMeta> {
+        let m = *self.store.get(id)?;
+        let dst = m.dst.node()?;
+        self.store.remove(id);
+        self.note_settled(&m, dst);
+        Some(m)
+    }
+
+    fn note_settled(&mut self, m: &BundleMeta, dst: NodeId) {
+        let digest = m.id.digest();
+        if N == 0 || self.is_settled(&m.id) {
+            return;
+        }
+        if self.settled.is_full() {
+            // Forget the oldest: at worst a copy still about is carried once more.
+            self.settled.remove(0);
+        }
+        let _ = self.settled.push(Settled {
+            id: m.id,
+            digest,
+            dst,
+            expires: m.expires(),
+            number: self.settled_ever,
+        });
+        self.settled_ever = self.settled_ever.saturating_add(1);
+    }
+
+    /// Whether bundle `id` is known to have reached its destination and would not have
+    /// expired yet.
+    #[must_use]
+    pub fn is_settled(&self, id: &BundleId) -> bool {
+        self.settled.iter().any(|s| s.id == *id)
+    }
+
+    /// Bundles known to have reached their destination, oldest first.
+    pub fn settled(&self) -> impl Iterator<Item = BundleId> + '_ {
+        self.settled.iter().map(|s| s.id)
+    }
+
+    /// `peer` holds the receipt of bundle `id`: do not hand it over again.
+    pub fn receipt_told(&mut self, peer: NodeId, id: &BundleId) {
+        let d = id.digest();
+        for p in self.peers.iter_mut().filter(|p| p.id == peer) {
+            if !p.told.contains(d) {
+                p.told.push(d);
+            }
+        }
+    }
+
+    /// Settled bundles that `peer` still carries, by its last hello: hand it their
+    /// receipts over `carrier` now, so that it stops carrying them. Call it after
+    /// each hello, and for bundles just settled. At most `max` (and [`RECEIPTS`]), latest first, each once per contact.
+    /// If one is lost, the peer offers the bundle again and gets the receipt with the
+    /// answer.
+    ///
+    /// A summary matches falsely now and then, which adds up over many settled bundles.
+    /// One listing is enough for a bundle not yet compared with this peer's hellos; one
+    /// that an earlier hello did not list needs two hellos in a row.
+    pub fn receipts_due(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        max: usize,
+    ) -> Vec<BundleId, RECEIPTS> {
+        let mut due = Vec::new();
+        let Some(i) = self.slot(peer, carrier) else {
+            return due;
+        };
+        let p = &mut self.peers[i];
+        for s in self.settled.iter().rev() {
+            if due.len() >= max.min(RECEIPTS) {
+                break;
+            }
+            let listed = p.learned.contains(&s.digest)
+                || p.summary.contains(s.digest)
+                    && (s.number >= p.checked
+                        || p.earlier.as_ref().is_some_and(|e| e.contains(s.digest)));
+            // The destination lists what it has received, and needs no telling.
+            if listed && s.dst != peer && !p.told.contains(s.digest) {
+                p.told.push(s.digest);
+                let _ = due.push(s.id);
+            }
+        }
+        p.checked = self.settled_ever;
+        due
     }
 
     /// Limit the store to `limit` bundles (at most `N`).
@@ -553,6 +675,8 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
                     link,
                     env: None,
                     summary: Summary::default(),
+                    earlier: None,
+                    checked: 0,
                     learned: Vec::new(),
                     in_flight: Vec::new(),
                     leaf: false,
@@ -561,6 +685,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
                     deferred: Vec::new(),
                     answering: false,
                     plain_only: false,
+                    told: Ring::new(),
                 })
                 .map_err(|_| Error::TooManyPeers)?;
         }
@@ -667,7 +792,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         let p = &mut self.peers[i];
         let env = envelope_in(&self.legal, &p.link, &reg, &hello.reg);
         p.env = Some(env);
-        p.summary.clone_from(&hello.knows);
+        p.earlier = Some(core::mem::replace(&mut p.summary, hello.knows.clone()));
         p.plain_only = !hello.reads_salted;
         p.learned.clear();
         p.leaf = hello.leaf;
@@ -1087,7 +1212,9 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         } else if f.delivery {
             // The destination has it: this copy has done its job.
             self.store.remove(&f.id);
-            self.delivered.push(d);
+            if !self.is_settled(&f.id) {
+                self.delivered.push(d);
+            }
         } else if f.handoff {
             // Custody moved to the peer.
             self.store.remove(&f.id);
@@ -1126,10 +1253,12 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
                 return Received::DuplicateDelivery;
             }
             self.delivered.push(d);
+            self.note_settled(&meta, self.me);
             self.note_sos(&meta, from, now);
             return Received::Delivered;
         }
-        if self.delivered.contains(d) || self.store.contains(&meta.id) {
+        if self.delivered.contains(d) || self.store.contains(&meta.id) || self.is_settled(&meta.id)
+        {
             return Received::Duplicate;
         }
         if self.leaf {
@@ -1173,6 +1302,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
     /// Purge expired bundles, calling `f` on each.
     pub fn tick(&mut self, now: Timestamp, f: impl FnMut(&BundleMeta)) {
         self.store.purge_expired(now, f);
+        self.settled.retain(|s| s.expires > now);
         self.sync_mode(now);
     }
 
@@ -1403,6 +1533,72 @@ mod tests {
         b: &mut Engine<P, N, K>,
     ) -> usize {
         pump_on(a, b, CarrierClass::LicenceFree)
+    }
+
+    #[test]
+    fn a_settled_bundle_is_dropped_refused_and_its_receipt_offered_to_carriers_only() {
+        type E = Engine<Epidemic, 8, 4>;
+        let reg = RegProfile::default();
+        let t = Timestamp(1);
+        let engine = |i| E::new(n(i), reg, Epidemic);
+        // 1 writes to 4; 2 and 3 carry copies, and 2 meets 4.
+        let (mut a, mut b, mut c, mut d) = (engine(1), engine(2), engine(3), engine(4));
+        let m = a
+            .originate(
+                Destination::Node(n(4)),
+                MessageClass::Chat,
+                Priority::Civilian,
+                Protection::EndToEnd,
+                100,
+                None,
+                Timestamp(0),
+            )
+            .unwrap();
+        for x in [&mut b, &mut c] {
+            connect(&mut a, x, LF);
+            assert_eq!(pump(&mut a, x), 1);
+            a.contact_down(x.id(), LF.carrier, t);
+            x.contact_down(n(1), LF.carrier, t);
+        }
+        connect(&mut b, &mut d, LF);
+        let o = b.next_for(n(4), LF.carrier, t).unwrap();
+        assert_eq!(d.receive(n(2), o.meta, t), Received::Delivered);
+        assert!(d.is_settled(&m.id));
+        // The answer brings the receipt: the last carrier drops its copy and knows why.
+        assert_eq!(b.settle(&m.id).map(|x| x.id), Some(m.id));
+        b.tx_done(n(4), LF.carrier, true, t);
+        assert!(b.store().is_empty() && b.is_settled(&m.id));
+        assert!(b.settle(&m.id).is_none(), "nothing left to settle");
+        // The destination needs no telling; the node that still carries it does, once.
+        assert!(b.receipts_due(n(4), LF.carrier, 8).is_empty());
+        connect(&mut b, &mut c, LF);
+        assert_eq!(b.receipts_due(n(3), LF.carrier, 8).as_slice(), [m.id]);
+        assert!(b.receipts_due(n(3), LF.carrier, 8).is_empty());
+        // A copy offered all the same is refused as a duplicate.
+        let o = c.next_for(n(2), LF.carrier, t).unwrap();
+        assert_eq!(b.receive(n(3), o.meta, t), Received::Duplicate);
+        assert!(b.store().is_empty());
+        // Forgotten once the bundle would have expired.
+        b.tick(m.expires(), |_| {});
+        assert_eq!(b.settled().count(), 0);
+    }
+
+    #[test]
+    fn a_channel_bundle_is_never_settled() {
+        let mut a: Engine<Epidemic, 8, 4> = Engine::new(n(1), RegProfile::default(), Epidemic);
+        let m = a
+            .originate(
+                Destination::Channel(7),
+                MessageClass::Chat,
+                Priority::Civilian,
+                Protection::SignedOnly,
+                100,
+                None,
+                Timestamp(0),
+            )
+            .unwrap();
+        assert!(a.settle(&m.id).is_none());
+        assert!(a.store().contains(&m.id));
     }
 
     #[test]

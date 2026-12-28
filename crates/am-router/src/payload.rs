@@ -17,6 +17,7 @@
 //! | 7 | destination region hint (H3 cell, hex), text | none |
 //! | 8 | `true`: end-to-end encrypted | signed only |
 //! | 9 | originator's label for amateur links: 1 written by a licensed amateur, 2 emergency traffic | neither |
+//! | 10 | check of the delivery receipt, 12-byte string (`am_crypto::receipt_check`) | the destination signs its receipt |
 //!
 //! Destinations: `[0, id]` a node, `[1, hops]` the neighbourhood, `[2, cell]` an area,
 //! `[3, name]` a channel, `[4, role]` or `[4, role, cell]` a role.
@@ -30,6 +31,7 @@
 //!
 //! A legacy bundle ([`Form::Legacy`]) carries the same message as JSON.
 
+use am_crypto::RECEIPT_CHECK_LEN;
 use am_host::message::{
     Destination, MessageClass as HostClass, MessageId, OriginLabel, Protection as HostProtection,
     Submission,
@@ -50,6 +52,9 @@ pub(crate) struct Payload {
     #[serde(default, skip_serializing_if = "am_host::message::is_unlabelled")]
     pub label: OriginLabel,
     pub created_ms: u64,
+    /// What the secret in the delivery receipt must hash to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<[u8; RECEIPT_CHECK_LEN]>,
 }
 
 const DEFAULT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
@@ -70,6 +75,7 @@ const P_LIFETIME: u8 = 6;
 const P_REGION: u8 = 7;
 const P_ENCRYPTED: u8 = 8;
 const P_LABEL: u8 = 9;
+const P_RECEIPT: u8 = 10;
 
 /// Encode `p` as the payload of `w` (whose form, destination, tier and lifetime are
 /// set).
@@ -124,7 +130,8 @@ fn encode_cbor(p: &Payload, w: &WireBundle) -> Result<Vec<u8>, EncError> {
         + u64::from(lifetime.is_some())
         + u64::from(m.region.is_some())
         + u64::from(m.protection == HostProtection::Encrypted)
-        + u64::from(p.label.code().is_some());
+        + u64::from(p.label.code().is_some())
+        + u64::from(p.receipt.is_some());
     let mut e = minicbor::Encoder::new(Vec::with_capacity(m.body.len() + 32));
     e.map(fields)?;
     e.u8(P_MID)?.bytes(&p.mid.0)?;
@@ -191,6 +198,9 @@ fn encode_cbor(p: &Payload, w: &WireBundle) -> Result<Vec<u8>, EncError> {
     if let Some(c) = p.label.code() {
         e.u8(P_LABEL)?.u8(c)?;
     }
+    if let Some(c) = &p.receipt {
+        e.u8(P_RECEIPT)?.bytes(c)?;
+    }
     Ok(e.into_writer())
 }
 
@@ -212,6 +222,7 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
     let mut region = None;
     let mut protection = HostProtection::Signed;
     let mut label = OriginLabel::Unlabelled;
+    let mut receipt = None;
     for _ in 0..n {
         match d.u8()? {
             P_MID => mid = <[u8; 16]>::try_from(d.bytes()?).ok().map(MessageId),
@@ -261,6 +272,7 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
                     OriginLabel::Unlabelled
                 };
             }
+            P_RECEIPT => receipt = <[u8; RECEIPT_CHECK_LEN]>::try_from(d.bytes()?).ok(),
             _ => d.skip()?,
         }
     }
@@ -291,6 +303,7 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
         },
         label,
         created_ms: w.created_ms,
+        receipt,
     }))
 }
 
@@ -389,6 +402,7 @@ mod tests {
             },
             label: OriginLabel::Unlabelled,
             created_ms: 1_765_000_000_000,
+            receipt: None,
         }
     }
 
@@ -421,6 +435,15 @@ mod tests {
             w.payload[last] = 23;
             assert_eq!(decode(&w).unwrap().label, OriginLabel::Unlabelled);
         }
+    }
+
+    #[test]
+    fn the_check_of_a_receipt_costs_fourteen_bytes() {
+        let n = [0xab; 16];
+        let mut p = chat(Destination::Node { id: node_hex(&n) });
+        let plain = round_trip(&p, WireDst::Node(n));
+        p.receipt = Some([9; RECEIPT_CHECK_LEN]);
+        assert_eq!(round_trip(&p, WireDst::Node(n)), plain + 14);
     }
 
     #[test]

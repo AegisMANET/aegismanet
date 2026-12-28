@@ -33,6 +33,10 @@ pub const STORE_CAP: usize = 2048;
 pub const PEER_CAP: usize = 96;
 /// Bytes of per-frame header charged on top of each bundle payload.
 pub const FRAME_HEADER: u32 = 48;
+/// Bytes of a delivery receipt (kind and secret), and of the header and count of the
+/// frame that carries some.
+const RECEIPT_BYTES: usize = 17;
+const RECEIPT_HEADER: usize = 13;
 /// Payload of an attach notice (signed, encrypted "reach me via node Y until T").
 const NOTICE_BYTES: u32 = 160;
 
@@ -1648,6 +1652,11 @@ impl<P: ForwardingPolicy> World<P> {
         if let Some(h) = h {
             let _ = self.engines[to as usize].on_hello(&h, seen, am_types::Timestamp(self.now));
         }
+        if self.sc.receipts {
+            let from = if from_a { a } else { b };
+            let due = self.engines[to as usize].receipts_due(id(from), seen, dtn_core::RECEIPTS);
+            self.hand_receipts((a, b, r), to, &due);
+        }
         if ready && !was_open {
             // Link open: renew hellos periodically while it lasts.
             let next = self.now + (self.sc.hello_interval_s * 1000.0) as u64;
@@ -1655,6 +1664,28 @@ impl<P: ForwardingPolicy> World<P> {
         }
         if ready {
             self.pump((a, b, r));
+        }
+    }
+
+    /// Node `from` gives its neighbour on contact `k` the receipts of these bundles.
+    fn hand_receipts(&mut self, k: (u32, u32, usize), from: u32, ids: &[BundleId]) {
+        let Some(link) = self.conns.get(&k).map(|c| c.link) else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let to = if k.0 == from { k.1 } else { k.0 };
+        let len = RECEIPT_HEADER + ids.len() * RECEIPT_BYTES;
+        let air = airtime_ms(len, link.bitrate_bps);
+        let _ = self.buckets[from as usize][link.carrier.index()].take(self.now, air, true);
+        self.sent_frame(from, k.2, self.now);
+        self.m.control_bytes += len as u64;
+        self.m.receipt_bytes += len as u64;
+        for i in ids {
+            self.engines[to as usize].settle(i);
+            self.engines[from as usize].receipt_told(id(to), i);
+            self.engines[to as usize].receipt_told(id(from), i);
         }
     }
 
@@ -1928,6 +1959,10 @@ impl<P: ForwardingPolicy> World<P> {
         }
         let tainted = illegal || self.tainted.contains(&(from, meta.id));
         let result = self.engines[to as usize].receive(id(from), meta, t);
+        if self.sc.receipts && self.engines[to as usize].is_settled(&meta.id) {
+            // It goes with the ack.
+            self.hand_receipts((a, b, r), to, &[meta.id]);
+        }
         self.engines[from as usize].tx_done(id(to), seen, true, t);
         let mut stored = false;
         match result {

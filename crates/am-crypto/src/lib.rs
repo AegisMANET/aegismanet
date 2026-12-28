@@ -130,6 +130,41 @@ impl NodeKey {
     }
 }
 
+/// Bytes in a delivery receipt's secret.
+pub const RECEIPT_LEN: usize = 16;
+/// Bytes of a receipt's check, which goes with the bundle.
+pub const RECEIPT_CHECK_LEN: usize = 12;
+#[cfg(feature = "suite-default")]
+const RECEIPT_CONTEXT: &str = "aegismanet 2026-12-28 delivery receipt v1";
+#[cfg(feature = "suite-default")]
+const RECEIPT_CHECK_CONTEXT: &str = "aegismanet 2026-12-28 delivery receipt check v1";
+
+/// The secret that proves that a bundle reached its destination. Only the two nodes that
+/// share `pair` ([`NodeKey::pair_key`]), its originator and its destination, can make it.
+/// The originator puts the secret's [`receipt_check`] in the bundle; the destination
+/// shows the secret once it has the bundle; anyone who holds the bundle can compare.
+#[cfg(feature = "suite-default")]
+#[must_use]
+pub fn receipt_secret(pair: &[u8; 32], src: &[u8; 16], seq: u32) -> [u8; RECEIPT_LEN] {
+    let mut kdf = blake3::Hasher::new_derive_key(RECEIPT_CONTEXT);
+    kdf.update(pair);
+    kdf.update(src);
+    kdf.update(&seq.to_be_bytes());
+    let mut out = [0u8; RECEIPT_LEN];
+    out.copy_from_slice(&kdf.finalize().as_bytes()[..RECEIPT_LEN]);
+    out
+}
+
+/// The check of a receipt's secret: it tells nothing of the secret itself.
+#[cfg(feature = "suite-default")]
+#[must_use]
+pub fn receipt_check(secret: &[u8; RECEIPT_LEN]) -> [u8; RECEIPT_CHECK_LEN] {
+    let h = blake3::derive_key(RECEIPT_CHECK_CONTEXT, secret);
+    let mut out = [0u8; RECEIPT_CHECK_LEN];
+    out.copy_from_slice(&h[..RECEIPT_CHECK_LEN]);
+    out
+}
+
 /// A short tag over `msg` under `key` (keyed BLAKE3, cut to [`MAC_LEN`] bytes).
 #[cfg(feature = "suite-default")]
 #[must_use]
@@ -172,6 +207,26 @@ mod tests {
         assert!(!verify(&other.public(), b"hello", &sig));
         assert_eq!(k.node_id(), node_id_of(&k.public()));
         assert_eq!(NodeKey::from_seed(&k.seed()).public(), k.public());
+    }
+
+    #[test]
+    fn a_receipt_can_be_made_by_the_two_ends_only_and_for_one_bundle() {
+        let a = NodeKey::from_seed(&[1; 32]);
+        let b = NodeKey::from_seed(&[2; 32]);
+        let c = NodeKey::from_seed(&[3; 32]);
+        let secret = |k: &NodeKey, other: &NodeKey, src: &NodeKey, seq| {
+            receipt_secret(&k.pair_key(&other.public()).unwrap(), &src.node_id(), seq)
+        };
+        let check = receipt_check(&secret(&a, &b, &a, 7));
+        assert_eq!(receipt_check(&secret(&b, &a, &a, 7)), check);
+        for other in [
+            secret(&b, &a, &a, 8),
+            secret(&b, &a, &b, 7),
+            secret(&c, &a, &a, 7),
+            secret(&c, &b, &a, 7),
+        ] {
+            assert_ne!(receipt_check(&other), check);
+        }
     }
 
     #[test]
