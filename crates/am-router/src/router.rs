@@ -775,10 +775,30 @@ struct Contact {
     failures: u32,
     /// The last flight given up, whose ack is still welcome.
     lost: Option<Lost>,
+    /// The salt of the peer's last summary, and the bundles for the peer, sent without
+    /// an answer, that it listed.
+    listed: (u8, Vec<BundleId>),
     /// The peer's hellos say it reads batches.
     peer_batches: bool,
     /// Most bundles in the next flight here, within the configured limit.
     batch: usize,
+}
+
+/// Of the bundles a summary with `salt` lists (`now`), those that the peer holds almost surely:
+/// listed in the one before it too (`last`), hashed with another salt. A plain summary
+/// (salt 0) would only repeat its answer, so its word is taken at once.
+fn listed_twice(last: &mut (u8, Vec<BundleId>), salt: u8, now: Vec<BundleId>) -> Vec<BundleId> {
+    if salt == 0 {
+        return now;
+    }
+    if last.0 == salt {
+        // The same hello again tells nothing new.
+        return Vec::new();
+    }
+    let sure = now.iter().filter(|id| last.1.contains(id)).copied();
+    let sure = sure.collect();
+    *last = (salt, now);
+    sure
 }
 
 /// Pause before offering a contact another bundle after `failures` flights in a row
@@ -2101,6 +2121,7 @@ impl Router {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             backbone_p: (p.clamp(0.0, 1.0) * 255.0).round() as u8,
             summary: h.knows.as_bytes().to_vec(),
+            salt: Some(h.knows.salt()),
             channels: h.channels.to_vec(),
             tombstones: h
                 .tombstones
@@ -2208,6 +2229,7 @@ impl Router {
             role_news: false,
             failures: 0,
             lost: None,
+            listed: (0, Vec::new()),
             peer_batches: false,
             batch: dtn_core::BATCH,
         });
@@ -2544,6 +2566,7 @@ impl Router {
             node: peer,
             reg: RegProfile::default(),
             knows: Summary::default(),
+            reads_salted: true,
             gossip: None,
             refresh: false,
             decl: None,
@@ -2583,6 +2606,7 @@ impl Router {
                 role_news: false,
                 failures: 0,
                 lost: None,
+                listed: (0, Vec::new()),
                 peer_batches: false,
                 batch: dtn_core::BATCH,
             },
@@ -3271,7 +3295,8 @@ impl Router {
                 // Not in a hello: every node applies its own.
                 third_party: am_types::ThirdPartyTraffic::default(),
             },
-            knows: Summary::from_bytes(&wh.summary).unwrap_or_default(),
+            knows: Summary::from_bytes(wh.salt.unwrap_or(0), &wh.summary).unwrap_or_default(),
+            reads_salted: wh.salt.is_some(),
             gossip: Some(BackboneGossip {
                 inner: None,
                 p: f32::from(wh.backbone_p) / 255.0,
@@ -3290,8 +3315,10 @@ impl Router {
         // A bundle for this peer that we sent without hearing an ack, and that its
         // summary now lists, reached it: the engine will not offer it again, so say it
         // was delivered rather than leave it waiting. Only bundles held back after no
-        // answer count, so a summary's false positives cannot mark an unsent one.
-        let reached: Vec<BundleId> = self
+        // answer count, so a summary's false positives cannot mark an unsent one. With a
+        // salt each hello is another chance of a false match, so two in a row must list
+        // it; the plain hash would only repeat its answer.
+        let mut reached: Vec<BundleId> = self
             .engine
             .deferred(peer, carrier)
             .iter()
@@ -3304,6 +3331,9 @@ impl Router {
                     .is_some_and(|m| m.dst.node() == Some(peer))
             })
             .collect();
+        if let Some(c) = self.contacts.get_mut(&key) {
+            reached = listed_twice(&mut c.listed, hello.knows.salt(), reached);
+        }
         for id in reached {
             let dst = self.engine.store().get(&id).map(|m| m.dst);
             self.engine.discard(&id);
@@ -5854,6 +5884,22 @@ mod tests {
         assert_eq!(failure_pause_ms(u32::MAX), MAX_PAUSE_MS);
         // 1200 bit/s: a 240-byte frame is about 2 s on air with key-up.
         assert_eq!(airtime_ms(240, 1200), 300 + 260 * 8_000 / 1200);
+    }
+
+    #[test]
+    fn a_lost_ack_is_settled_by_two_summaries_with_different_salts() {
+        let id = |seq| BundleId {
+            src: NodeId([1; 16]),
+            seq,
+        };
+        let mut last = (0, Vec::new());
+        // Bundle 2 is a false match in one summary, bundle 1 is at the peer.
+        assert!(listed_twice(&mut last, 5, vec![id(1), id(2)]).is_empty());
+        assert!(listed_twice(&mut last, 5, vec![id(1), id(2)]).is_empty());
+        assert_eq!(listed_twice(&mut last, 6, vec![id(1)]), [id(1)]);
+        assert!(listed_twice(&mut last, 7, vec![id(2)]).is_empty());
+        // The plain hash of older routers: at its word.
+        assert_eq!(listed_twice(&mut last, 0, vec![id(3)]), [id(3)]);
     }
 
     #[test]

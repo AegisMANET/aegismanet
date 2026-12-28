@@ -81,6 +81,13 @@
 //!   covers them too. Other frames with bytes left over are dropped. Routers from
 //!   before this rule drop such a hello as well.
 //!
+//! - **Summary salt.** The first later field of a hello, 1 byte: the salt its Bloom
+//!   summary was hashed with (`dtn_core::bloom`), another in each hello, or 0 for the
+//!   plain hash of v0.1.0. With it the sender also says that it reads salted summaries.
+//!   A router without it knows the plain hash only, and would take a salted summary for
+//!   an almost empty one, so while such a neighbour is in contact, hellos on its carrier
+//!   use the plain hash.
+//!
 //! The bundle payload is the router's business, not this module's: the router writes
 //! version 3 payloads in CBOR and version 1 and 2 payloads in JSON.
 
@@ -345,6 +352,9 @@ pub struct WireHello {
     pub backbone_p: u8,
     /// Bloom summary bytes.
     pub summary: Vec<u8>,
+    /// Version 3: the salt the summary was hashed with, 0 for the plain hash. `None`
+    /// from a router that reads the plain hash only (v0.1.0).
+    pub salt: Option<u8>,
     /// Channels the sender subscribes to.
     pub channels: Vec<u32>,
     /// Cancels the sender knows of.
@@ -1196,6 +1206,7 @@ impl Frame {
                     w.extend_from_slice(&AREA_TAG);
                     w.extend_from_slice(&a);
                 }
+                w.extend(h.salt);
             }
             Body::Bundle(b) => {
                 let elide_key = enc.elide && b.src() == self.from;
@@ -1416,6 +1427,8 @@ impl Frame {
                 if batches {
                     views.pop();
                 }
+                // Absent from a router that predates it.
+                let salt = r.u8();
                 Body::Hello(WireHello {
                     session,
                     public,
@@ -1428,6 +1441,7 @@ impl Frame {
                     out_of_service: flags & 64 != 0,
                     backbone_p,
                     summary,
+                    salt,
                     channels,
                     tombstones,
                     views,
@@ -1677,6 +1691,7 @@ impl Frame {
                     area: None,
                     batches: false,
                     summary,
+                    salt: None,
                     channels,
                     tombstones,
                 })
@@ -2113,14 +2128,15 @@ mod tests {
                 gateway: true,
                 summary: vec![0xa5; 64],
                 views: vec![[1, 2, 3, 4]],
+                salt: Some(9),
                 ..WireHello::default()
             }),
         };
         let mut later = f.encode();
         later.extend_from_slice(&[1, 2, 3, 4, 5]);
         assert_eq!(Frame::decode(&later), Some(f.clone()));
-        // Cut short, it is still no hello.
-        assert_eq!(Frame::decode(&f.encode()[..f.encode().len() - 1]), None);
+        // Cut short before the salt, it is still no hello.
+        assert_eq!(Frame::decode(&f.encode()[..f.encode().len() - 2]), None);
         // The seal covers the later fields: nobody can add some to another's hello.
         let sealing = Sealing {
             seal: Seal::Sign(&key),
@@ -2795,6 +2811,32 @@ mod tests {
             },
         };
         assert_eq!(Frame::decode(&ack.encode_with(Enc::default())), Some(ack));
+    }
+
+    #[test]
+    fn a_hello_ends_with_the_salt_of_its_summary() {
+        let hello = |salt| Frame {
+            from: [1; 16],
+            to: [9; 16],
+            body: Body::Hello(WireHello {
+                summary: vec![5; 8],
+                salt,
+                ..WireHello::default()
+            }),
+        };
+        // As v0.1.0 sends it, and as it reads the others: it skips what follows.
+        let old = hello(None).encode();
+        assert_eq!(Frame::decode(&old), Some(hello(None)));
+        for salt in [0, 7] {
+            let e = hello(Some(salt)).encode();
+            assert_eq!(e, [&old[..], &[salt]].concat());
+            assert_eq!(Frame::decode(&e), Some(hello(Some(salt))));
+            // A still later field.
+            assert_eq!(
+                Frame::decode(&[&e[..], &[1, 2, 3]].concat()),
+                Some(hello(Some(salt)))
+            );
+        }
     }
 
     #[test]

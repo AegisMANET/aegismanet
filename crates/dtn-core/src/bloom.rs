@@ -2,9 +2,15 @@
 //!
 //! Hellos carry this instead of a list of digests: about 10 bits per bundle rather than
 //! 64, which matters on duty-cycled links. A false positive means the peer is not
-//! offered a bundle it lacks during this contact (from under 1 % to about 9 %, most when
-//! it holds a few bundles in a row from the same sender); it never causes a send the law
-//! forbids. The engine ignores the summary for its own bundles until they are first sent.
+//! offered a bundle it lacks until its next hello (under 2 %); it never causes a send the
+//! law forbids. The engine ignores the summary for its own bundles until they are first
+//! sent.
+//!
+//! Each hello hashes with another *salt*, so a bundle matched falsely in one hello is very
+//! unlikely to be matched in the next as well. Salt 0 is the *plain* hash of v0.1.0, kept
+//! for stations that know no other: it matches falsely up to about 9 % of the time (most
+//! when the peer holds a few bundles in a row from the same sender), and the same bundle
+//! every time.
 
 use heapless::Vec;
 
@@ -17,15 +23,30 @@ const HASHES: u32 = 7;
 /// A Bloom filter over 64-bit bundle digests, sized when built.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Summary {
+    /// 0 for the plain hash.
+    salt: u8,
     bits: Vec<u8, MAX_BYTES>,
 }
 
+/// Spread a digest and salt over 64 bits (the SplitMix64 finaliser). Digests of
+/// consecutive bundles from one sender differ in a few bits only.
+fn mix(d: u64, salt: u8) -> u64 {
+    let mut z = d.wrapping_add(u64::from(salt).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 impl Summary {
-    /// Build a filter sized for `n` items and holding `digests`.
-    pub fn build(n: usize, digests: impl IntoIterator<Item = u64>) -> Self {
+    /// Build a filter sized for `n` items and holding `digests`, hashed with `salt` (0 for
+    /// the plain hash).
+    pub fn build(salt: u8, n: usize, digests: impl IntoIterator<Item = u64>) -> Self {
         let want = (n * BITS_PER_ITEM).max(MIN_BITS).next_power_of_two();
         let bits = want.min(MAX_BYTES * 8);
-        let mut s = Self { bits: Vec::new() };
+        let mut s = Self {
+            salt,
+            bits: Vec::new(),
+        };
         // Cannot fail: bits / 8 <= MAX_BYTES.
         let _ = s.bits.resize(bits / 8, 0);
         for d in digests {
@@ -39,13 +60,13 @@ impl Summary {
     pub fn saturated() -> Self {
         let mut bits = Vec::new();
         let _ = bits.resize(MIN_BITS / 8, 0xff);
-        Self { bits }
+        Self { salt: 0, bits }
     }
 
     fn positions(&self, d: u64) -> impl Iterator<Item = usize> {
         let m = (self.bits.len() * 8) as u64;
-        let h1 = d;
-        let h2 = d.rotate_left(32) | 1;
+        let h1 = if self.salt == 0 { d } else { mix(d, self.salt) };
+        let h2 = h1.rotate_left(32) | 1;
         (0..HASHES)
             .map(move |i| (h1.wrapping_add(u64::from(i).wrapping_mul(h2)) % m.max(1)) as usize)
     }
@@ -74,24 +95,30 @@ impl Summary {
         self.bits.len()
     }
 
+    /// The salt its digests were hashed with; 0 for the plain hash.
+    #[must_use]
+    pub fn salt(&self) -> u8 {
+        self.salt
+    }
+
     /// The filter's bits, as sent on the wire.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bits
     }
 
-    /// A filter received on the wire. `None` unless the length is a power of two of at
+    /// A filter received on the wire, hashed with `salt`. `None` unless the length is a power of two of at
     /// least 8 bytes and at most [`MAX_BYTES`] (the sizes [`Summary::build`] makes), so a
     /// peer cannot make positions wrap oddly.
     #[must_use]
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    pub fn from_bytes(salt: u8, bytes: &[u8]) -> Option<Self> {
         let n = bytes.len();
         if !(MIN_BITS / 8..=MAX_BYTES).contains(&n) || !n.is_power_of_two() {
             return None;
         }
         let mut bits = Vec::new();
         bits.extend_from_slice(bytes).ok()?;
-        Some(Self { bits })
+        Some(Self { salt, bits })
     }
 }
 
@@ -101,14 +128,58 @@ mod tests {
 
     fn mix(i: u64) -> u64 {
         // Spread small integers like real digests.
-        let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z ^ (z >> 31)
+        super::mix(i, 1)
+    }
+
+    /// Digests of `n` bundles in a row from sender `src`, from sequence number `first`.
+    fn in_a_row(src: u8, first: u32, n: u32) -> impl Iterator<Item = u64> {
+        (first..first + n).map(move |seq| {
+            crate::bundle::BundleId {
+                src: am_types::NodeId([src; 16]),
+                seq,
+            }
+            .digest()
+        })
+    }
+
+    #[test]
+    fn few_false_matches_for_bundles_in_a_row_from_one_sender() {
+        for held in 1..=24 {
+            let (mut wrong, mut tried) = (0, 0);
+            for src in 0..=255 {
+                let salt = src.max(1);
+                let s = Summary::build(salt, held as usize, in_a_row(src, 1, held));
+                assert!(in_a_row(src, 1, held).all(|d| s.contains(d)));
+                for d in in_a_row(src, held + 1, 40) {
+                    tried += 1;
+                    wrong += usize::from(s.contains(d));
+                }
+            }
+            assert!(wrong * 1000 < tried * 25, "held {held}: {wrong} of {tried}");
+        }
+    }
+
+    #[test]
+    fn a_false_match_does_not_last_into_the_next_hello() {
+        let (mut plain, mut once, mut twice) = (0, 0, 0);
+        for src in 0..=255 {
+            let next = |salt| {
+                let s = Summary::build(salt, 6, in_a_row(src, 1, 6));
+                in_a_row(src, 7, 40).map(move |d| s.contains(d))
+            };
+            plain += next(0).filter(|m| *m).count();
+            once += next(1).filter(|m| *m).count();
+            twice += next(1).zip(next(2)).filter(|(a, b)| *a && *b).count();
+        }
+        // Of 10240 tries. The plain hash repeats all of its false matches.
+        assert!(plain > 400, "{plain}");
+        assert!(once < 250, "{once}");
+        assert!(twice < 15, "{twice}");
     }
 
     #[test]
     fn no_false_negatives_and_low_false_positives() {
-        let s = Summary::build(256, (0..256).map(mix));
+        let s = Summary::build(1, 256, (0..256).map(mix));
         assert!((0..256).map(mix).all(|d| s.contains(d)));
         let fp = (1000..21000).map(mix).filter(|d| s.contains(*d)).count();
         assert!(fp < 400, "false-positive rate too high: {fp}/20000");
@@ -117,17 +188,17 @@ mod tests {
 
     #[test]
     fn bytes_round_trip() {
-        let s = Summary::build(40, (0..40).map(mix));
-        let t = Summary::from_bytes(s.as_bytes()).unwrap();
+        let s = Summary::build(7, 40, (0..40).map(mix));
+        let t = Summary::from_bytes(7, s.as_bytes()).unwrap();
         assert_eq!(s, t);
-        assert!(Summary::from_bytes(&[0; 7]).is_none());
-        assert!(Summary::from_bytes(&[0; 24]).is_none());
-        assert!(Summary::from_bytes(&[0; 1024]).is_none());
+        assert!(Summary::from_bytes(0, &[0; 7]).is_none());
+        assert!(Summary::from_bytes(0, &[0; 24]).is_none());
+        assert!(Summary::from_bytes(0, &[0; 1024]).is_none());
     }
 
     #[test]
     fn empty_summary_is_small() {
-        let s = Summary::build(0, core::iter::empty());
+        let s = Summary::build(1, 0, core::iter::empty());
         assert_eq!(s.wire_len(), 8);
         assert!(!s.contains(5));
     }

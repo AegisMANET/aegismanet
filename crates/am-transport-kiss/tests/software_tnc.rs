@@ -131,14 +131,16 @@ impl Rig {
         panic!("not {what}: {:?}", self.node.drivers());
     }
 
-    async fn printed(&self, text: &str) {
+    async fn printed(&self, text: &str, times: usize) {
         for _ in 0..500 {
-            if self.node.program_output().iter().any(|l| l.line == text) {
+            let out = self.node.program_output();
+            if out.iter().filter(|l| l.line == text).count() >= times {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("never said {text}: {:?}", self.node.program_output());
+        let out = self.node.program_output();
+        panic!("did not say {text} {times} times: {out:?}");
     }
 
     fn stops(&self) -> usize {
@@ -172,7 +174,8 @@ async fn direwolf_is_set_up_started_restarted_and_stopped() {
     let text = read(&r.settings());
     assert!(text.contains("One") && text.contains("PTT /dev/ttyUSB0 RTS\n"));
     assert!(text.contains("KISSPORT 0\n"));
-    r.printed(&format!("args -c {conf}")).await;
+    let started = format!("args -c {conf}");
+    r.printed(&started, 1).await;
 
     // A frame goes out through the pseudo terminal. The stand-in's colours are removed.
     let sub: am_host::Submission = serde_json::from_str(
@@ -199,7 +202,8 @@ async fn direwolf_is_set_up_started_restarted_and_stopped() {
     // stay, and the program is stopped properly and started again.
     std::fs::write(r.settings(), text + "FIX_BITS 1\n").unwrap();
     r.sound("Two");
-    r.until("restarting", |s| !running(s)).await;
+    // The restart can take less than the time between two looks at the status.
+    r.printed(&started, 2).await;
     r.until("running again", running).await;
     assert_eq!(r.stops(), 1);
     let text = read(&r.settings());
