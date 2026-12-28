@@ -14,18 +14,35 @@
 
 use heapless::Vec;
 
+use crate::list::List;
+
+/// Largest filter in bytes that a node sends on a slow link, and that a node without
+/// `std` can read.
+pub const SLOW_BYTES: usize = 512;
+/// Largest filter in bytes: enough for a computer's store of 8192 bundles.
+#[cfg(feature = "std")]
+pub const MAX_BYTES: usize = 16 * 1024;
 /// Largest filter in bytes.
-pub const MAX_BYTES: usize = 512;
+#[cfg(not(feature = "std"))]
+pub const MAX_BYTES: usize = SLOW_BYTES;
 const MIN_BITS: usize = 64;
 const BITS_PER_ITEM: usize = 10;
 const HASHES: u32 = 7;
+/// A filter with fewer bits than this for each item matches falsely too often (over 6 %).
+const LEAST_BITS_PER_ITEM: usize = 6;
+
+/// Most items worth listing in a filter of at most `max` bytes.
+#[must_use]
+pub const fn room(max: usize) -> usize {
+    max * 8 / LEAST_BITS_PER_ITEM
+}
 
 /// A Bloom filter over 64-bit bundle digests, sized when built.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Summary {
     /// 0 for the plain hash.
     salt: u8,
-    bits: Vec<u8, MAX_BYTES>,
+    bits: List<u8, MAX_BYTES>,
 }
 
 /// Spread a digest and salt over 64 bits (the SplitMix64 finaliser). Digests of
@@ -41,11 +58,21 @@ impl Summary {
     /// Build a filter sized for `n` items and holding `digests`, hashed with `salt` (0 for
     /// the plain hash).
     pub fn build(salt: u8, n: usize, digests: impl IntoIterator<Item = u64>) -> Self {
+        Self::build_within(MAX_BYTES, salt, n, digests)
+    }
+
+    /// [`Summary::build`], in at most `max` bytes (a power of two).
+    pub fn build_within(
+        max: usize,
+        salt: u8,
+        n: usize,
+        digests: impl IntoIterator<Item = u64>,
+    ) -> Self {
         let want = (n * BITS_PER_ITEM).max(MIN_BITS).next_power_of_two();
-        let bits = want.min(MAX_BYTES * 8);
+        let bits = want.min(max.min(MAX_BYTES) * 8);
         let mut s = Self {
             salt,
-            bits: Vec::new(),
+            bits: List::new(),
         };
         // Cannot fail: bits / 8 <= MAX_BYTES.
         let _ = s.bits.resize(bits / 8, 0);
@@ -58,7 +85,7 @@ impl Summary {
     /// A filter that matches everything: what a node lying about its holdings sends.
     #[must_use]
     pub fn saturated() -> Self {
-        let mut bits = Vec::new();
+        let mut bits = List::new();
         let _ = bits.resize(MIN_BITS / 8, 0xff);
         Self { salt: 0, bits }
     }
@@ -116,7 +143,7 @@ impl Summary {
         if !(MIN_BITS / 8..=MAX_BYTES).contains(&n) || !n.is_power_of_two() {
             return None;
         }
-        let mut bits = Vec::new();
+        let mut bits = List::new();
         bits.extend_from_slice(bytes).ok()?;
         Some(Self { salt, bits })
     }
@@ -193,7 +220,21 @@ mod tests {
         assert_eq!(s, t);
         assert!(Summary::from_bytes(0, &[0; 7]).is_none());
         assert!(Summary::from_bytes(0, &[0; 24]).is_none());
-        assert!(Summary::from_bytes(0, &[0; 1024]).is_none());
+        assert!(Summary::from_bytes(0, &[0; 2 * MAX_BYTES]).is_none());
+    }
+
+    #[test]
+    fn a_full_store_fits_the_largest_filter_and_a_slow_link_gets_a_small_one() {
+        let false_matches =
+            |s: &Summary, held: u64| (0..10_000).filter(|i| s.contains(mix(held + i))).count();
+        let s = Summary::build(1, 8192, (0..8192).map(mix));
+        assert_eq!(s.wire_len(), MAX_BYTES);
+        #[cfg(feature = "std")]
+        assert!(false_matches(&s, 8192) < 100);
+        let n = room(SLOW_BYTES) as u64;
+        let s = Summary::build_within(SLOW_BYTES, 1, n as usize, (0..n).map(mix));
+        assert_eq!(s.wire_len(), SLOW_BYTES);
+        assert!(false_matches(&s, n) < 800);
     }
 
     #[test]

@@ -284,8 +284,9 @@ use crate::wire::{
 };
 use crate::{PolicyKind, RouterConfig};
 
-/// Most bundles the engine can hold.
-pub const STORE: usize = 1024;
+/// Most bundles the engine can hold: about 5 MB on disk with short messages, 40 MB if
+/// every one is of the largest size.
+pub const STORE: usize = 8192;
 /// Most open contacts.
 pub const PEERS: usize = 64;
 /// The channel every router joins: neighbourhood destinations, bounded by hop limit.
@@ -1645,6 +1646,24 @@ impl Router {
             if let Some(path) = self.bundle_path(id) {
                 let _ = std::fs::remove_file(path);
             }
+        }
+    }
+
+    /// Let go of the bundles that the engine does not hold any more.
+    fn drop_gone(&mut self) {
+        // Every bundle the engine holds is held here too.
+        if self.held.len() == self.engine.store().len() {
+            return;
+        }
+        let live: HashSet<BundleId> = self.engine.store().iter().map(|m| m.id).collect();
+        let gone: Vec<_> = self
+            .held
+            .keys()
+            .filter(|id| !live.contains(id))
+            .copied()
+            .collect();
+        for id in gone {
+            self.unhold(&id);
         }
     }
 
@@ -3425,15 +3444,7 @@ impl Router {
             self.hand_receipts(peer, link, out);
         }
         // Tombstones may have removed held bundles.
-        let gone: Vec<_> = self
-            .held
-            .keys()
-            .filter(|id| !self.engine.store().contains(id))
-            .copied()
-            .collect();
-        for id in gone {
-            self.unhold(&id);
-        }
+        self.drop_gone();
     }
 
     fn on_bundle(
@@ -4500,15 +4511,7 @@ impl Router {
             self.map_sent.retain(|(_, k), (_, t)| {
                 map.contains_key(k) && now.saturating_sub(*t) < 2 * GATEWAY_MAP_RESEND_MS
             });
-            let gone: Vec<_> = self
-                .held
-                .keys()
-                .filter(|id| !self.engine.store().contains(id))
-                .copied()
-                .collect();
-            for id in gone {
-                self.unhold(&id);
-            }
+            self.drop_gone();
             let live: HashSet<BundleId> = self.engine.tombstones().iter().map(|t| t.id).collect();
             self.tomb_sigs.retain(|id, _| live.contains(id));
             self.by_mid.retain(|_, (_, exp)| *exp > now);

@@ -46,9 +46,11 @@ flowchart TB
 3. Each offers the other what it lacks, most urgent first.
 4. The receiver acknowledges every message, hop by hop.
 5. A message ends at its destination, when its lifetime runs out, or when its sender
-   cancels it.
+   cancels it. The destination answers with a receipt, which spreads to the nodes that
+   still carry copies, so that they drop them, and back to the sender.
 
-Messages that a node carries are kept on disk, so they survive a restart.
+A node on a computer carries up to 8192 messages. They are kept on disk, so they survive
+a restart: a few megabytes, and at most about 40 MB.
 
 By default, every node that lacks a message for a single node gets a copy ("epidemic"
 routing). Large meshes can limit the number of copies ("spray-and-wait").

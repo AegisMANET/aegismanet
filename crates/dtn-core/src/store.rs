@@ -13,6 +13,7 @@ use am_types::{NodeId, Priority, Timestamp};
 use heapless::Vec;
 
 use crate::bundle::{BundleId, BundleMeta};
+use crate::list::List;
 
 /// Result of offering a bundle to the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,10 +40,10 @@ fn evict_key(m: &BundleMeta, now: Timestamp) -> (bool, u8, core::cmp::Reverse<Ti
 /// Fixed-capacity store of `N` bundles.
 #[derive(Debug, Clone)]
 pub struct Store<const N: usize> {
-    items: Vec<BundleMeta, N>,
-    digests: Vec<u64, N>,
+    items: List<BundleMeta, N>,
+    digests: List<u64, N>,
     /// The radio neighbour each bundle came from (`None` = originated here).
-    via: Vec<Option<NodeId>, N>,
+    via: List<Option<NodeId>, N>,
     limit: usize,
     fair: bool,
 }
@@ -50,9 +51,9 @@ pub struct Store<const N: usize> {
 impl<const N: usize> Default for Store<N> {
     fn default() -> Self {
         Self {
-            items: Vec::new(),
-            digests: Vec::new(),
-            via: Vec::new(),
+            items: List::new(),
+            digests: List::new(),
+            via: List::new(),
             limit: N,
             fair: true,
         }
@@ -110,7 +111,13 @@ impl<const N: usize> Store<N> {
         let tier = worst.tier;
         // The heaviest neighbour in this tier, counting the newcomer.
         let mut heaviest = (0usize, None);
+        // Each neighbour is counted once, unless there are very many.
+        let mut counted: Vec<Option<NodeId>, 64> = Vec::new();
         for v in self.via.iter() {
+            if counted.contains(v) {
+                continue;
+            }
+            let _ = counted.push(*v);
             let n = self.share(tier, *v) + usize::from(newcomer.tier == tier && *v == via);
             if n > heaviest.0 {
                 heaviest = (n, *v);
@@ -245,6 +252,33 @@ impl<const N: usize> Store<N> {
         }
     }
 
+    /// With more than `n` bundles held, the tier and expiry that at most `n` of them come
+    /// up to, taken in the order of tier, then earliest expiry; `None` if all do.
+    #[must_use]
+    pub fn last_offered(&self, n: usize) -> Option<(u8, Timestamp)> {
+        if self.items.len() <= n {
+            return None;
+        }
+        let up_to = |k: (u8, Timestamp)| {
+            self.items
+                .iter()
+                .filter(|m| (m.tier as u8, m.expires()) <= k)
+                .count()
+        };
+        // The last tier that does not fit whole; those before it do.
+        let tier = (0..=u8::MAX).find(|t| up_to((*t, Timestamp(u64::MAX))) > n)?;
+        let (mut fits, mut over) = (0, u64::MAX);
+        while over - fits > 1 {
+            let mid = fits + (over - fits) / 2;
+            if up_to((tier, Timestamp(mid))) > n {
+                over = mid;
+            } else {
+                fits = mid;
+            }
+        }
+        Some((tier, Timestamp(fits)))
+    }
+
     /// Number of held bundles at the given tier.
     #[must_use]
     pub fn count_tier(&self, tier: Priority) -> usize {
@@ -255,6 +289,34 @@ impl<const N: usize> Store<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_offered_cuts_by_tier_then_expiry() {
+        let mut s: Store<16> = Store::default();
+        for i in 0..6 {
+            let tier = if i < 2 {
+                Priority::Sos
+            } else {
+                Priority::Civilian
+            };
+            let mut m = b(i, tier, u64::from(i) * 1000);
+            m.lifetime_ms = 60_000;
+            s.insert(m, Timestamp(0));
+        }
+        let listed = |s: &Store<16>, n| {
+            let last = s.last_offered(n);
+            s.iter()
+                .filter(|m| last.is_none_or(|l| (m.tier as u8, m.expires()) <= l))
+                .count()
+        };
+        assert_eq!(s.last_offered(6), None);
+        for n in 0..=6 {
+            assert_eq!(listed(&s, n), n);
+        }
+        let last = s.last_offered(3).unwrap();
+        assert_eq!(last.0, Priority::Civilian as u8);
+        assert!(last.1 >= Timestamp(62_000) && last.1 < Timestamp(63_000));
+    }
     use crate::bundle::Destination;
     use am_types::{MessageClass, NodeId, Protection};
 
