@@ -21,9 +21,10 @@ use am_types::{
 };
 use heapless::Vec;
 
-use crate::bloom::Summary;
+use crate::bloom::{self, Summary};
 use crate::bundle::{Auth, BundleId, BundleMeta, Destination, UNLIMITED_COPIES};
 use crate::law::{admit, envelope_in, Admission, Envelope, LegalMatrix, LinkProfile, RegProfile};
+use crate::list::List;
 use crate::mode::{Declaration, ModeConfig, ModeSource, ModeState};
 use crate::police::{Police, PoliceStats, Policing};
 use crate::policy::{Ctx, Forward, ForwardingPolicy};
@@ -272,6 +273,9 @@ impl Peer {
 /// Receipts due to one neighbour at once (see [`Engine::receipts_due`]).
 pub const RECEIPTS: usize = 32;
 
+/// Bundles delivered here that a summary lists when it has no room for all.
+const DELIVERED_LISTED: usize = 64;
+
 /// Receipts remembered per link as handed over.
 const TOLD: usize = 64;
 
@@ -289,20 +293,28 @@ struct Settled {
 /// Fixed-size ring of delivered-bundle digests.
 #[derive(Debug, Clone)]
 struct Ring<const N: usize> {
-    buf: Vec<u64, N>,
+    buf: List<u64, N>,
     next: usize,
 }
 
 impl<const N: usize> Ring<N> {
     const fn new() -> Self {
         Self {
-            buf: Vec::new(),
+            buf: List::new(),
             next: 0,
         }
     }
 
     fn contains(&self, d: u64) -> bool {
         self.buf.contains(&d)
+    }
+
+    /// The `k` pushed last.
+    fn latest(&self, k: usize) -> impl Iterator<Item = u64> + '_ {
+        let n = self.buf.len();
+        // While it fills, `next` stays 0 and the last one is at the end.
+        let end = self.next + n;
+        (0..k.min(n)).map(move |i| self.buf[(end - 1 - i) % n])
     }
 
     fn push(&mut self, d: u64) {
@@ -326,7 +338,7 @@ pub struct Engine<P, const N: usize, const PEERS: usize> {
     peers: Vec<Peer, PEERS>,
     delivered: Ring<N>,
     /// Bundles known to have reached their destination, oldest first.
-    settled: Vec<Settled, N>,
+    settled: List<Settled, N>,
     settled_ever: u32,
     next_seq: u32,
     police: Police<64>,
@@ -356,7 +368,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             store: Store::default(),
             peers: Vec::new(),
             delivered: Ring::new(),
-            settled: Vec::new(),
+            settled: List::new(),
             settled_ever: 0,
             next_seq: 0,
             police: Police::default(),
@@ -705,6 +717,43 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         Some(self.make_hello(true, carrier, now))
     }
 
+    /// What this node holds or has had, for a hello over `carrier`.
+    ///
+    /// A slow link gets at most [`bloom::SLOW_BYTES`]. A store too large for that is
+    /// listed in the order in which a neighbour would offer the same bundles (tier, then
+    /// earliest expiry), as far as there is room: the others cost a repeat at worst, and
+    /// only once the neighbour has nothing better to send.
+    fn summary(&self, salt: u8, carrier: CarrierClass) -> Summary {
+        let slow = self
+            .peers
+            .iter()
+            .any(|p| p.link.carrier == carrier && p.link.is_slow());
+        let max = if slow {
+            bloom::SLOW_BYTES
+        } else {
+            bloom::MAX_BYTES
+        };
+        let room = bloom::room(max) - self.tombstones.len();
+        let all = self.store.len() + self.delivered.buf.len();
+        let recent = if all <= room {
+            self.delivered.buf.len()
+        } else {
+            self.delivered.buf.len().min(DELIVERED_LISTED)
+        };
+        let last = self.store.last_offered(room - recent);
+        Summary::build_within(
+            max,
+            salt,
+            all.min(room) + self.tombstones.len(),
+            self.store
+                .iter_with_digest()
+                .filter(|(m, _)| last.is_none_or(|l| (m.tier as u8, m.expires()) <= l))
+                .map(|(_, d)| d)
+                .chain(self.delivered.latest(recent))
+                .chain(self.tombstones.iter().map(|t| t.id.digest())),
+        )
+    }
+
     fn make_hello(
         &mut self,
         refresh: bool,
@@ -729,15 +778,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         Hello {
             node: self.me,
             reg: self.reg,
-            knows: Summary::build(
-                salt,
-                self.store.len() + self.delivered.buf.len() + self.tombstones.len(),
-                self.store
-                    .iter_with_digest()
-                    .map(|(_, d)| d)
-                    .chain(self.delivered.buf.iter().copied())
-                    .chain(self.tombstones.iter().map(|t| t.id.digest())),
-            ),
+            knows: self.summary(salt, carrier),
             reads_salted: true,
             gossip: self.policy.gossip(now),
             refresh,
@@ -1581,6 +1622,60 @@ mod tests {
         // Forgotten once the bundle would have expired.
         b.tick(m.expires(), |_| {});
         assert_eq!(b.settled().count(), 0);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_large_store_is_listed_whole_on_a_fast_link_and_most_urgent_first_on_a_slow_one() {
+        type E = Engine<Epidemic, 8192, 4>;
+        const HELD: u32 = 6000;
+        let t = Timestamp(0);
+        let meta = |seq: u32| BundleMeta {
+            id: BundleId { src: n(9), seq },
+            dst: Destination::Node(n(8)),
+            class: MessageClass::Chat,
+            tier: Priority::Civilian,
+            protection: Protection::EndToEnd,
+            created: t,
+            // The later ones expire first.
+            lifetime_ms: 10_000_000 - u64::from(seq) * 1000,
+            size: 100,
+            copies: UNLIMITED_COPIES,
+            hops: 0,
+            hop_limit: 0,
+            auth: Auth::Signed,
+            region: None,
+            backboned: false,
+            label: Default::default(),
+        };
+        let engine = |i| {
+            let mut e = E::new(n(i), RegProfile::default(), Epidemic);
+            for seq in 0..HELD {
+                e.inject(meta(seq), t).unwrap();
+            }
+            e
+        };
+        let wired = LinkProfile {
+            carrier: CarrierClass::Wired,
+            bitrate_bps: 100_000_000,
+            duty_cycle_permille: 1000,
+            air: crate::profile::AirCost::NONE,
+        };
+        let (mut a, mut b) = (engine(1), engine(2));
+        // Both hold the same: over a fast link neither offers anything.
+        connect(&mut a, &mut b, wired);
+        assert_eq!(a.next_for(n(2), wired.carrier, t), None);
+        a.contact_down(n(2), wired.carrier, t);
+        b.contact_down(n(1), wired.carrier, t);
+        // Over radio the hello stays small. The neighbour hears of what it would send
+        // first, so a bundle that is new to it goes before any repeat.
+        b.inject(meta(HELD + 1), t).unwrap();
+        let h = a.contact_up(n(2), LF, t).unwrap();
+        assert_eq!(h.knows.wire_len(), bloom::SLOW_BYTES);
+        b.contact_up(n(1), LF, t).unwrap();
+        b.on_hello(&h, LF.carrier, t).unwrap();
+        let o = b.next_for(n(1), LF.carrier, t).unwrap();
+        assert_eq!(o.meta.id.seq, HELD + 1);
     }
 
     #[test]

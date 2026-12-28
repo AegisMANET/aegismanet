@@ -133,6 +133,25 @@ pub struct LinkProfile {
     pub air: crate::profile::AirCost,
 }
 
+impl LinkProfile {
+    /// Bit rate from which a link is not slow.
+    pub const FAST_BPS: u32 = 250_000;
+
+    /// Airtime matters on this link: under [`LinkProfile::FAST_BPS`], or a long-range
+    /// radio link that does not say how fast it is.
+    #[must_use]
+    pub const fn is_slow(&self) -> bool {
+        if self.bitrate_bps == 0 {
+            matches!(
+                self.carrier,
+                CarrierClass::LicenceFree | CarrierClass::Amateur | CarrierClass::Telephony
+            )
+        } else {
+            self.bitrate_bps < Self::FAST_BPS
+        }
+    }
+}
+
 /// The legal envelope: link capabilities ∩ regulatory region ∩ licence profile ∩ mesh mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
