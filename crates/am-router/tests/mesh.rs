@@ -155,6 +155,45 @@ async fn relay_carries_to_a_node_out_of_range() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_receipt_crosses_the_relay_and_every_copy_is_dropped() {
+    let (m1, m2) = (unique("receipt1"), unique("receipt2"));
+    let a = node(&[&m1], "").await;
+    let b = node(&[&m1, &m2], "").await;
+    let c = node(&[&m2], "").await;
+    until("contacts", || {
+        (open_contacts(&a) == 1 && open_contacts(&b) == 2 && open_contacts(&c) == 1).then_some(())
+    })
+    .await;
+    // `a` has never heard of `c`: the message carries no check and `c` signs its
+    // receipt, which brings `a` the key of `c` too. The answer, and what `a` writes
+    // next, go with a check.
+    for (from, to, text) in [(&a, &c, "hello"), (&c, &a, "hello back"), (&a, &c, "again")] {
+        let rec = from
+            .submit(&Principal::user("alice"), to_node(to, text), None)
+            .unwrap();
+        until("delivery", || {
+            inbox(to).into_iter().find(|m| m.message.body == text)
+        })
+        .await;
+        until("the sender knows it arrived", || {
+            (from.message(&rec.id)?.state == Lifecycle::Delivered).then_some(())
+        })
+        .await;
+        until("no copy left", || {
+            (held(&a) + held(&b) + held(&c) == 0).then_some(())
+        })
+        .await;
+    }
+    for n in [&a, &b, &c] {
+        assert_eq!(status(n)["receipts"], 3);
+        assert_eq!(status(n)["counters"]["receipts_refused"], 0);
+    }
+    for n in [&a, &b, &c] {
+        n.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn store_carry_forward_after_the_sender_leaves() {
     let m = unique("scf");
     let a = node(&[&m], "").await;
@@ -979,7 +1018,7 @@ async fn replayed_and_forged_contact_frames_are_ignored() {
             seq,
             status: AckStatus::Accepted,
             have: None,
-            sig: None,
+            receipts: Vec::new(),
         },
     };
     let mallory = am_crypto::NodeKey::from_seed(&[99; 32]);

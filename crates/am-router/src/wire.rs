@@ -16,6 +16,7 @@
 //! | `Name` | public key (32), name length (1), name (UTF-8), Ed25519 signature (64): the sender's display name |
 //! | `Beacon` | a gateway's signed backbone beacon (`am_catalog::beacon`), opaque |
 //! | `Gateway` | one gateway's signed catalog record (`am_catalog::Record`), opaque: for the gateway map, on local links only |
+//! | `Receipts` | count (1), then delivery receipts (see below) |
 //! | `Qsy` | slot (1), flags (1, bit 0: accepted, bit 1: table follows), slot table hash (4, if flagged): move to a working slot with the recipient, or (slot 0) back to the calling channel |
 //!
 //! This is the router's own framing until `am-wire` defines the mesh-wide bundle
@@ -62,10 +63,13 @@
 //!   bundle (from an older router's store) is carried whole behind flag
 //!   [`BF_LEGACY`], because its signature is over its old bytes.
 //! - **Ack.** Bundle id, then status in the low bits of a byte whose high bits say
-//!   whether a bitmap of the pieces received (issue 65) or a signature follows. The
-//!   router sends the bitmap with [`AckStatus::Pieces`]; the signature is reserved
-//!   for receipts that must be checked beyond the contact (acks themselves are
-//!   sealed, below).
+//!   whether a bitmap of the pieces received (issue 65) or delivery receipts follow. The
+//!   router sends the bitmap with [`AckStatus::Pieces`].
+//! - **Delivery receipts.** Where an ack speaks for one hop, a [`WireReceipt`] proves to
+//!   anyone who holds the bundle that its destination has it. Kind byte 0: a 16-byte
+//!   secret whose check is in the bundle's payload. Kind byte 1, when the bundle carries
+//!   no check: the bundle's id and the destination's key and signature. They follow an
+//!   ack (count, then each) or go in a `Receipts` frame. Neither needs a seal.
 //! - **Seal.** A frame may be sealed by its sender (issue 67): kind bit [`SEALED`],
 //!   then a counter and a MAC tag or a signature before the body. See [`Sealing`].
 //!   The router seals hellos, acks and slot moves.
@@ -127,6 +131,9 @@ const K_BEACON: u8 = 7;
 const K_GATEWAY: u8 = 8;
 const K_QSY: u8 = 9;
 const K_BATCH: u8 = 10;
+const K_RECEIPTS: u8 = 11;
+/// Most delivery receipts in one frame.
+pub const RECEIPTS_MAX: usize = dtn_core::RECEIPTS;
 /// Most bundles read from one batch.
 pub const BATCH_MAX: usize = 16;
 /// Longest gateway record carried, in bytes (a record with a full credential chain is
@@ -157,12 +164,13 @@ pub const BF_LEGACY: u8 = 0x80;
 
 /// Version 3 ack flag: a bitmap of the pieces received follows (length, bytes).
 const AF_HAVE: u8 = 0x40;
-/// Version 3 ack flag: a 64-byte signature follows.
-const AF_SIG: u8 = 0x80;
+/// Version 3 ack flag: delivery receipts follow (count, then each).
+const AF_RECEIPTS: u8 = 0x80;
 const AF_STATUS: u8 = 0x0f;
 /// Longest piece bitmap in an ack: one bit per piece.
 pub const HAVE_MAX_BYTES: usize = (MAX_PIECES as usize).div_ceil(8);
 
+const RECEIPT_CONTEXT: &[u8] = b"aegismanet receipt v1";
 const TOMB_CONTEXT: &[u8] = b"aegismanet cancel v1";
 const SEAL_CONTEXT: &[u8] = b"aegismanet seal v1";
 const NAME_CONTEXT: &[u8] = b"aegismanet name v1";
@@ -214,10 +222,13 @@ pub enum Body {
         /// lowest index in the lowest bit of the first byte (for selective repeat).
         /// With [`AckStatus::Batch`]: one status code per bundle.
         have: Option<Vec<u8>>,
-        /// Version 3: the receiver's signature over the receipt (for authenticated
-        /// acks).
-        sig: Option<[u8; SIGNATURE_LEN]>,
+        /// Version 3: proof that bundles named here have reached their destination
+        /// (at most [`RECEIPTS_MAX`]).
+        receipts: Vec<WireReceipt>,
     },
+    /// Version 3 only: delivery receipts for bundles that the recipient still carries
+    /// (at most [`RECEIPTS_MAX`]).
+    Receipts(Vec<WireReceipt>),
     /// Version 3 only, made by the decoder, never sent: a bundle whose originator is
     /// the sender left its key out, and the receiver does not hold that key. The
     /// receiver answers [`AckStatus::UnknownKey`].
@@ -479,6 +490,108 @@ impl WireTombstone {
     pub fn src(&self) -> [u8; 16] {
         am_crypto::node_id_of(&self.public)
     }
+}
+
+/// Proof that a bundle reached the node it was for. Anyone who holds the bundle can
+/// check it, and no node in between can make it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireReceipt {
+    /// The secret whose check ([`am_crypto::receipt_check`]) is in the bundle's payload.
+    /// It names the bundle by itself.
+    Secret([u8; am_crypto::RECEIPT_LEN]),
+    /// The destination's signature, for a bundle without a check: its originator did not
+    /// hold the destination's key yet.
+    Signed {
+        /// The bundle's originator.
+        src: [u8; 16],
+        /// The bundle's sequence number.
+        seq: u32,
+        /// The destination's public key.
+        public: [u8; PUBLIC_LEN],
+        /// Its signature.
+        sig: [u8; SIGNATURE_LEN],
+    },
+}
+
+impl WireReceipt {
+    /// Bytes the destination signs.
+    #[must_use]
+    pub fn signed_bytes(src: &[u8; 16], seq: u32) -> Vec<u8> {
+        let mut w = RECEIPT_CONTEXT.to_vec();
+        w.extend_from_slice(src);
+        w.extend_from_slice(&seq.to_be_bytes());
+        w
+    }
+
+    /// The receipt of the destination, whose key is `key`, for bundle `seq` of `src`.
+    #[must_use]
+    pub fn sign(key: &am_crypto::NodeKey, src: [u8; 16], seq: u32) -> Self {
+        Self::Signed {
+            src,
+            seq,
+            public: key.public(),
+            sig: key.sign(&Self::signed_bytes(&src, seq)),
+        }
+    }
+
+    /// Bytes on the wire (at most, for a signed one).
+    #[must_use]
+    pub const fn wire_len(&self) -> usize {
+        match self {
+            Self::Secret(_) => 1 + am_crypto::RECEIPT_LEN,
+            Self::Signed { .. } => 1 + 16 + 5 + PUBLIC_LEN + SIGNATURE_LEN,
+        }
+    }
+
+    fn put(&self, w: &mut Vec<u8>) {
+        match self {
+            Self::Secret(s) => {
+                w.push(0);
+                w.extend_from_slice(s);
+            }
+            Self::Signed {
+                src,
+                seq,
+                public,
+                sig,
+            } => {
+                w.push(1);
+                w.extend_from_slice(src);
+                put_var(w, u64::from(*seq));
+                w.extend_from_slice(public);
+                w.extend_from_slice(sig);
+            }
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
+        Some(match r.u8()? {
+            0 => Self::Secret(r.arr()?),
+            1 => Self::Signed {
+                src: r.arr()?,
+                seq: u32::try_from(r.var()?).ok()?,
+                public: r.arr()?,
+                sig: r.arr()?,
+            },
+            _ => return None,
+        })
+    }
+}
+
+fn put_receipts(w: &mut Vec<u8>, receipts: &[WireReceipt]) {
+    let n = receipts.len().min(RECEIPTS_MAX);
+    w.push(u8::try_from(n).unwrap_or(0));
+    for x in &receipts[..n] {
+        x.put(w);
+    }
+}
+
+fn read_receipts(r: &mut Reader<'_>) -> Option<Vec<WireReceipt>> {
+    let n = usize::from(r.u8()?);
+    if n == 0 || n > RECEIPTS_MAX {
+        return None;
+    }
+    (0..n).map(|_| WireReceipt::read(r)).collect()
 }
 
 /// Where a bundle goes.
@@ -1144,6 +1257,7 @@ impl Frame {
             Body::Beacon(_) => K_BEACON,
             Body::Gateway(_) => K_GATEWAY,
             Body::Qsy { .. } => K_QSY,
+            Body::Receipts(_) => K_RECEIPTS,
             // Never sent; kind 0 is refused by every reader.
             Body::NeedKey { .. } => 0,
         };
@@ -1230,7 +1344,7 @@ impl Frame {
                 seq,
                 status,
                 have,
-                sig,
+                receipts,
             } => {
                 w.extend_from_slice(src);
                 put_var(&mut w, u64::from(*seq));
@@ -1239,16 +1353,16 @@ impl Frame {
                 if have.is_some() {
                     b |= AF_HAVE;
                 }
-                if sig.is_some() {
-                    b |= AF_SIG;
+                if !receipts.is_empty() {
+                    b |= AF_RECEIPTS;
                 }
                 w.push(b);
                 if let Some(h) = have {
                     w.push(u8::try_from(h.len()).unwrap_or(0));
                     w.extend_from_slice(h);
                 }
-                if let Some(s) = sig {
-                    w.extend_from_slice(s);
+                if !receipts.is_empty() {
+                    put_receipts(&mut w, receipts);
                 }
             }
             Body::Frag {
@@ -1281,6 +1395,7 @@ impl Frame {
                     w.extend_from_slice(&t.to_be_bytes());
                 }
             }
+            Body::Receipts(rs) => put_receipts(&mut w, rs),
             Body::NeedKey { .. } => {}
         }
         if let Some(s) = sealing {
@@ -1483,7 +1598,7 @@ impl Frame {
                 let src = r.arr()?;
                 let seq = u32::try_from(r.var()?).ok()?;
                 let b = r.u8()?;
-                if b & !(AF_STATUS | AF_HAVE | AF_SIG) != 0 {
+                if b & !(AF_STATUS | AF_HAVE | AF_RECEIPTS) != 0 {
                     return None;
                 }
                 let status = AckStatus::from_code(b & AF_STATUS)?;
@@ -1496,19 +1611,20 @@ impl Frame {
                 } else {
                     None
                 };
-                let sig = if b & AF_SIG != 0 {
-                    Some(r.arr()?)
+                let receipts = if b & AF_RECEIPTS != 0 {
+                    read_receipts(&mut r)?
                 } else {
-                    None
+                    Vec::new()
                 };
                 Body::Ack {
                     src,
                     seq,
                     status,
                     have,
-                    sig,
+                    receipts,
                 }
             }
+            K_RECEIPTS => Body::Receipts(read_receipts(&mut r)?),
             K_FRAG => {
                 let msg = u32::from(r.u16()?);
                 let index = u16::from(r.u8()?);
@@ -1702,7 +1818,7 @@ impl Frame {
                 seq: r.u32()?,
                 status: AckStatus::from_code(r.u8()?).filter(|s| *s != AckStatus::UnknownKey)?,
                 have: None,
-                sig: None,
+                receipts: Vec::new(),
             },
             K_FRAG => {
                 let msg = r.u32()?;
@@ -1784,7 +1900,7 @@ impl Frame {
             Body::Gateway(_) => K_GATEWAY,
             Body::Qsy { .. } => K_QSY,
             // Version 3 only.
-            Body::Batch { .. } | Body::NeedKey { .. } => 0,
+            Body::Batch { .. } | Body::Receipts(_) | Body::NeedKey { .. } => 0,
         });
         w.extend_from_slice(&self.from);
         w.extend_from_slice(&self.to);
@@ -1860,7 +1976,7 @@ impl Frame {
                     w.extend_from_slice(&t.to_be_bytes());
                 }
             }
-            Body::Batch { .. } | Body::NeedKey { .. } => {}
+            Body::Batch { .. } | Body::Receipts(_) | Body::NeedKey { .. } => {}
         }
         w
     }
@@ -2314,7 +2430,7 @@ mod tests {
                 seq: 1,
                 status: AckStatus::Accepted,
                 have: None,
-                sig: None,
+                receipts: Vec::new(),
             },
         }
         .encode();
@@ -2365,7 +2481,7 @@ mod tests {
                 seq: 300,
                 status: AckStatus::Duplicate,
                 have: None,
-                sig: None,
+                receipts: Vec::new(),
             },
         };
         let e = f.encode_with(Enc::COMPACT);
@@ -2507,11 +2623,13 @@ mod tests {
 
     #[test]
     fn ack_extensions_round_trip() {
-        for (have, sig) in [
-            (None, None),
-            (Some(vec![0b1011]), None),
-            (None, Some([7; SIGNATURE_LEN])),
-            (Some(vec![0xff; HAVE_MAX_BYTES]), Some([8; SIGNATURE_LEN])),
+        let key = am_crypto::NodeKey::from_seed(&[4; 32]);
+        let signed = WireReceipt::sign(&key, [3; 16], 300);
+        for (have, receipts) in [
+            (None, vec![]),
+            (Some(vec![0b1011]), vec![]),
+            (None, vec![WireReceipt::Secret([7; 16])]),
+            (Some(vec![0xff; HAVE_MAX_BYTES]), vec![signed; RECEIPTS_MAX]),
         ] {
             let f = Frame {
                 from: [1; 16],
@@ -2521,10 +2639,18 @@ mod tests {
                     seq: u32::MAX,
                     status: AckStatus::UnknownKey,
                     have,
-                    sig,
+                    receipts: receipts.clone(),
                 },
             };
             assert_eq!(Frame::decode(&f.encode()), Some(f));
+            let f = Frame {
+                from: [1; 16],
+                to: [2; 16],
+                body: Body::Receipts(receipts.clone()),
+            };
+            // A receipts frame without any is refused.
+            let back = (!receipts.is_empty()).then(|| f.clone());
+            assert_eq!(Frame::decode(&f.encode()), back);
         }
         // A version 2 ack cannot say UnknownKey.
         let f = Frame {
@@ -2535,7 +2661,7 @@ mod tests {
                 seq: 1,
                 status: AckStatus::UnknownKey,
                 have: None,
-                sig: None,
+                receipts: Vec::new(),
             },
         };
         assert_eq!(Frame::decode(&f.encode_legacy()), None);
@@ -2552,7 +2678,7 @@ mod tests {
                 seq: 9,
                 status: AckStatus::Accepted,
                 have: None,
-                sig: None,
+                receipts: Vec::new(),
             },
             Body::Frag {
                 msg: 70_000,
@@ -2596,7 +2722,7 @@ mod tests {
                 seq: 300,
                 status: AckStatus::Accepted,
                 have: None,
-                sig: None,
+                receipts: Vec::new(),
             },
         };
         let sealing = Sealing {
@@ -2693,13 +2819,23 @@ mod tests {
                 seq: 200,
                 status: AckStatus::Accepted,
                 have: None,
-                sig: None,
+                receipts: Vec::new(),
             },
         };
         let id = hexs(&a.node_id());
         assert_eq!(
             hexs(&ack.encode_with(Enc::COMPACT)),
             format!("41520304{}deadbeef{id}c80100", &id[..8])
+        );
+        // One receipt by its secret: count, kind, secret.
+        let receipts = Frame {
+            from: a.node_id(),
+            to,
+            body: Body::Receipts(vec![WireReceipt::Secret([0x5a; 16])]),
+        };
+        assert_eq!(
+            hexs(&receipts.encode_with(Enc::COMPACT)),
+            format!("4152030b{}deadbeef0100{}", &id[..8], "5a".repeat(16))
         );
         let frag = Frame {
             from: a.node_id(),
@@ -2807,7 +2943,7 @@ mod tests {
                 seq: 513,
                 status: AckStatus::Batch,
                 have: Some(vec![0, 5]),
-                sig: None,
+                receipts: Vec::new(),
             },
         };
         assert_eq!(Frame::decode(&ack.encode_with(Enc::default())), Some(ack));
@@ -2873,7 +3009,7 @@ mod tests {
                 seq: 77,
                 status: AckStatus::Pieces,
                 have: Some(vec![0b1011, 0x01]),
-                sig: None,
+                receipts: Vec::new(),
             },
         };
         let b = f.encode_with(Enc::default());

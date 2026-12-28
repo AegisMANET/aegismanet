@@ -166,6 +166,8 @@ pub struct Counters {
     pub data_bytes: u64,
     /// Hello bytes sent.
     pub control_bytes: u64,
+    /// Of those, delivery receipts.
+    pub receipt_bytes: u64,
     /// Hello broadcasts sent.
     #[serde(default)]
     pub hellos: u64,

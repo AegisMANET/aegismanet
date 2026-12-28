@@ -20,6 +20,10 @@ pub struct Scenario {
     pub nodes: u32,
     /// Bundles each node can store (at most the compiled capacity).
     pub store_bundles: usize,
+    /// A message's destination answers with a delivery receipt, and nodes that carry a
+    /// copy drop it when a neighbour hands them that receipt.
+    #[serde(default)]
+    pub receipts: bool,
     /// Charge airtime and duty cycle for hellos (summary vectors and routing gossip).
     #[serde(default = "yes")]
     pub control_airtime: bool,
