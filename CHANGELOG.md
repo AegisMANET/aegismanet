@@ -1,0 +1,58 @@
+# Changelog
+
+## 0.2.0
+
+> **Breaking change: 0.2.0 does not work with 0.1.x.** Update all your nodes together. A
+> mesh with both versions looks connected, but messages from 0.1.x nodes can get stuck,
+> and mail to people fails.
+
+### Before you update
+
+- **Update every node**, gateways and Docker containers included. The Docker tag `latest`
+  moves to 0.2.0.
+- **Change the routing setting.** Settings files made by 0.1.x contain the old routing
+  rule, and updating keeps it. In the node's settings file, under
+  `[components.forwarder.config]`, replace `policy = "epidemic"` with
+  `policy = "spray-and-wait"`. Small meshes can keep `epidemic`.
+- **Your data stays.** The node keeps its identity, people, settings and messages. A
+  message that a 0.1.x node sent to a 0.2.0 node may stay `queued` in the sent list even
+  though it arrived.
+
+### New
+
+- **Mail to a person** at `name-123456@user.aegis.mesh`, from the web page or a mail
+  client. The person has to be listed in the directory.
+- **Mail follows people who move.** When someone signs in at another node, mail waiting at
+  the old one is sent on.
+- **Messages say who wrote them**, if that person is listed in the directory.
+- **Delivery receipts.** The destination confirms a message, even over several hops, and
+  the nodes on the way drop their copies.
+
+### Better delivery
+
+- A message to one node or person starts with eight copies, and gets new ones after 2, 4,
+  8 hours and so on until it is confirmed, instead of being copied to everyone.
+- Messages wait longer: a week for chat and responder messages to one node or person, and
+  for every SOS. Messages to channels keep their shorter times.
+- A node on a computer carries up to 8192 messages, not 1024.
+- On a shared radio channel, one transmission serves up to four neighbours.
+- Mail between regions reaches a gateway more reliably.
+
+### Fixed
+
+- Mail from a mail client to one node or person never crossed amateur radio links.
+- Mail that is not in UTF-8 lost its accented letters.
+- Security: `zbus` is updated for RUSTSEC-2026-0724.
+
+### Good to know
+
+- Messages are signed but not encrypted. Every node that carries one can read it.
+- Anyone who receives the notice of a sign-in can read the person's identity number and
+  the node, also for people who are not listed.
+- The changes to routing were tested in simulations and between test nodes, not measured
+  on air.
+
+## 0.1.1
+
+First public release. See the
+[release notes](https://github.com/AegisMANET/aegismanet/releases/tag/v0.1.1).
