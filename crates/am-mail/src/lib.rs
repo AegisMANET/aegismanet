@@ -18,9 +18,10 @@
 //! | `<role>@role.D`, `<role>+<h3 cell>@role.D` | a role, optionally in an area |
 //! | `<n>@hops.D` | the neighbourhood within n hops |
 //!
-//! The class comes from an `X-Aegis-Class` header (default `chat`). Mail to one node is
-//! marked for end-to-end encryption unless `X-Aegis-Protection: signed`; group mail is
-//! signed and readable unless `Sensitivity: private` or `X-Aegis-Protection: encrypted`.
+//! The class comes from an `X-Aegis-Class` header (default `chat`). Mail is
+//! signed and readable, like a message from the web page, unless the sender asks for
+//! `Sensitivity: private` or `X-Aegis-Protection: encrypted`. That keeps it off amateur
+//! links; nothing encrypts it yet.
 //! Only plain text is accepted: a radio mesh cannot carry attachments, so they are
 //! refused at submission with a clear error instead of being queued for days. Text in any
 //! character set that web browsers know is turned into UTF-8, and so are encoded subjects

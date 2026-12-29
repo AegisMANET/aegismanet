@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use am_host::auth::Principal;
-use am_host::message::{Destination, MessageClass, Protection};
+use am_host::message::{Destination, MessageClass};
 use am_host::{Node, Submission};
 use base64::Engine as _;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -241,11 +241,8 @@ fn deliver(node: &Node, p: &Principal, raw: &[u8], rcpts: Vec<Destination>) -> S
     };
     let mut ids = Vec::new();
     for d in rcpts {
-        let protection = m.protection.unwrap_or(if d.is_group() {
-            Protection::Signed
-        } else {
-            Protection::Encrypted
-        });
+        // As from the web page: marked as encrypted, it would stay off amateur links.
+        let protection = m.protection.unwrap_or_default();
         let sub = Submission {
             class: m.class,
             priority: None,
