@@ -52,6 +52,14 @@ pub struct ForwarderCtx<'a> {
 pub enum ForwarderInput<'a> {
     /// A local user submitted a message (already stored, state `Queued`).
     Submitted(&'a MessageRecord),
+    /// The person whom a message held at this node is for has moved: send it on to the
+    /// node where they are now. The message is one that arrived here, or one written here.
+    SendOn {
+        /// The message.
+        message: &'a MessageRecord,
+        /// That node (hex id).
+        node: &'a str,
+    },
     /// A frame arrived on a link.
     Frame {
         /// Link.

@@ -227,6 +227,19 @@ struct DriverInstance {
     cancel: Option<CancellationToken>,
 }
 
+/// What this node knows of a message it holds for a person.
+#[derive(Debug, Default)]
+struct PersonMail {
+    /// Whose it is (identity id, hex), once known.
+    person: Option<String>,
+    /// The nodes it was sent on to.
+    sent_to: Vec<String>,
+    /// It had been sent on before this node restarted.
+    resumed: bool,
+    /// When the gateways were last asked where the person is, unix ms.
+    asked_ms: u64,
+}
+
 struct Inner {
     gateway: crate::gateway::GatewayDirectory,
     node_id: String,
@@ -250,6 +263,10 @@ struct Inner {
     directory: Arc<crate::directory::PersonDirectory>,
     /// Lookups sent to the gateways: query id to (query, when, unix ms).
     asked: Mutex<HashMap<[u8; 8], (String, u64)>>,
+    /// Mail for persons held at this node, for sending it on when they move.
+    person_mail: Mutex<HashMap<MessageId, PersonMail>>,
+    /// When that mail was last looked over, unix ms.
+    person_mail_at: Mutex<u64>,
     /// On a gateway: registrations and identity documents that came apart.
     joiner: Mutex<crate::dirmsg::Joiner>,
     links: RwLock<BTreeMap<LinkId, LinkEntry>>,
@@ -289,6 +306,17 @@ const ANSWER_WAIT_MS: u64 = 2 * 3600 * 1000;
 /// How long a listing sent to the gateways stands before a sign-in sends it again
 /// (gateway entries lapse after [`crate::directory::DIRECTORY_DAYS`]).
 const REREGISTER_S: u64 = 7 * 24 * 3600;
+/// How far a gateway's word of a person signing in goes, in radio hops.
+const MOVED_HOPS: u8 = 3;
+/// A person not seen here for this long registers again when they sign in, as they may
+/// have been at another node meanwhile.
+const AWAY_S: u64 = 36 * 3600;
+/// Mail for a person who does not come for it: how long until this node asks the gateways
+/// where they are, and how long until it asks again.
+const ASK_WHERE_MS: u64 = 30 * 60 * 1000;
+const ASK_WHERE_AGAIN_MS: u64 = 6 * 3600 * 1000;
+/// How often the mail held for persons is looked over.
+const PERSON_MAIL_EVERY_MS: u64 = 60 * 1000;
 /// Lifetime of lookups and answers.
 const QUERY_LIFETIME_S: u32 = 3600;
 
@@ -563,6 +591,8 @@ impl Node {
                 callsigns,
                 directory,
                 asked: Mutex::new(HashMap::new()),
+                person_mail: Mutex::new(HashMap::new()),
+                person_mail_at: Mutex::new(0),
                 joiner: Mutex::new(crate::dirmsg::Joiner::default()),
                 links: RwLock::new(BTreeMap::new()),
                 meters: Mutex::new(HashMap::new()),
@@ -689,6 +719,7 @@ impl Node {
     ) {
         {
             let hex = util::hex(&doc.encode());
+            let now_s = util::now_ms() / 1000;
             // Signing in again (a mail client every few hours) changes nothing and sends
             // nothing, unless the listing was last sent a while ago.
             let unchanged = self
@@ -699,9 +730,11 @@ impl Node {
                 .find(|e| e.identity_id == p.identity_id)
                 .is_some_and(|e| {
                     !e.forgotten
+                        && e.via.is_empty()
                         && e.listed == list_in_directory
                         && e.identity_doc == hex
-                        && (util::now_ms() / 1000).saturating_sub(e.changed_s) < REREGISTER_S
+                        && now_s.saturating_sub(u64::from(e.seen_min) * 60) < AWAY_S
+                        && now_s.saturating_sub(e.changed_s) < REREGISTER_S
                 });
             if unchanged {
                 self.inner.directory.touch(&p.identity_id);
@@ -1201,9 +1234,6 @@ impl Node {
     /// session key, when this node is not a gateway itself; with their identity
     /// document first when `with_doc`.
     fn register_session(&self, token: &str, person: &crate::persons::PersonRef, with_doc: bool) {
-        if self.is_gateway() {
-            return;
-        }
         let (Some(signer), Some(doc)) = (
             self.inner.persons.signer(token),
             self.inner.persons.identity_doc(token),
@@ -1233,13 +1263,22 @@ impl Node {
         else {
             return;
         };
-        let gateways = || crate::message::Destination::Role {
-            role: crate::dirmsg::GATEWAY_ROLE.into(),
-            area: None,
+        // A gateway shares its entries over the backbone, and tells only the nodes around
+        // it, where the person may have been before.
+        let gateway = self.is_gateway();
+        let audience = || {
+            if gateway {
+                crate::message::Destination::Neighbourhood { hops: MOVED_HOPS }
+            } else {
+                crate::message::Destination::Role {
+                    role: crate::dirmsg::GATEWAY_ROLE.into(),
+                    area: None,
+                }
+            }
         };
-        if with_doc {
+        if with_doc && !gateway {
             for m in crate::dirmsg::document_messages(doc) {
-                self.send_directory(&m, gateways(), None);
+                self.send_directory(&m, audience(), None);
             }
         }
         let listed = e.listed && !e.forgotten;
@@ -1247,7 +1286,11 @@ impl Node {
         let seq = cert.as_ref().map_or(e.changed_s, |c| {
             e.changed_s.max(u64::from(c.not_before()) * 60)
         });
-        self.inner.directory.advance(identity_id, seq);
+        // A gateway's own entry stays at the time of the change: other gateways do not take
+        // a record from the future.
+        if !gateway {
+            self.inner.directory.advance(identity_id, seq);
+        }
         let reg = crate::dirmsg::Registration::sign(
             key,
             cert,
@@ -1255,10 +1298,11 @@ impl Node {
             seq,
             listed,
             if listed { &e.full_name } else { "" },
+            util::unhex(&self.inner.node_id).unwrap_or_default(),
         );
         self.send_directory(
             &crate::dirmsg::DirMessage::Register(Box::new(reg)),
-            gateways(),
+            audience(),
             None,
         );
     }
@@ -1288,13 +1332,16 @@ impl Node {
         }
     }
 
-    /// On a gateway: check a registration against the person's document and keep it.
+    /// Check a registration against the person's document and keep it.
     fn take_registration(
         &self,
         r: &crate::dirmsg::Registration,
         doc: &crate::am_identity::IdentityDoc,
-        via: &str,
     ) {
+        let via = &util::hex(&r.node);
+        if *via == self.inner.node_id {
+            return;
+        }
         if let Err(why) = r.verify(doc, util::now_ms() / 1000) {
             tracing::info!(%via, %why, "directory registration refused");
             return;
@@ -1311,6 +1358,7 @@ impl Node {
         e.changed_s = r.seq;
         if self.inner.directory.record_registration(e, via) {
             tracing::info!(person = %doc.handle(), %via, "person registered over the mesh");
+            self.send_mail_on();
         }
     }
 
@@ -1322,7 +1370,7 @@ impl Node {
             return;
         };
         match msg {
-            DirMessage::Register(r) if self.is_gateway() => {
+            DirMessage::Register(r) => {
                 let id = util::hex(&r.identity);
                 let known = self
                     .inner
@@ -1332,13 +1380,30 @@ impl Node {
                     .find(|e| e.identity_id == id)
                     .and_then(|e| util::unhex_vec(&e.identity_doc))
                     .and_then(|b| crate::am_identity::IdentityDoc::decode(&b).ok());
+                let from_gateway = matches!(
+                    rec.message.destination,
+                    crate::message::Destination::Neighbourhood { .. }
+                );
+                if !self.is_gateway() {
+                    // Word of someone new is for the gateways; of someone who was here,
+                    // for any node.
+                    if let Some(doc) = known {
+                        self.take_registration(&r, &doc);
+                    }
+                    return;
+                }
+                if from_gateway {
+                    // The gateways share these among themselves: the person stays the
+                    // entry of the gateway where they signed in.
+                    return;
+                }
                 let joined = self.inner.joiner.lock().expect("lock").registration(
                     *r,
                     known,
                     util::now_ms() / 1000,
                 );
                 match joined {
-                    Some((r, doc)) => self.take_registration(&r, &doc, &rec.source_node),
+                    Some((r, doc)) => self.take_registration(&r, &doc),
                     None => {
                         tracing::debug!(from = %rec.source_node, "registration waits for its identity document")
                     }
@@ -1352,7 +1417,7 @@ impl Node {
                     .expect("lock")
                     .document(*doc, util::now_ms() / 1000);
                 if let Some((r, doc)) = joined {
-                    self.take_registration(&r, &doc, &rec.source_node);
+                    self.take_registration(&r, &doc);
                 }
             }
             DirMessage::DocumentPart {
@@ -1369,7 +1434,7 @@ impl Node {
                     .and_then(|doc| joiner.document(doc, now_s));
                 drop(joiner);
                 if let Some((r, doc)) = joined {
-                    self.take_registration(&r, &doc, &rec.source_node);
+                    self.take_registration(&r, &doc);
                 }
             }
             DirMessage::Query { qid, q } if self.is_gateway() => {
@@ -1403,9 +1468,120 @@ impl Node {
                 if self.inner.asked.lock().expect("lock").contains_key(&qid) =>
             {
                 self.inner.directory.heard(&found, &rec.source_node);
+                self.send_mail_on();
             }
             _ => {}
         }
+    }
+
+    /// Send the mail held here for persons on to the nodes where they are now, once to
+    /// each. The copy here stays, in case they come back. For mail nobody comes for, ask
+    /// the gateways.
+    fn send_mail_on(&self) {
+        let now = util::now_ms();
+        let held: Vec<MessageRecord> = self
+            .inner
+            .store
+            .list(&Query {
+                inbox_of: Some(self.inner.node_id.clone()),
+                ..Query::default()
+            })
+            .into_iter()
+            .filter(|r| r.is_personal() && r.expires_ms() > now)
+            .collect();
+        let mut on: Vec<(MessageRecord, String)> = Vec::new();
+        let mut ask: Vec<String> = Vec::new();
+        {
+            let mut mail = self.inner.person_mail.lock().expect("lock");
+            let live: std::collections::HashSet<MessageId> = held.iter().map(|r| r.id).collect();
+            mail.retain(|id, _| live.contains(id));
+            if held.is_empty() {
+                return;
+            }
+            // The tags of a day name everyone known here; worked out once for each day.
+            let people = self.inner.directory.identities();
+            let mut tags: HashMap<u64, HashMap<String, String>> = HashMap::new();
+            for r in held {
+                let crate::message::Destination::Person { tag, .. } = &r.message.destination else {
+                    continue;
+                };
+                let m = mail.entry(r.id).or_insert_with(|| PersonMail {
+                    // Marked by an earlier run of this node.
+                    resumed: matches!(r.state, Lifecycle::Forwarded { .. }),
+                    ..PersonMail::default()
+                });
+                if m.person.is_none() {
+                    m.person = tags
+                        .entry(r.created_ms / 86_400_000)
+                        .or_insert_with(|| {
+                            people
+                                .iter()
+                                .filter_map(|p| {
+                                    Some((crate::message::person_tag(p, r.created_ms)?, p.clone()))
+                                })
+                                .collect()
+                        })
+                        .get(tag)
+                        .cloned();
+                }
+                let Some(person) = &m.person else {
+                    continue;
+                };
+                match self.inner.directory.whereabouts(person) {
+                    Some(node) if node != self.inner.node_id && node != r.source_node => {
+                        if !m.sent_to.contains(&node) {
+                            m.sent_to.push(node.clone());
+                            if !std::mem::take(&mut m.resumed) {
+                                on.push((r, node));
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        if !self.is_gateway()
+                            && now.saturating_sub(r.updated_ms) > ASK_WHERE_MS
+                            && now.saturating_sub(m.asked_ms) > ASK_WHERE_AGAIN_MS
+                            && !self.is_signed_in(person)
+                        {
+                            m.asked_ms = now;
+                            ask.push(person.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for (r, node) in on {
+            tracing::info!(id = %r.id, to = %node, "mail sent on to the person's node");
+            if r.flow == Flow::Inbound {
+                self.set_state(&r.id, Lifecycle::Forwarded { links: 0 });
+            }
+            self.run_forwarder(ForwarderInput::SendOn {
+                message: &r,
+                node: &node,
+            });
+        }
+        ask.sort();
+        ask.dedup();
+        for person in ask {
+            let address = self
+                .inner
+                .directory
+                .local()
+                .into_iter()
+                .find(|e| e.identity_id == person)
+                .map(|e| e.address);
+            if let Some(a) = address {
+                self.lookup(&a);
+            }
+        }
+    }
+
+    fn is_signed_in(&self, identity_id: &str) -> bool {
+        self.inner.persons.signed_in().iter().any(|p| {
+            p.person
+                .as_ref()
+                .is_some_and(|p| p.identity_id == identity_id)
+        })
     }
 
     /// The people who chose to be listed here, for looking up an address by name.
@@ -1816,14 +1992,8 @@ impl Node {
         now_ms: u64,
     ) -> Result<crate::message::Destination, HostError> {
         let (identity, at) = self.inner.directory.locate(&address)?;
-        let here = self
-            .inner
-            .persons
-            .signed_in()
-            .iter()
-            .any(|p| p.person.as_ref().is_some_and(|p| p.identity_id == identity));
         let node = at
-            .filter(|_| !here)
+            .filter(|_| !self.is_signed_in(&identity))
             .unwrap_or_else(|| self.inner.node_id.clone());
         let tag = crate::message::person_tag(&identity, now_ms)
             .ok_or_else(|| HostError::Refused("destination: bad directory entry".into()))?;
@@ -2283,6 +2453,17 @@ impl Node {
         self.run_forwarder(ForwarderInput::Tick);
         self.check_queues();
         let now = util::now_ms();
+        let due = {
+            let mut at = self.inner.person_mail_at.lock().expect("lock");
+            let due = now.saturating_sub(*at) >= PERSON_MAIL_EVERY_MS;
+            if due {
+                *at = now;
+            }
+            due
+        };
+        if due {
+            self.send_mail_on();
+        }
         let q = Query {
             flow: Some(Flow::Outbound),
             ..Query::default()
@@ -2422,6 +2603,9 @@ impl Node {
                                     record: Box::new(r.clone()),
                                 });
                                 self.alert(&r);
+                                if r.is_personal() {
+                                    self.send_mail_on();
+                                }
                             }
                         }
                         Ok(false) => {}

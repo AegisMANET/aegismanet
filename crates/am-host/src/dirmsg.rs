@@ -9,6 +9,12 @@
 //! gateways. Registrations are ordinary messages: the mesh carries them when a gateway
 //! is reachable, so a node that is cut off sends them when it reconnects.
 //!
+//! **Where the person is.** The registration also names the node where the person signed
+//! in, under the same signature, so nobody else can draw their mail to another node. A
+//! node that knows the person from an earlier sign-in reads the registrations it relays
+//! to the gateways, and sends the person's waiting mail on (see [`crate::Node`]). A
+//! gateway tells the nodes around it, as nothing of its own passes them on the way.
+//!
 //! **Two parts.** The person's identity document travels as a message of its own
 //! ([`DirMessage::Document`]), and the registration names it by version. A document
 //! that lists many devices (up to [`am_identity::MAX_DEVICES`]) does not fit the
@@ -39,7 +45,7 @@ pub const GATEWAY_ROLE: &str = "gateway";
 /// Most entries in one answer.
 pub const MAX_ANSWER: usize = 5;
 
-const LABEL: &[u8] = b"aegis/directory-registration/v1";
+const LABEL: &[u8] = b"aegis/directory-registration/v2";
 const REGISTER: u8 = 1;
 const QUERY: u8 = 2;
 const ANSWER: u8 = 3;
@@ -72,6 +78,8 @@ pub struct Registration {
     pub listed: bool,
     /// Full name, possibly empty.
     pub full_name: String,
+    /// The node where the person signed in, which their mail goes to.
+    pub node: [u8; 16],
     /// Signature over [`Registration::signed_bytes`].
     pub sig: Signature,
 }
@@ -87,10 +95,11 @@ impl Registration {
         seq: u64,
         listed: bool,
         full_name: &str,
+        node: [u8; 16],
     ) -> Self {
         let full_name = truncate(full_name, 255).to_string();
         let identity = doc.identity_id().0;
-        let msg = signed_bytes(&identity, doc.version(), seq, listed, &full_name);
+        let msg = signed_bytes(&identity, doc.version(), seq, listed, &full_name, &node);
         Self {
             signer: key.public(),
             sig: key.sign(&msg),
@@ -100,6 +109,7 @@ impl Registration {
             seq,
             listed,
             full_name,
+            node,
         }
     }
 
@@ -125,6 +135,7 @@ impl Registration {
             self.seq,
             self.listed,
             &self.full_name,
+            &self.node,
         );
         doc.check_statement(&self.signer, self.cert.as_ref(), at, &msg, &self.sig)
             .map_err(|e| e.to_string())
@@ -137,6 +148,7 @@ fn signed_bytes(
     seq: u64,
     listed: bool,
     full_name: &str,
+    node: &[u8; 16],
 ) -> Vec<u8> {
     let mut m = Vec::with_capacity(LABEL.len() + 30 + full_name.len());
     m.extend_from_slice(LABEL);
@@ -145,6 +157,7 @@ fn signed_bytes(
     m.extend_from_slice(&seq.to_be_bytes());
     m.push(u8::from(listed));
     push_str(&mut m, full_name);
+    m.extend_from_slice(node);
     m
 }
 
@@ -229,6 +242,7 @@ impl DirMessage {
                 w.extend_from_slice(&r.seq.to_be_bytes());
                 w.push(u8::from(r.listed));
                 push_str(&mut w, &r.full_name);
+                w.extend_from_slice(&r.node);
                 w.extend_from_slice(&r.sig);
             }
             Self::Document(d) => {
@@ -283,6 +297,7 @@ impl DirMessage {
                 let seq = u64::from_be_bytes(r.arr()?);
                 let listed = r.u8()? != 0;
                 let full_name = r.str()?;
+                let node = r.arr()?;
                 let sig = r.arr::<64>()?;
                 Self::Register(Box::new(Registration {
                     identity,
@@ -292,6 +307,7 @@ impl DirMessage {
                     seq,
                     listed,
                     full_name,
+                    node,
                     sig,
                 }))
             }
@@ -603,7 +619,7 @@ mod tests {
         let doc = &c.identity;
         let seq = u64::from(NOW_MIN + 2) * 60;
         // Signed by the root (created at a desk).
-        let r = Registration::sign(&c.root, None, doc, seq, true, "Jane Doe");
+        let r = Registration::sign(&c.root, None, doc, seq, true, "Jane Doe", [5; 16]);
         let m = DirMessage::Register(Box::new(r));
         let back = DirMessage::from_body(&m.to_body()).unwrap();
         assert_eq!(back, m);
@@ -616,12 +632,16 @@ mod tests {
 
         // Signed by a terminal session key, its certificate carried along.
         let (signer, cert) = session(&c.root);
-        let r = Registration::sign(&signer, Some(cert), doc, seq, false, "");
+        let r = Registration::sign(&signer, Some(cert), doc, seq, false, "", [5; 16]);
         r.verify(doc, seq).unwrap();
 
         // Tampered, or without the certificate, or after it expired: refused.
         let mut t = r.clone();
         t.listed = true;
+        assert!(t.verify(doc, seq).is_err());
+        // Named for another node, by someone who wants the person's mail there.
+        let mut t = r.clone();
+        t.node = [6; 16];
         assert!(t.verify(doc, seq).is_err());
         let mut t = r.clone();
         t.cert = None;
@@ -635,9 +655,9 @@ mod tests {
         assert!(t.verify(doc, seq).is_err());
         // Someone else's key, or someone else's document.
         let (other, _) = Contents::create("mallory", NOW_MIN).unwrap();
-        let r = Registration::sign(&other.root, None, doc, seq, true, "Jane");
+        let r = Registration::sign(&other.root, None, doc, seq, true, "Jane", [5; 16]);
         assert!(r.verify(doc, seq).is_err());
-        let r = Registration::sign(&c.root, None, doc, seq, true, "Jane");
+        let r = Registration::sign(&c.root, None, doc, seq, true, "Jane", [5; 16]);
         assert!(r.verify(&other.identity, seq).is_err());
     }
 
@@ -657,7 +677,7 @@ mod tests {
         let (signer, cert) = session(&root);
         let name = "\u{1F600}".repeat(100);
         let seq = u64::from(NOW_MIN + 2) * 60;
-        let r = Registration::sign(&signer, Some(cert), &doc, seq, true, &name);
+        let r = Registration::sign(&signer, Some(cert), &doc, seq, true, &name, [5; 16]);
         r.verify(&doc, seq).unwrap();
         let reg = DirMessage::Register(Box::new(r)).to_body();
         assert!(reg.len() <= MAX_BODY, "registration {} bytes", reg.len());
@@ -673,13 +693,13 @@ mod tests {
     fn the_joiner_waits_for_the_document() {
         let (c, _) = Contents::create("jane", NOW_MIN).unwrap();
         let seq = u64::from(NOW_MIN + 2) * 60;
-        let r = Registration::sign(&c.root, None, &c.identity, seq, true, "Jane");
+        let r = Registration::sign(&c.root, None, &c.identity, seq, true, "Jane", [5; 16]);
         let mut j = Joiner::default();
         // Registration first: held.
         assert!(j.registration(r.clone(), None, seq).is_none());
         assert_eq!(j.waiting(), 1);
         // An older registration does not replace it.
-        let old = Registration::sign(&c.root, None, &c.identity, seq - 5, false, "");
+        let old = Registration::sign(&c.root, None, &c.identity, seq - 5, false, "", [5; 16]);
         assert!(j.registration(old, None, seq).is_none());
         // The document comes: the newest registration is let out.
         let (got, doc) = j.document(c.identity.clone(), seq).unwrap();
@@ -783,7 +803,7 @@ mod tests {
         );
         // Once the gateway holds it, pieces of the same version are ignored.
         assert!(j.document(doc.clone(), s).is_none());
-        let r = Registration::sign(&root, None, &doc, s, true, "Jane");
+        let r = Registration::sign(&root, None, &doc, s, true, "Jane", [5; 16]);
         assert!(j.registration(r, None, s).is_some());
         assert!(j.part(id, 3, p[0].0, p[0].1, p[0].2.clone(), s).is_none());
         assert!(j.part(id, 3, p[1].0, p[1].1, p[1].2.clone(), s).is_none());
