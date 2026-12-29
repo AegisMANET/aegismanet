@@ -240,6 +240,14 @@ fn decode_qp(b: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The class named by a tag at the start of a subject, and the subject without it:
+/// `[bulletin] Water at noon`. Text in brackets that names no class is part of the subject.
+#[must_use]
+pub fn split_class_tag(subject: &str) -> Option<(MessageClass, &str)> {
+    let (tag, rest) = subject.trim_start().strip_prefix('[')?.split_once(']')?;
+    Some((MessageClass::parse(tag)?, rest.trim_start()))
+}
+
 /// Parse a submitted message.
 ///
 /// # Errors
@@ -281,9 +289,15 @@ pub fn parse_mail(raw: &[u8]) -> Result<ParsedMail, String> {
         None => undeclared(&bytes),
     };
     let text = text.replace("\r\n", "\n").trim_end().to_string();
-    let class = match header(&h, "X-Aegis-Class") {
-        Some(c) => MessageClass::parse(c).ok_or_else(|| format!("unknown X-Aegis-Class '{c}'"))?,
-        None => MessageClass::Chat,
+    let mut subject = decode_words(header(&h, "Subject").unwrap_or(""));
+    let class = if let Some(c) = header(&h, "X-Aegis-Class") {
+        MessageClass::parse(c).ok_or_else(|| format!("unknown X-Aegis-Class '{c}'"))?
+    } else if let Some((c, rest)) = split_class_tag(&subject) {
+        let rest = rest.to_string();
+        subject = rest;
+        c
+    } else {
+        MessageClass::Chat
     };
     let protection = match header(&h, "X-Aegis-Protection")
         .map(str::to_ascii_lowercase)
@@ -301,7 +315,7 @@ pub fn parse_mail(raw: &[u8]) -> Result<ParsedMail, String> {
         (!name.is_empty() && !name.contains('@')).then(|| decode_words(name))
     });
     Ok(ParsedMail {
-        subject: decode_words(header(&h, "Subject").unwrap_or("")),
+        subject,
         from_name,
         text,
         class,
@@ -385,6 +399,40 @@ mod tests {
         let p = payload(&m);
         let (s, t) = split_payload(MAIL_CONTENT_TYPE, &p);
         assert_eq!((s.as_str(), t), ("Water", "Agua en la escuela café"));
+    }
+
+    #[test]
+    fn a_tag_in_the_subject_sets_the_class() {
+        let parse = |head: &str| {
+            let m = parse_mail(format!("{head}\r\n\r\nx").as_bytes()).unwrap();
+            (m.class, m.subject)
+        };
+        for (head, class, subject) in [
+            ("Subject: [bulletin] Water", MessageClass::Bulletin, "Water"),
+            ("Subject: [SOS]Help", MessageClass::Sos, "Help"),
+            (
+                "Subject: =?utf-8?Q?[status]_Ni=C3=B1os?=",
+                MessageClass::Status,
+                "Niños",
+            ),
+            ("Subject: [chat] [sos] a", MessageClass::Chat, "[sos] a"),
+            // A reply is an answer, not another bulletin.
+            (
+                "Subject: Re: [bulletin] Water",
+                MessageClass::Chat,
+                "Re: [bulletin] Water",
+            ),
+            ("Subject: [Team 3] Hi", MessageClass::Chat, "[Team 3] Hi"),
+            ("Subject: [sos", MessageClass::Chat, "[sos"),
+            // The header says it more exactly, so it wins.
+            (
+                "X-Aegis-Class: triage\r\nSubject: [sos] a",
+                MessageClass::Triage,
+                "[sos] a",
+            ),
+        ] {
+            assert_eq!(parse(head), (class, subject.to_string()), "{head}");
+        }
     }
 
     #[test]

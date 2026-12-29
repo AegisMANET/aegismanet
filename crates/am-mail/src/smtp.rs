@@ -101,6 +101,9 @@ async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<(
     let mut user: Option<Principal> = None;
     let mut from: Option<String> = None;
     let mut rcpts: Vec<Destination> = Vec::new();
+    // Why a recipient of this mail was refused. Some clients go on with the others, but the
+    // mail goes to everyone or to nobody.
+    let mut refused: Option<String> = None;
     let max = MessageClass::ALL
         .iter()
         .map(|c| c.max_size())
@@ -158,6 +161,7 @@ async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<(
                 } else {
                     from = Some(arg.to_string());
                     rcpts.clear();
+                    refused = None;
                     c.say("250 2.1.0 ok").await?;
                 }
             }
@@ -168,21 +172,27 @@ async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<(
                 if from.is_none() {
                     c.say("503 5.5.1 MAIL first").await?;
                 } else if rcpts.len() >= MAX_RCPT {
-                    c.say("452 4.5.3 too many recipients").await?;
+                    let why = format!("too many recipients, at most {MAX_RCPT}");
+                    c.say(&format!("452 4.5.3 {why}")).await?;
+                    refused = Some(why);
                 } else if let Some(d) = parse_address(addr, domain) {
-                    let known = match &d {
-                        Destination::Person { address, .. } => node.check_person(address),
-                        _ => Ok(()),
-                    };
-                    match known {
+                    match node.check_destination(d.clone()) {
                         Ok(()) => {
-                            rcpts.push(d);
+                            // Someone in both To and Cc gets it once.
+                            if !rcpts.contains(&d) {
+                                rcpts.push(d);
+                            }
                             c.say("250 2.1.5 ok").await?;
                         }
-                        Err(e) => c.say(&format!("550 5.1.1 {e}")).await?,
+                        Err(e) => {
+                            c.say(&format!("550 5.1.1 {e}")).await?;
+                            refused = Some(e.to_string());
+                        }
                     }
                 } else {
-                    c.say(&format!("550 5.1.1 not a mesh address (use ...@{domain}, @user.{domain}, @channel.{domain}, @area.{domain}, @role.{domain})")).await?;
+                    let why = format!("not a mesh address (use ...@{domain}, @user.{domain}, @channel.{domain}, @role.{domain}, @hops.{domain})");
+                    c.say(&format!("550 5.1.1 {why}")).await?;
+                    refused = Some(why);
                 }
             }
             "DATA" => {
@@ -208,7 +218,10 @@ async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<(
                         raw.extend_from_slice(b"\r\n");
                     }
                 }
-                let reply = if too_big {
+                let reply = if let Some(why) = refused.take() {
+                    rcpts.clear();
+                    format!("554 5.7.1 sent to nobody: {why}")
+                } else if too_big {
                     format!("552 5.3.4 message too large; mesh messages are at most {max} bytes of text")
                 } else {
                     deliver(&node, &p, &raw, std::mem::take(&mut rcpts))
@@ -219,6 +232,7 @@ async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<(
             "RSET" => {
                 from = None;
                 rcpts.clear();
+                refused = None;
                 c.say("250 2.0.0 ok").await?;
             }
             "NOOP" => c.say("250 2.0.0 ok").await?,
@@ -234,32 +248,41 @@ async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<(
     Ok(())
 }
 
+/// Send one message to each recipient, or to none of them if any would be refused.
 fn deliver(node: &Node, p: &Principal, raw: &[u8], rcpts: Vec<Destination>) -> String {
     let m = match parse_mail(raw) {
         Ok(m) => m,
         Err(e) => return format!("554 5.6.1 {e}"),
     };
-    let mut ids = Vec::new();
-    for d in rcpts {
-        // As from the web page: marked as encrypted, it would stay off amateur links.
-        let protection = m.protection.unwrap_or_default();
-        let sub = Submission {
+    let subs: Vec<Submission> = rcpts
+        .into_iter()
+        .map(|destination| Submission {
             class: m.class,
             priority: None,
-            destination: d,
+            destination,
             lifetime_s: None,
-            protection,
+            // As from the web page: marked as encrypted, it would stay off amateur links.
+            protection: m.protection.unwrap_or_default(),
             content_type: MAIL_CONTENT_TYPE.into(),
             body: payload(&m),
             region: None,
-        };
+        })
+        .collect();
+    for sub in &subs {
+        if let Err(e) = node.check_submission(p, sub.clone()) {
+            return format!("554 5.7.1 sent to nobody: {e}");
+        }
+    }
+    let total = subs.len();
+    let mut ids = Vec::new();
+    for sub in subs {
         match node.submit(p, sub, m.from_name.clone()) {
             Ok(r) => ids.push(r.id.to_string()),
-            Err(e) if ids.is_empty() => return format!("554 5.7.1 {e}"),
+            // The store failed, or the directory changed just now.
             Err(e) => {
                 return format!(
-                    "250 2.0.0 queued as {} (later recipients refused: {e})",
-                    ids.join(",")
+                    "554 5.3.0 sent to {} of {total} recipients, see the Sent folder: {e}",
+                    ids.len()
                 )
             }
         }

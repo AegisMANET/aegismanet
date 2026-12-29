@@ -119,6 +119,8 @@ async fn smtp_submit_then_imap_read() {
         "{r}"
     );
     let me = n.node_id().to_string();
+    s.send("MAIL FROM:<ana@example>").await;
+    assert!(s.line().await.starts_with("250"));
     s.send(&format!("RCPT TO:<{me}@aegis.mesh>")).await;
     assert!(s.line().await.starts_with("250"));
     s.send("DATA").await;
@@ -199,6 +201,59 @@ async fn smtp_submit_then_imap_read() {
     c.send("a9 LOGOUT").await;
     c.until("a9 OK").await;
     let _ = Principal::user("x");
+    n.shutdown();
+}
+
+/// Mail to several people goes to all of them or to nobody, and once to each.
+#[tokio::test]
+async fn mail_goes_to_every_recipient_or_to_none() {
+    let (n, ana) = node().await;
+    let (l, port) = listener().await;
+    tokio::spawn(am_mail::smtp::run(n.clone(), l, "aegis.mesh".into()));
+    let mut s = Client::connect(port).await;
+    s.line().await;
+    let plain = base64::engine::general_purpose::STANDARD.encode(format!("\0{ana}\0secret"));
+    s.send(&format!("AUTH PLAIN {plain}")).await;
+    assert!(s.line().await.starts_with("235"));
+    let me = format!("{}@aegis.mesh", n.node_id());
+    for (subject, extra, reply, sent) in [
+        // Ana holds no responder credential.
+        ("[bulletin] Water", None, "554", 0),
+        // A client that goes on after one address was refused.
+        (
+            "[status] Water",
+            Some("jane-123456@user.aegis.mesh"),
+            "554",
+            0,
+        ),
+        ("[status] Water", None, "250", 2),
+    ] {
+        s.send("MAIL FROM:<ana@example>").await;
+        s.line().await;
+        for to in [&me, "village@channel.aegis.mesh", &me] {
+            s.send(&format!("RCPT TO:<{to}>")).await;
+            assert!(s.line().await.starts_with("250"));
+        }
+        if let Some(to) = extra {
+            s.send(&format!("RCPT TO:<{to}>")).await;
+            assert!(s.line().await.starts_with("550"));
+        }
+        s.send("DATA").await;
+        s.line().await;
+        s.send(&format!("Subject: {subject}\r\n\r\nAt noon.\r\n."))
+            .await;
+        let r = s.line().await;
+        assert!(r.starts_with(reply), "{r}");
+        let out: Vec<_> = n
+            .messages(&am_host::store::Query::default())
+            .into_iter()
+            .filter(|r| r.message.body == "Water\n\nAt noon.")
+            .collect();
+        assert_eq!(out.len(), sent);
+        assert!(out
+            .iter()
+            .all(|r| r.message.class == am_host::message::MessageClass::Status));
+    }
     n.shutdown();
 }
 

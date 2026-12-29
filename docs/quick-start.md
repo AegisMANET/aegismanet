@@ -328,6 +328,44 @@ The web page has no encryption (TLS) yet, so leave it on `127.0.0.1`.
 For more detail in the log, set the environment variable `RUST_LOG` to `debug` and start
 the node in a terminal.
 
+### Use a mail client
+
+A mail client on the same computer can send and read messages too. Set up an account by
+hand:
+
+| Setting | Value |
+| --- | --- |
+| User name | `admin`, or a person's address such as `ana-123456` |
+| Password | The one for the web page |
+| Incoming mail | IMAP, server `127.0.0.1`, port 1143, no encryption |
+| Outgoing mail | SMTP, server `127.0.0.1`, port 2525, no encryption, normal password |
+| Message format | Plain text. HTML and attachments are refused |
+
+The address says who gets the message:
+
+| To | Address |
+| --- | --- |
+| A person listed in the directory | `ana-123456@user.aegis.mesh` |
+| A node | its node id, `@aegis.mesh` |
+| A node's administrator | `admin@`, its node id, `.aegis.mesh` |
+| A channel | `village@channel.aegis.mesh` |
+| A role | `medical@role.aegis.mesh` |
+| A role, about one area | `medical+8539540bfffffff@role.aegis.mesh`, with the area's [H3 cell](https://h3geo.org/) |
+| Nodes nearby | `2@hops.aegis.mesh`, for up to 2 hops away |
+
+Mail to a channel or a role goes to every node, where everyone can read it. The role and
+the area mark who it concerns, and people can set alerts for them.
+
+To choose the kind of message, start the subject with it in brackets, such as
+`[status] Water at noon`. Without a tag it is a chat message. The kinds are `sos`,
+`triage`, `reunification`, `status`, `chat` and `experiment`, and for people with a
+responder credential also `bulletin`, `responder-ops` and `sos-ack`. **`[sos]` sends a real
+emergency message.**
+
+Mail can have up to 16 recipients. If it can't be sent to one of them, it goes to nobody,
+and the mail client shows why. Each recipient gets a separate message, which takes its own
+time on a radio link.
+
 ## 5. Add a radio
 
 [Tested radios and TNCs](radios/index.md) lists the hardware that has been used on the air,

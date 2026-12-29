@@ -18,8 +18,14 @@
 //! | `<role>@role.D`, `<role>+<h3 cell>@role.D` | a role, optionally in an area |
 //! | `<n>@hops.D` | the neighbourhood within n hops |
 //!
-//! The class comes from an `X-Aegis-Class` header (default `chat`). Mail is
-//! signed and readable, like a message from the web page, unless the sender asks for
+//! The class comes from a tag at the start of the subject, such as `[bulletin] Water at
+//! noon`, or from an `X-Aegis-Class` header; without either it is `chat`. The tag is taken
+//! off for the journey, and IMAP shows it on every message that is not `chat`.
+//!
+//! Each recipient gets a message of their own. If one of them would be refused, nobody gets
+//! the mail.
+//!
+//! Mail is signed and readable, like a message from the web page, unless the sender asks for
 //! `Sensitivity: private` or `X-Aegis-Protection: encrypted`. That keeps it off amateur
 //! links; nothing encrypts it yet.
 //! Only plain text is accepted: a radio mesh cannot carry attachments, so they are

@@ -1956,13 +1956,8 @@ impl Node {
         sub: Submission,
         sender_name: Option<String>,
     ) -> Result<MessageRecord, HostError> {
-        let mut message = sub.normalise(by)?;
         let now = util::now_ms();
-        if let crate::message::Destination::Person { address, .. } = message.destination {
-            message.destination = self.find_person(address, now)?;
-        }
-        self.with_forwarder(|f, ctx| f.check_destination(ctx, &message.destination))
-            .map_err(|e| HostError::Refused(format!("destination: {e}")))?;
+        let message = self.prepare(by, sub, now)?;
         let rec = MessageRecord {
             id: MessageId::random(),
             seq: 0,
@@ -1984,6 +1979,51 @@ impl Node {
         });
         self.run_forwarder(ForwarderInput::Submitted(&rec));
         Ok(self.inner.store.get(&rec.id).unwrap_or(rec))
+    }
+
+    /// The message as it would be sent, after every check on it.
+    fn prepare(
+        &self,
+        by: &Principal,
+        sub: Submission,
+        now_ms: u64,
+    ) -> Result<Submission, HostError> {
+        let mut message = sub.normalise(by)?;
+        message.destination = self.resolve(message.destination, now_ms)?;
+        Ok(message)
+    }
+
+    /// Where a message to `d` goes, if this node can send it there.
+    fn resolve(
+        &self,
+        d: crate::message::Destination,
+        now_ms: u64,
+    ) -> Result<crate::message::Destination, HostError> {
+        let d = match d {
+            crate::message::Destination::Person { address, .. } => {
+                self.find_person(address, now_ms)?
+            }
+            d => d,
+        };
+        self.with_forwarder(|f, ctx| f.check_destination(ctx, &d))
+            .map_err(|e| HostError::Refused(format!("destination: {e}")))?;
+        Ok(d)
+    }
+
+    /// Whether [`Node::submit`] would accept this message, without sending it.
+    ///
+    /// # Errors
+    /// Why not, for the sender.
+    pub fn check_submission(&self, by: &Principal, sub: Submission) -> Result<(), HostError> {
+        self.prepare(by, sub, util::now_ms()).map(|_| ())
+    }
+
+    /// Whether a message to `d` can be sent from here.
+    ///
+    /// # Errors
+    /// Why not, for the sender.
+    pub fn check_destination(&self, d: crate::message::Destination) -> Result<(), HostError> {
+        self.resolve(d, util::now_ms()).map(|_| ())
     }
 
     /// The address that goes with a message `by` writes: theirs, if they are listed.

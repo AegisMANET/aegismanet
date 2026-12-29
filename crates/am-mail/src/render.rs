@@ -1,8 +1,8 @@
 //! Render stored messages as RFC 5322 mail for IMAP clients.
 
-use am_host::message::{Flow, Lifecycle, MessageRecord};
+use am_host::message::{Flow, Lifecycle, MessageClass, MessageRecord};
 
-use crate::address::{format_address, split_payload};
+use crate::address::{format_address, split_class_tag, split_payload};
 
 const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
 const MONTHS: [&str; 12] = [
@@ -124,7 +124,13 @@ pub fn encode_words(s: &str) -> String {
 #[must_use]
 pub fn render(r: &MessageRecord, domain: &str, known: bool) -> Rendered {
     let (subject, text) = split_payload(&r.message.content_type, &r.message.body);
-    let subject = clean(&subject);
+    let mut subject = clean(&subject);
+    // Mail clients don't show the class header. A chat message is tagged only if its own
+    // subject would read as another class.
+    let class = r.message.class;
+    if class != MessageClass::Chat || split_class_tag(&subject).is_some() {
+        subject = format!("[{}] {subject}", class.name());
+    }
     let from_addr = match &r.from_person {
         Some(a) if known => a.clone(),
         _ => format!("{}@{domain}", r.source_node),
@@ -145,7 +151,7 @@ pub fn render(r: &MessageRecord, domain: &str, known: bool) -> Rendered {
             encode_words(&from_name)
         },
         encode_words(&subject),
-        r.message.class.name(),
+        class.name(),
         state_name(&r.state),
     );
     let mut body = text.replace("\r\n", "\n").replace('\n', "\r\n");
@@ -212,6 +218,16 @@ mod tests {
             from(true),
             ("jane-123456".into(), "jane-123456@user.aegis.mesh".into())
         );
+        let subject = |class, body: &str| {
+            let mut r = r.clone();
+            r.message.class = class;
+            r.message.body = body.into();
+            render(&r, "aegis.mesh", true).subject
+        };
+        assert_eq!(subject(MessageClass::Chat, "hi"), "hi");
+        assert_eq!(subject(MessageClass::Bulletin, "Water"), "[bulletin] Water");
+        // A chat message can't pass for an SOS.
+        assert_eq!(subject(MessageClass::Chat, "[sos] hi"), "[chat] [sos] hi");
         assert_eq!(
             from(false),
             (
