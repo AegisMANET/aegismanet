@@ -92,6 +92,63 @@ pub struct ParsedMail {
     pub class: MessageClass,
     /// Requested protection, if the headers said.
     pub protection: Option<Protection>,
+    /// Who the headers name.
+    pub to: Recipients,
+}
+
+/// The recipients that everyone who gets the mail may see. Those of `Bcc` are never here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recipients {
+    /// `To`.
+    pub to: Vec<Destination>,
+    /// `Cc`.
+    pub cc: Vec<Destination>,
+}
+
+/// Most addresses taken from one `To` or `Cc`.
+const MAX_LISTED: usize = 16;
+
+/// The mesh addresses in a `To` or `Cc` value, without names. Others are left out: the
+/// mail doesn't go there.
+fn address_list(values: &str, domain: &str) -> Vec<Destination> {
+    let mut out: Vec<Destination> = Vec::new();
+    let mut item = String::new();
+    let mut quoted = false;
+    // `:` and `;` are of groups (`Team: a@x, b@y;`).
+    for c in values.chars().chain([',']) {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                item.push(c);
+            }
+            ',' | ':' | ';' if !quoted => {
+                let a = item.rsplit_once('<').map_or(item.as_str(), |(_, a)| a);
+                let a = a.trim().trim_end_matches('>');
+                if let Some(d) = parse_address(a, domain).filter(|_| listable(a)) {
+                    if !out.contains(&d) && out.len() < MAX_LISTED {
+                        out.push(d);
+                    }
+                }
+                item.clear();
+            }
+            c => item.push(c),
+        }
+    }
+    out
+}
+
+/// Whether an address can stand in a list without quotes.
+fn listable(a: &str) -> bool {
+    !a.contains(|c: char| c.is_whitespace() || c.is_control() || "<>()[],:;\"\\".contains(c))
+}
+
+/// An address as it travels, without the mail domain: `ana-123456@user`. Nodes may use
+/// different domains, and it is shorter.
+fn short(d: &Destination) -> String {
+    match d {
+        Destination::Node { id } => format!("{id}@node"),
+        d => format_address(d, "-").trim_end_matches(".-").to_string(),
+    }
 }
 
 /// Header fields, unfolded, in order, and the body as it came.
@@ -252,7 +309,7 @@ pub fn split_class_tag(subject: &str) -> Option<(MessageClass, &str)> {
 ///
 /// # Errors
 /// A reason suitable for an SMTP 554 reply.
-pub fn parse_mail(raw: &[u8]) -> Result<ParsedMail, String> {
+pub fn parse_mail(raw: &[u8], domain: &str) -> Result<ParsedMail, String> {
     let (h, body) = headers(raw);
     let ctype = header(&h, "Content-Type")
         .unwrap_or("text/plain")
@@ -314,7 +371,20 @@ pub fn parse_mail(raw: &[u8]) -> Result<ParsedMail, String> {
         let name = f.split('<').next()?.trim().trim_matches('"').trim();
         (!name.is_empty() && !name.contains('@')).then(|| decode_words(name))
     });
+    let list = |name: &str| {
+        let v: Vec<&str> = h
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        address_list(&v.join(","), domain)
+    };
+    let to = Recipients {
+        to: list("To"),
+        cc: list("Cc"),
+    };
     Ok(ParsedMail {
+        to,
         subject,
         from_name,
         text,
@@ -324,24 +394,72 @@ pub fn parse_mail(raw: &[u8]) -> Result<ParsedMail, String> {
 }
 
 /// Content type used for mail-shaped payloads: a subject line, a blank line, the text.
+/// Right under the subject, `To: ` and `Cc: ` lines may name all recipients, without the
+/// mail domain, so that the reader can answer everyone:
+///
+/// ```text
+/// Water at noon
+/// To: ana-123456@user, village@channel
+/// Cc: medical@role
+///
+/// Bring your own bottles.
+/// ```
 pub const MAIL_CONTENT_TYPE: &str = "text/x-aegis-mail; charset=utf-8";
 
-/// Payload text for a parsed mail.
+/// Payload text of a parsed mail for the recipient `d`. It lists the recipients unless `d`
+/// is the only one named, or the list would make the mail too long for its class: then
+/// the mail matters more.
 #[must_use]
-pub fn payload(m: &ParsedMail) -> String {
-    format!("{}\n\n{}", m.subject.replace(['\r', '\n'], " "), m.text)
+pub fn payload(m: &ParsedMail, d: &Destination) -> String {
+    let subject = m.subject.replace(['\r', '\n'], " ");
+    let plain = format!("{subject}\n\n{}", m.text);
+    if m.to.cc.is_empty() && (m.to.to.is_empty() || m.to.to == [d.clone()]) {
+        return plain;
+    }
+    let mut lists = String::new();
+    for (name, list) in [("To", &m.to.to), ("Cc", &m.to.cc)] {
+        if !list.is_empty() {
+            let all: Vec<String> = list.iter().map(short).collect();
+            lists.push_str(&format!("\n{name}: {}", all.join(", ")));
+        }
+    }
+    let full = format!("{subject}{lists}\n\n{}", m.text);
+    if full.len() > m.class.max_size() {
+        return plain;
+    }
+    full
 }
 
-/// Split a payload back into subject and text.
+/// Split a payload back into subject, listed recipients and text.
 #[must_use]
-pub fn split_payload<'a>(content_type: &str, body: &'a str) -> (String, &'a str) {
+pub fn split_payload<'a>(content_type: &str, body: &'a str) -> (String, Recipients, &'a str) {
+    let mut to = Recipients::default();
     if content_type.starts_with("text/x-aegis-mail") {
-        if let Some((s, t)) = body.split_once("\n\n") {
-            return (s.to_string(), t);
+        if let Some((head, text)) = body.split_once("\n\n") {
+            let mut subject = head;
+            // From the end, so that only the lines right above the blank one count.
+            while let Some((rest, line)) = subject.rsplit_once('\n') {
+                let read = |v: &str| {
+                    v.split(", ")
+                        .take(MAX_LISTED)
+                        .filter(|a| listable(a))
+                        .filter_map(|a| parse_address(&format!("{a}.-"), "-"))
+                        .collect()
+                };
+                if let Some(v) = line.strip_prefix("To: ") {
+                    to.to = read(v);
+                } else if let Some(v) = line.strip_prefix("Cc: ") {
+                    to.cc = read(v);
+                } else {
+                    break;
+                }
+                subject = rest;
+            }
+            return (subject.to_string(), to, text);
         }
     }
     let first: String = body.lines().next().unwrap_or("").chars().take(60).collect();
-    (first, body)
+    (first, to, body)
 }
 
 #[cfg(test)]
@@ -391,20 +509,80 @@ mod tests {
     #[test]
     fn parses_plain_and_qp() {
         let raw = "From: \"Ana\" <ana@x>\r\nSubject: Water\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\nX-Aegis-Class: reunification\r\n\r\nAgua en la escuela=\r\n caf=C3=A9\r\n";
-        let m = parse_mail(raw.as_bytes()).unwrap();
+        let m = parse_mail(raw.as_bytes(), D).unwrap();
         assert_eq!(m.subject, "Water");
         assert_eq!(m.from_name.as_deref(), Some("Ana"));
         assert_eq!(m.text, "Agua en la escuela café");
         assert_eq!(m.class, MessageClass::Reunification);
-        let p = payload(&m);
-        let (s, t) = split_payload(MAIL_CONTENT_TYPE, &p);
+        let p = payload(&m, &Destination::Neighbourhood { hops: 1 });
+        let (s, to, t) = split_payload(MAIL_CONTENT_TYPE, &p);
         assert_eq!((s.as_str(), t), ("Water", "Agua en la escuela café"));
+        assert_eq!(to, Recipients::default());
+    }
+
+    #[test]
+    fn recipients_travel_with_mail_to_several() {
+        let ana = parse_address("ana-123456@user.aegis.mesh", D).unwrap();
+        let mail = |head: &str, text: &str| {
+            parse_mail(
+                format!("Subject: Water\r\n{head}\r\n\r\n{text}").as_bytes(),
+                D,
+            )
+            .unwrap()
+        };
+        let id = "00112233445566778899aabbccddeeff";
+        let m = mail(
+            &format!(
+                "To: \"Ruiz, Ana\" <ana-123456@user.aegis.mesh>, bob@example.com,\r\n {id}@aegis.mesh\r\nCc: Team: village@channel.aegis.mesh, medical@role.aegis.mesh;\r\nBcc: jane-123456@user.aegis.mesh"
+            ),
+            "At noon.",
+        );
+        let p = payload(&m, &ana);
+        assert_eq!(
+            p,
+            format!("Water\nTo: ana-123456@user, {id}@node\nCc: village@channel, medical@role\n\nAt noon.")
+        );
+        let (s, to, t) = split_payload(MAIL_CONTENT_TYPE, &p);
+        assert_eq!((s.as_str(), &to, t), ("Water", &m.to, "At noon."));
+        // One recipient: nothing to list. Someone in Bcc sees who it was written to.
+        let m = mail("To: ana-123456@user.aegis.mesh", "At noon.");
+        assert_eq!(payload(&m, &ana), "Water\n\nAt noon.");
+        let village = Destination::Channel {
+            name: "village".into(),
+        };
+        assert_eq!(
+            payload(&m, &village),
+            "Water\nTo: ana-123456@user\n\nAt noon."
+        );
+        // The mail goes without the list rather than not at all.
+        let long = "x".repeat(MessageClass::Chat.max_size() - 10);
+        let m = mail("To: ana-123456@user.aegis.mesh", &long);
+        assert_eq!(payload(&m, &village), format!("Water\n\n{long}"));
+    }
+
+    #[test]
+    fn a_list_from_the_mesh_holds_only_addresses() {
+        let (s, to, t) = split_payload(
+            MAIL_CONTENT_TYPE,
+            "Hi\nTo: a@channel, b\rX: y@channel, c d@channel, <e@channel>, f@example.com\n\nCc: x@role\n\nok",
+        );
+        assert_eq!(s, "Hi");
+        assert_eq!(
+            to.to,
+            [Destination::Channel { name: "a".into() }],
+            "{:?}",
+            to.to
+        );
+        assert_eq!((to.cc.len(), t), (0, "Cc: x@role\n\nok"));
+        // Plain messages have no lists.
+        let (_, to, t) = split_payload("text/plain", "Hi\nTo: a@channel\n\nok");
+        assert_eq!((to.to.len(), t), (0, "Hi\nTo: a@channel\n\nok"));
     }
 
     #[test]
     fn a_tag_in_the_subject_sets_the_class() {
         let parse = |head: &str| {
-            let m = parse_mail(format!("{head}\r\n\r\nx").as_bytes()).unwrap();
+            let m = parse_mail(format!("{head}\r\n\r\nx").as_bytes(), D).unwrap();
             (m.class, m.subject)
         };
         for (head, class, subject) in [
@@ -443,7 +621,7 @@ mod tests {
             )
             .into_bytes();
             raw.extend_from_slice(body);
-            parse_mail(&raw).map(|m| m.text)
+            parse_mail(&raw, D).map(|m| m.text)
         };
         let latin = "; charset=ISO-8859-1";
         assert_eq!(
@@ -496,18 +674,23 @@ mod tests {
         }
         let m = parse_mail(
             b"From: =?iso-8859-1?Q?Jos=E9?= <jose@x>\r\nSubject: =?utf-8?Q?Ni=C3=B1os?=\r\n =?utf-8?Q?_bien?=\r\n\r\nok",
+            D,
         )
         .unwrap();
         assert_eq!(m.from_name.as_deref(), Some("José"));
         assert_eq!(m.subject, "Niños bien");
         // Header text sent raw, in the older style.
-        let m = parse_mail(b"Subject: Caf\xe9\r\n\r\nok").unwrap();
+        let m = parse_mail(b"Subject: Caf\xe9\r\n\r\nok", D).unwrap();
         assert_eq!(m.subject, "Café");
     }
 
     #[test]
     fn refuses_html_and_attachments() {
-        assert!(parse_mail(b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n").is_err());
-        assert!(parse_mail(b"Content-Type: text/html\r\n\r\n<p>hi</p>").is_err());
+        assert!(parse_mail(
+            b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n",
+            D
+        )
+        .is_err());
+        assert!(parse_mail(b"Content-Type: text/html\r\n\r\n<p>hi</p>", D).is_err());
     }
 }

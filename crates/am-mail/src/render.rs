@@ -1,6 +1,6 @@
 //! Render stored messages as RFC 5322 mail for IMAP clients.
 
-use am_host::message::{Flow, Lifecycle, MessageClass, MessageRecord};
+use am_host::message::{Destination, Flow, Lifecycle, MessageClass, MessageRecord};
 
 use crate::address::{format_address, split_class_tag, split_payload};
 
@@ -76,8 +76,12 @@ pub struct Rendered {
     pub subject: String,
     /// From display name and address.
     pub from: (String, String),
-    /// To address.
-    pub to: String,
+    /// To addresses.
+    pub to: Vec<String>,
+    /// Cc addresses.
+    pub cc: Vec<String>,
+    /// The recipient of this copy, for its sender only, if the others were not told.
+    pub bcc: Vec<String>,
     /// Message-ID.
     pub message_id: String,
     /// Date header value.
@@ -123,7 +127,7 @@ pub fn encode_words(s: &str) -> String {
 /// here: only then is the message from their address, so that a reply always has a way.
 #[must_use]
 pub fn render(r: &MessageRecord, domain: &str, known: bool) -> Rendered {
-    let (subject, text) = split_payload(&r.message.content_type, &r.message.body);
+    let (subject, listed, text) = split_payload(&r.message.content_type, &r.message.body);
     let mut subject = clean(&subject);
     // Mail clients don't show the class header. A chat message is tagged only if its own
     // subject would read as another class.
@@ -140,11 +144,26 @@ pub fn render(r: &MessageRecord, domain: &str, known: bool) -> Rendered {
         Flow::Outbound => r.owner.as_deref().unwrap_or("me"),
         Flow::Inbound => "mesh node",
     }));
-    let to = format_address(&r.message.destination, domain);
+    let addresses = |l: &[Destination]| -> Vec<String> {
+        l.iter().map(|d| format_address(d, domain)).collect()
+    };
+    let me = format_address(&r.message.destination, domain);
+    let (mut to, cc) = (addresses(&listed.to), addresses(&listed.cc));
+    let mut bcc = Vec::new();
+    if to.is_empty() && cc.is_empty() {
+        to.push(me);
+    } else if r.flow == Flow::Outbound && !to.contains(&me) && !cc.contains(&me) {
+        bcc.push(me);
+    }
+    let recipients: String = [("To", &to), ("Cc", &cc), ("Bcc", &bcc)]
+        .into_iter()
+        .filter(|(_, l)| !l.is_empty())
+        .map(|(name, l)| format!("{name}: <{}>\r\n", l.join(">,\r\n <")))
+        .collect();
     let message_id = format!("<{}@{domain}>", r.id);
     let date = rfc5322_date(r.created_ms);
     let header = format!(
-        "Date: {date}\r\nFrom: {} <{from_addr}>\r\nTo: <{to}>\r\nSubject: {}\r\nMessage-ID: {message_id}\r\nX-Aegis-Class: {}\r\nX-Aegis-State: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n",
+        "Date: {date}\r\nFrom: {} <{from_addr}>\r\n{recipients}Subject: {}\r\nMessage-ID: {message_id}\r\nX-Aegis-Class: {}\r\nX-Aegis-State: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n",
         if from_name.is_ascii() {
             format!("\"{}\"", from_name.replace('"', "'"))
         } else {
@@ -164,6 +183,8 @@ pub fn render(r: &MessageRecord, domain: &str, known: bool) -> Rendered {
         subject,
         from: (from_name, from_addr),
         to,
+        cc,
+        bcc,
         message_id,
         date,
     }
@@ -172,23 +193,10 @@ pub fn render(r: &MessageRecord, domain: &str, known: bool) -> Rendered {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use am_host::message::{
-        Destination, MessageClass, MessageId, OriginLabel, Protection, Submission,
-    };
+    use am_host::message::{MessageId, OriginLabel, Protection, Submission};
 
-    #[test]
-    fn header_text_is_encoded_only_when_it_must_be() {
-        assert_eq!(encode_words("Water"), "Water");
-        assert_eq!(encode_words("Café"), "=?utf-8?B?Q2Fmw6k=?=");
-        let long = "Niños y mañanas en la escuela, ".repeat(5);
-        let e = encode_words(&long);
-        assert!(e.split(' ').all(|w| w.len() <= 75), "{e}");
-        assert_eq!(crate::address::decode_words(&e), long);
-    }
-
-    #[test]
-    fn mail_is_from_the_person_when_a_reply_can_reach_them() {
-        let r = MessageRecord {
+    fn record(body: &str) -> MessageRecord {
+        MessageRecord {
             id: MessageId([0; 16]),
             seq: 0,
             flow: Flow::Inbound,
@@ -205,14 +213,29 @@ mod tests {
                 lifetime_s: None,
                 protection: Protection::Signed,
                 content_type: "text/plain".into(),
-                body: "hi".into(),
+                body: body.into(),
                 region: None,
             },
             label: OriginLabel::Unlabelled,
             created_ms: 0,
             updated_ms: 0,
             state: Lifecycle::Received,
-        };
+        }
+    }
+
+    #[test]
+    fn header_text_is_encoded_only_when_it_must_be() {
+        assert_eq!(encode_words("Water"), "Water");
+        assert_eq!(encode_words("Café"), "=?utf-8?B?Q2Fmw6k=?=");
+        let long = "Niños y mañanas en la escuela, ".repeat(5);
+        let e = encode_words(&long);
+        assert!(e.split(' ').all(|w| w.len() <= 75), "{e}");
+        assert_eq!(crate::address::decode_words(&e), long);
+    }
+
+    #[test]
+    fn mail_is_from_the_person_when_a_reply_can_reach_them() {
+        let r = record("hi");
         let from = |known| render(&r, "aegis.mesh", known).from;
         assert_eq!(
             from(true),
@@ -235,6 +258,24 @@ mod tests {
                 format!("{}@aegis.mesh", "ab".repeat(16))
             )
         );
+    }
+
+    #[test]
+    fn every_recipient_is_shown_and_bcc_only_to_the_sender() {
+        let mut r = record("Hi\nTo: ana-123456@user, b@channel\nCc: medical@role\n\nok");
+        r.message.content_type = crate::address::MAIL_CONTENT_TYPE.into();
+        let m = render(&r, "aegis.mesh", true);
+        assert!(
+            m.header.contains("\r\nTo: <ana-123456@user.aegis.mesh>,\r\n <b@channel.aegis.mesh>\r\nCc: <medical@role.aegis.mesh>\r\nSubject: Hi\r\n"),
+            "{}",
+            m.header
+        );
+        assert_eq!((m.bcc.len(), m.text.as_str()), (0, "ok\r\n"));
+        r.flow = Flow::Outbound;
+        let m = render(&r, "aegis.mesh", true);
+        assert!(m
+            .header
+            .contains("\r\nBcc: <village@channel.aegis.mesh>\r\n"));
     }
 
     #[test]

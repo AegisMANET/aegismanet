@@ -6,6 +6,7 @@
   `[status] Water at noon`. The mail client also shows them on received messages.
 - Mail to several recipients goes to all of them, or to nobody if one is refused. Before,
   the rest could be dropped while the mail client said it was sent.
+- **Reply all works:** mail to several recipients shows everyone in To and Cc.
 - The [quick start](docs/quick-start.md#use-a-mail-client) explains how to set up a mail
   client, and the addresses for people, nodes, channels, roles and nodes nearby.
 

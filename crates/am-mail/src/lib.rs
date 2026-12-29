@@ -23,7 +23,8 @@
 //! off for the journey, and IMAP shows it on every message that is not `chat`.
 //!
 //! Each recipient gets a message of their own. If one of them would be refused, nobody gets
-//! the mail.
+//! the mail. Mail to several carries the `To` and `Cc` lists, never `Bcc`, so that the
+//! reader can answer everyone.
 //!
 //! Mail is signed and readable, like a message from the web page, unless the sender asks for
 //! `Sensitivity: private` or `X-Aegis-Protection: encrypted`. That keeps it off amateur
