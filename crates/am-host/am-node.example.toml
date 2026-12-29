@@ -99,7 +99,7 @@ roles = []                  # roles this node receives for, such as ["medical"]
 persist = true              # keep carried messages on disk across restarts
 # Lifetime caps in seconds, per class, never longer than the class default.
 # lifetime_s = { chat = 43200 }             # unicast
-# fanout_lifetime_s = { chat = 21600 }      # channel, role, neighbourhood (default chat 6 h, bulletin 24 h)
+# fanout_lifetime_s = { chat = 21600 }      # channel, role, neighbourhood (default chat 6 h, bulletin and responder-ops 24 h)
 
 # Credential roots (trust model level 2). A signed-in person's role credentials must
 # chain to one of these. Without any, persons get no roles from credentials.

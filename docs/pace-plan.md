@@ -57,8 +57,8 @@ If a radio link is already running, step A starts by itself. These points are ea
   [Radio licensing](design/radio-licensing.md#messages-for-people-without-a-license).
 - **Keep messages short.** Everyone in range shares the channel, and the slowest radio links
   hold long messages back for a faster link.
-- **Know how long messages wait.** By default, a chat message to one node expires after 24
-  hours, one to a channel after 6 hours, and an SOS after 72 hours. If it still matters, send
+- **Know how long messages wait.** By default, a chat message to one node expires after a
+  week, one to a channel after 6 hours, and an SOS after a week. If it still matters, send
   it again or use the next step.
 
 You are responsible for operating legally where you are.

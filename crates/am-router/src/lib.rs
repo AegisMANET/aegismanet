@@ -278,7 +278,7 @@ impl Default for RouterConfig {
 pub const fn default_fanout_lifetime_s(c: MessageClass) -> u32 {
     match c {
         MessageClass::Chat => 6 * 3600,
-        MessageClass::Bulletin => 24 * 3600,
+        MessageClass::Bulletin | MessageClass::ResponderOps => 24 * 3600,
         other => other.default_lifetime_s(),
     }
 }
@@ -378,12 +378,16 @@ mod tests {
         assert_eq!((c.copies, c.renew_copies_s), (8, 7200));
         assert_eq!(c.fanout_copies, 32);
         assert_eq!(c.lifetime_cap_s(MessageClass::Chat, true), 6 * 3600);
-        assert_eq!(c.lifetime_cap_s(MessageClass::Chat, false), 24 * 3600);
+        assert_eq!(c.lifetime_cap_s(MessageClass::Chat, false), 7 * 24 * 3600);
+        assert_eq!(
+            c.lifetime_cap_s(MessageClass::ResponderOps, true),
+            24 * 3600
+        );
         let c: RouterConfig =
             toml::from_str("lifetime_s = { chat = 600, sos = 999999999 }").unwrap();
         assert_eq!(c.lifetime_cap_s(MessageClass::Chat, false), 600);
         // Never longer than the class allows.
-        assert_eq!(c.lifetime_cap_s(MessageClass::Sos, false), 72 * 3600);
+        assert_eq!(c.lifetime_cap_s(MessageClass::Sos, false), 7 * 24 * 3600);
         assert_eq!(c.radio_caps, RadioCaps::default());
         let m = c.radio_caps.routing_matrix();
         let none = dtn_core::AirCost::NONE;
