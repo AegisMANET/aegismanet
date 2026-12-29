@@ -760,13 +760,14 @@ async fn stations_meet_on_a_channel_with_collisions() {
         sense_ms: 300,
     };
     let (ns, log) = nodes_on(6, lossless(), "", medium).await;
-    until("most contacts", 100, || {
+    // Chance decides who collides. In 60 runs it took 32 to 148 s and 36 to 75 frames.
+    until("most contacts", 240, || {
         let open: usize = ns.iter().map(open_contacts).sum();
         (open >= 24).then_some(())
     })
     .await;
     let sent = log.lock().unwrap().len();
-    assert!(sent <= 70, "{sent} frames for 24 of 30 contact sides");
+    assert!(sent <= 100, "{sent} frames for 24 of 30 contact sides");
     for n in &ns {
         n.shutdown();
     }
