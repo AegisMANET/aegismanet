@@ -514,6 +514,10 @@ pub struct MessageRecord {
     /// Sender display name, if the sender gave one.
     #[serde(default)]
     pub sender_name: Option<String>,
+    /// Address of the person who wrote it, if they are listed in the directory. The
+    /// sending node vouches for it, not the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_person: Option<String>,
     /// The normalised submission.
     pub message: Submission,
     /// The originator's label for amateur links: set by the node where the message was

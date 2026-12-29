@@ -20,6 +20,7 @@
 //! | 10 | check of the delivery receipt, 12-byte string (`am_crypto::receipt_check`) | the destination signs its receipt |
 //!
 //! | 11 | a bundle sent on to the node where its reader is now, as it was signed: byte string | an ordinary message |
+//! | 12 | handle of the person who wrote it (`name-123456`), text | not listed in the directory |
 //!
 //! **Mail sent on.** Mail for a person who has moved goes on from the node (or gateway) it
 //! was addressed to in a new bundle to the person's node. That carries the whole first
@@ -43,6 +44,7 @@
 //! A legacy bundle ([`Form::Legacy`]) carries the same message as JSON.
 
 use am_crypto::RECEIPT_CHECK_LEN;
+use am_host::am_identity::Handle;
 use am_host::message::{
     Destination, MessageClass as HostClass, MessageId, OriginLabel, Protection as HostProtection,
     Submission,
@@ -69,6 +71,9 @@ pub(crate) struct Payload {
     /// The bundle sent on in this one; empty for an ordinary message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sent_on: Vec<u8>,
+    /// Handle of the person who wrote it.
+    #[serde(skip)]
+    pub writer: Option<Handle>,
 }
 
 const DEFAULT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
@@ -94,6 +99,7 @@ const P_ENCRYPTED: u8 = 8;
 const P_LABEL: u8 = 9;
 const P_RECEIPT: u8 = 10;
 const P_SENT_ON: u8 = 11;
+const P_WRITER: u8 = 12;
 
 /// Encode `p` as the payload of `w` (whose form, destination, tier and lifetime are
 /// set).
@@ -150,7 +156,8 @@ fn encode_cbor(p: &Payload, w: &WireBundle) -> Result<Vec<u8>, EncError> {
         + u64::from(m.protection == HostProtection::Encrypted)
         + u64::from(p.label.code().is_some())
         + u64::from(p.receipt.is_some())
-        + u64::from(!p.sent_on.is_empty());
+        + u64::from(!p.sent_on.is_empty())
+        + u64::from(p.writer.is_some());
     let mut e = minicbor::Encoder::new(Vec::with_capacity(m.body.len() + 32));
     e.map(fields)?;
     e.u8(P_MID)?.bytes(&p.mid.0)?;
@@ -227,6 +234,9 @@ fn encode_cbor(p: &Payload, w: &WireBundle) -> Result<Vec<u8>, EncError> {
     if !p.sent_on.is_empty() {
         e.u8(P_SENT_ON)?.bytes(&p.sent_on)?;
     }
+    if let Some(h) = &p.writer {
+        e.u8(P_WRITER)?.str(h.as_str())?;
+    }
     Ok(e.into_writer())
 }
 
@@ -250,6 +260,7 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
     let mut label = OriginLabel::Unlabelled;
     let mut receipt = None;
     let mut sent_on = Vec::new();
+    let mut writer = None;
     for _ in 0..n {
         match d.u8()? {
             P_MID => mid = <[u8; 16]>::try_from(d.bytes()?).ok().map(MessageId),
@@ -301,6 +312,7 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
             }
             P_RECEIPT => receipt = <[u8; RECEIPT_CHECK_LEN]>::try_from(d.bytes()?).ok(),
             P_SENT_ON => sent_on = d.bytes()?.to_vec(),
+            P_WRITER => writer = Handle::parse(d.str()?).ok(),
             _ => d.skip()?,
         }
     }
@@ -339,6 +351,7 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
         created_ms: w.created_ms,
         receipt,
         sent_on,
+        writer,
     }))
 }
 
@@ -450,6 +463,7 @@ mod tests {
             created_ms: 1_765_000_000_000,
             receipt: None,
             sent_on: Vec::new(),
+            writer: None,
         }
     }
 
@@ -491,6 +505,21 @@ mod tests {
         let plain = round_trip(&p, WireDst::Node(n));
         p.receipt = Some([9; RECEIPT_CHECK_LEN]);
         assert_eq!(round_trip(&p, WireDst::Node(n)), plain + 14);
+    }
+
+    #[test]
+    fn the_writer_costs_their_handle_and_two_bytes() {
+        let n = [0xab; 16];
+        let mut p = chat(Destination::Node { id: node_hex(&n) });
+        let plain = round_trip(&p, WireDst::Node(n));
+        p.writer = Some(Handle::parse("jane-123456").unwrap());
+        assert_eq!(round_trip(&p, WireDst::Node(n)), plain + 2 + 11);
+        // Not a handle: the message counts, its writer does not.
+        let mut w = bundle(WireDst::Node(n), Vec::new(), 7);
+        w.payload = encode(&p, &w);
+        *w.payload.last_mut().unwrap() = b'<';
+        let got = decode(&w).unwrap();
+        assert_eq!((got.writer, got.message.body), (None, p.message.body));
     }
 
     #[test]

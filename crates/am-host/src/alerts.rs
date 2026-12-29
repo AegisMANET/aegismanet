@@ -259,6 +259,7 @@ mod tests {
             source_node: "AB".repeat(16),
             owner: None,
             sender_name: Some("Shelter 3".into()),
+            from_person: None,
             message: Submission {
                 class,
                 priority: Some(class.default_tier()),

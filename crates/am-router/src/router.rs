@@ -272,6 +272,7 @@ use am_catalog::beacon::{peek as peek_beacon, tag as view_tag, BeaconCache, View
 use std::path::{Path, PathBuf};
 
 use am_crypto::{NodeKey, RECEIPT_CHECK_LEN};
+use am_host::am_identity::Handle;
 use am_host::caps::{CarrierClass as HostCarrier, InterfaceKind};
 use am_host::driver::FrameMeta;
 use am_host::forwarder::{
@@ -1397,6 +1398,7 @@ fn record(p: &Payload, src: NodeId, flow: Flow, now: u64) -> MessageRecord {
         source_node: hex(src),
         owner: None,
         sender_name: p.sender_name.clone(),
+        from_person: p.writer.as_ref().map(Handle::address),
         message: p.message.clone(),
         label: p.label,
         created_ms: p.created_ms,
@@ -1642,6 +1644,7 @@ impl Router {
         on.message.body.clear();
         on.message.region = None;
         on.sender_name = None;
+        on.from_person = None;
         on.created_ms = now;
         self.stats.sent_on += 1;
         self.originate(ctx, &on, bytes, now)
@@ -4529,6 +4532,10 @@ impl Router {
             created_ms: meta.created.0,
             receipt,
             sent_on,
+            writer: rec
+                .from_person
+                .as_deref()
+                .and_then(|a| Handle::parse_address(a).ok()),
         };
         let mut w = WireBundle {
             public: self.public,
@@ -6645,6 +6652,7 @@ mod tests {
             created_ms: now,
             receipt: None,
             sent_on: Vec::new(),
+            writer: None,
         };
         let mut w = WireBundle {
             public: author.public(),

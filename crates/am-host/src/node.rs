@@ -1884,7 +1884,7 @@ impl Node {
                     actions: rule.actions.clone(),
                     id: r.id,
                     class: r.message.class,
-                    sender_name: r.sender_name.clone(),
+                    sender_name: r.sender_name.clone().or_else(|| r.from_person.clone()),
                     excerpt: crate::alerts::excerpt(&r.message.body),
                 })
                 .collect()
@@ -1970,6 +1970,7 @@ impl Node {
             source_node: self.inner.node_id.clone(),
             owner: Some(by.name.clone()),
             sender_name,
+            from_person: self.listed_address(by),
             label: self.label_for(by),
             message,
             created_ms: now,
@@ -1983,6 +1984,17 @@ impl Node {
         });
         self.run_forwarder(ForwarderInput::Submitted(&rec));
         Ok(self.inner.store.get(&rec.id).unwrap_or(rec))
+    }
+
+    /// The address that goes with a message `by` writes: theirs, if they are listed.
+    fn listed_address(&self, by: &Principal) -> Option<String> {
+        let p = by.person.as_ref()?;
+        self.inner
+            .directory
+            .local()
+            .iter()
+            .any(|e| e.identity_id == p.identity_id && e.listed && !e.forgotten)
+            .then(|| p.address.clone())
     }
 
     /// Where a message to `address`, written at `now_ms`, goes.

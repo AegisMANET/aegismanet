@@ -89,6 +89,9 @@ it to the same place once and keeps its own copy, in case the person comes back.
 *Delivered* means that the mail reached the node it was addressed to. It does not say that
 the person has read it, or that it has reached the node they moved to.
 
+A message names the person who wrote it, if they are listed in the directory, so that
+others can answer them. The node they wrote it at vouches for that, not the person.
+
 ### Priority
 
 There are three tiers. **SOS** goes before **Responder**, and Responder goes before

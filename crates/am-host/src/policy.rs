@@ -344,6 +344,7 @@ mod tests {
             source_node: String::new(),
             owner: None,
             sender_name: None,
+            from_person: None,
             message: Submission {
                 class,
                 priority: None,

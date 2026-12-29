@@ -653,7 +653,11 @@ impl Session {
         }
         for k in select_set(set, &self.values(uid)) {
             let rec = &mb.msgs[k];
-            let r = render(rec, &self.domain);
+            let known = rec
+                .from_person
+                .as_deref()
+                .is_some_and(|a| self.node.check_person(a).is_ok());
+            let r = render(rec, &self.domain, known);
             let mut parts = Vec::new();
             let mut set_seen = false;
             for item in &list {
