@@ -129,6 +129,16 @@ async fn smtp_submit_then_imap_read() {
     .await;
     let r = s.line().await;
     assert!(r.starts_with("250 2.0.0 queued"), "{r}");
+    // Like a message from the web page: it may cross amateur links.
+    let sent = n.messages(&am_host::store::Query::default());
+    let mail = sent
+        .iter()
+        .find(|r| r.message.body.contains("at the school"))
+        .unwrap();
+    assert_eq!(
+        mail.message.protection,
+        am_host::message::Protection::Signed
+    );
     // HTML is refused at submission.
     s.send("MAIL FROM:<ana@example>").await;
     s.line().await;
