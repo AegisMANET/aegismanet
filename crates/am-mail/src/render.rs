@@ -119,13 +119,18 @@ pub fn encode_words(s: &str) -> String {
     words.join(" ")
 }
 
-/// Render a record.
+/// Render a record. `known` says whether mail to the person who wrote it can be sent from
+/// here: only then is the message from their address, so that a reply always has a way.
 #[must_use]
-pub fn render(r: &MessageRecord, domain: &str) -> Rendered {
+pub fn render(r: &MessageRecord, domain: &str, known: bool) -> Rendered {
     let (subject, text) = split_payload(&r.message.content_type, &r.message.body);
     let subject = clean(&subject);
-    let from_addr = format!("{}@{domain}", r.source_node);
-    let from_name = clean(r.sender_name.as_deref().unwrap_or(match r.flow {
+    let from_addr = match &r.from_person {
+        Some(a) if known => a.clone(),
+        _ => format!("{}@{domain}", r.source_node),
+    };
+    let handle = r.from_person.as_deref().and_then(|a| a.split('@').next());
+    let from_name = clean(r.sender_name.as_deref().or(handle).unwrap_or(match r.flow {
         Flow::Outbound => r.owner.as_deref().unwrap_or("me"),
         Flow::Inbound => "mesh node",
     }));
@@ -161,6 +166,9 @@ pub fn render(r: &MessageRecord, domain: &str) -> Rendered {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use am_host::message::{
+        Destination, MessageClass, MessageId, OriginLabel, Protection, Submission,
+    };
 
     #[test]
     fn header_text_is_encoded_only_when_it_must_be() {
@@ -170,6 +178,47 @@ mod tests {
         let e = encode_words(&long);
         assert!(e.split(' ').all(|w| w.len() <= 75), "{e}");
         assert_eq!(crate::address::decode_words(&e), long);
+    }
+
+    #[test]
+    fn mail_is_from_the_person_when_a_reply_can_reach_them() {
+        let r = MessageRecord {
+            id: MessageId([0; 16]),
+            seq: 0,
+            flow: Flow::Inbound,
+            source_node: "ab".repeat(16),
+            owner: None,
+            sender_name: None,
+            from_person: Some("jane-123456@user.aegis.mesh".into()),
+            message: Submission {
+                class: MessageClass::Chat,
+                priority: None,
+                destination: Destination::Channel {
+                    name: "village".into(),
+                },
+                lifetime_s: None,
+                protection: Protection::Signed,
+                content_type: "text/plain".into(),
+                body: "hi".into(),
+                region: None,
+            },
+            label: OriginLabel::Unlabelled,
+            created_ms: 0,
+            updated_ms: 0,
+            state: Lifecycle::Received,
+        };
+        let from = |known| render(&r, "aegis.mesh", known).from;
+        assert_eq!(
+            from(true),
+            ("jane-123456".into(), "jane-123456@user.aegis.mesh".into())
+        );
+        assert_eq!(
+            from(false),
+            (
+                "jane-123456".into(),
+                format!("{}@aegis.mesh", "ab".repeat(16))
+            )
+        );
     }
 
     #[test]

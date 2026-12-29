@@ -2019,7 +2019,8 @@ const views = {
     const when = (m) => new Date(m.created_ms).toLocaleString();
     const dest = (d) => d.kind === "person" ? d.address : d.kind === "node" ? nodeRef(d.id, "node ") : d.kind === "channel" ? "#" + d.name : d.kind === "role" ? "role " + d.role
       : d.kind === "area" ? "area " + d.cell : "nearby (" + d.hops + " hop" + (d.hops === 1 ? "" : "s") + ")";
-    const from = (m) => m.sender_name ? [m.sender_name, " ", el("span", { class: "muted" }, nodeRef(m.source_node, "at "))] : nodeRef(m.source_node);
+    const who = (m) => [m.sender_name, (m.from_person || "").split("@")[0]].filter(Boolean).join(" · ");
+    const from = (m) => who(m) ? [who(m), " ", el("span", { class: "muted" }, nodeRef(m.source_node, "at "))] : nodeRef(m.source_node);
     const pending = (m) => m.state.state === "queued" || m.state.state === "forwarded";
     const state = (m) => m.state.state + (m.state.state === "forwarded" ? " (" + m.state.links + ")" : m.state.reason ? ": " + m.state.reason : "");
     const cancel = (m) => pending(m) && m.message.class !== "sos"

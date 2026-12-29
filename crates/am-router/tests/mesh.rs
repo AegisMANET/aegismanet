@@ -1125,6 +1125,18 @@ async fn mail_to_a_person_waits_at_their_node() {
     assert!(
         matches!(&mail[0].message.destination, Destination::Person { address: x, .. } if *x == address)
     );
+    // Her answer says who wrote it, as long as she is listed.
+    let person = jane.person.clone().unwrap();
+    for listed in [true, false] {
+        b.set_listed(&person, listed);
+        let to = Destination::Node {
+            id: a.node_id().into(),
+        };
+        let rec = b.submit(&jane, msg(to, "on my way"), None).unwrap();
+        let got = until("her answer", || a.message(&rec.id)).await;
+        assert_eq!(got.from_person, listed.then(|| address.clone()));
+        assert_eq!(rec.from_person, got.from_person);
+    }
     for n in [a, b] {
         n.shutdown();
     }

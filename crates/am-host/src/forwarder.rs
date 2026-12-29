@@ -321,6 +321,7 @@ impl FloodTest {
             source_node: b.source_node.clone(),
             owner: None,
             sender_name: b.sender_name.clone(),
+            from_person: None,
             message: b.message.clone(),
             label: Default::default(),
             created_ms: b.created_ms,
