@@ -257,6 +257,59 @@ async fn mail_goes_to_every_recipient_or_to_none() {
     n.shutdown();
 }
 
+/// Everyone who gets a mail sees who else did, so that they can answer all of them.
+#[tokio::test]
+async fn recipients_see_each_other() {
+    let (n, ana) = node().await;
+    let (sl, sp) = listener().await;
+    let (il, ip) = listener().await;
+    tokio::spawn(am_mail::smtp::run(n.clone(), sl, "aegis.mesh".into()));
+    tokio::spawn(am_mail::imap::run(n.clone(), il, "aegis.mesh".into()));
+    let mut s = Client::connect(sp).await;
+    s.line().await;
+    let plain = base64::engine::general_purpose::STANDARD.encode(format!("\0{ana}\0secret"));
+    s.send(&format!("AUTH PLAIN {plain}")).await;
+    assert!(s.line().await.starts_with("235"));
+    s.send("MAIL FROM:<ana@example>").await;
+    s.line().await;
+    let me = n.node_id().to_string();
+    for to in [&format!("{me}@aegis.mesh"), "village@channel.aegis.mesh"] {
+        s.send(&format!("RCPT TO:<{to}>")).await;
+        assert!(s.line().await.starts_with("250"));
+    }
+    s.send("DATA").await;
+    s.line().await;
+    s.send(&format!(
+        "Subject: Water\r\nTo: {me}@aegis.mesh,\r\n Village <village@channel.aegis.mesh>\r\n\r\nAt noon.\r\n."
+    ))
+    .await;
+    assert!(s.line().await.starts_with("250"));
+
+    let mut c = Client::connect(ip).await;
+    c.line().await;
+    c.send(&format!("a1 LOGIN {ana} secret")).await;
+    c.until("a1 OK").await;
+    c.send("a2 SELECT INBOX").await;
+    c.until("a2 OK").await;
+    c.send("a3 FETCH 1 (ENVELOPE BODY.PEEK[HEADER.FIELDS (TO)] BODY.PEEK[TEXT])")
+        .await;
+    let f = c.until("a3 OK").await;
+    assert!(
+        f.contains(&format!(
+            "To: <{me}@aegis.mesh>,\r\n <village@channel.aegis.mesh>\r\n"
+        )),
+        "{f}"
+    );
+    assert!(
+        f.contains(&format!(
+            "((NIL NIL \"{me}\" \"aegis.mesh\")(NIL NIL \"village\" \"channel.aegis.mesh\")) NIL NIL NIL"
+        )),
+        "{f}"
+    );
+    assert!(f.contains("\r\nAt noon.\r\n"), "{f}");
+    n.shutdown();
+}
+
 /// Mail in an older character set keeps its accents, sent as raw bytes.
 #[tokio::test]
 async fn latin_1_mail_keeps_its_accents() {

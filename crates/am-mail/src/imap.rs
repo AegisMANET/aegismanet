@@ -704,13 +704,30 @@ fn addr(name: &str, address: &str) -> String {
     )
 }
 
+/// An address list of the envelope.
+fn addrs(list: &[String]) -> String {
+    if list.is_empty() {
+        return "NIL".into();
+    }
+    let each: String = list
+        .iter()
+        .map(|a| {
+            let one = addr("", a);
+            one[1..one.len() - 1].to_string()
+        })
+        .collect();
+    format!("({each})")
+}
+
 fn envelope(r: &Rendered) -> String {
     let from = addr(&r.from.0, &r.from.1);
     format!(
-        "({} {} {from} {from} {from} {} NIL NIL NIL {})",
+        "({} {} {from} {from} {from} {} {} {} NIL {})",
         qs(&r.date),
         nstring(&encode_words(&r.subject)),
-        addr("", &r.to),
+        addrs(&r.to),
+        addrs(&r.cc),
+        addrs(&r.bcc),
         qs(&r.message_id)
     )
 }
@@ -729,9 +746,13 @@ fn literal(s: &str) -> String {
 
 fn header_fields(header: &str, fields: &[String], not: bool) -> String {
     let mut out = String::new();
+    let mut listed = false;
     for line in header.split("\r\n").filter(|l| !l.is_empty()) {
-        let name = line.split(':').next().unwrap_or("");
-        let listed = fields.iter().any(|f| f.eq_ignore_ascii_case(name));
+        // A line that starts with a space goes on with the field before it.
+        if !line.starts_with(' ') {
+            let name = line.split(':').next().unwrap_or("");
+            listed = fields.iter().any(|f| f.eq_ignore_ascii_case(name));
+        }
         if listed != not {
             out.push_str(line);
             out.push_str("\r\n");

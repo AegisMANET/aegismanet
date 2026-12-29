@@ -32,7 +32,8 @@
 //! Destinations: `[0, id]` a node, `[1, hops]` the neighbourhood, `[2, cell]` an area,
 //! `[3, name]` a channel, `[4, role]` or `[4, role, cell]` a role,
 //! `[5, tag]` a person at the bundle's node destination, by their recipient tag for the
-//! day the message was written (8 bytes). The address of the person stays out.
+//! day the message was written (8 bytes). The address of the person stays out, but
+//! the body of a mail to several recipients names them (see `am_mail::address`).
 //!
 //! Content type codes (a public dictionary; new codes are only ever added): 0
 //! `text/plain; charset=utf-8`, 1 `text/plain`, 2 `text/vnd.aegis.form; charset=utf-8`.

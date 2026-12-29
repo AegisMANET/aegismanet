@@ -366,6 +366,11 @@ Mail can have up to 16 recipients. If it can't be sent to one of them, it goes t
 and the mail client shows why. Each recipient gets a separate message, which takes its own
 time on a radio link.
 
+Everyone sees who is in To and Cc, so **Reply all** works. People in Bcc stay hidden from
+the others. The list counts towards the size limit of the message, and is left out if the
+mail would become too long with it. Like the text, it can be read by every node that
+carries the mail.
+
 ## 5. Add a radio
 
 [Tested radios and TNCs](radios/index.md) lists the hardware that has been used on the air,

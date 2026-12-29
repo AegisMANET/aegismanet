@@ -224,7 +224,7 @@ async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<(
                 } else if too_big {
                     format!("552 5.3.4 message too large; mesh messages are at most {max} bytes of text")
                 } else {
-                    deliver(&node, &p, &raw, std::mem::take(&mut rcpts))
+                    deliver(&node, &p, &raw, std::mem::take(&mut rcpts), domain)
                 };
                 from = None;
                 c.say(&reply).await?;
@@ -249,8 +249,14 @@ async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<(
 }
 
 /// Send one message to each recipient, or to none of them if any would be refused.
-fn deliver(node: &Node, p: &Principal, raw: &[u8], rcpts: Vec<Destination>) -> String {
-    let m = match parse_mail(raw) {
+fn deliver(
+    node: &Node,
+    p: &Principal,
+    raw: &[u8],
+    rcpts: Vec<Destination>,
+    domain: &str,
+) -> String {
+    let m = match parse_mail(raw, domain) {
         Ok(m) => m,
         Err(e) => return format!("554 5.6.1 {e}"),
     };
@@ -259,12 +265,12 @@ fn deliver(node: &Node, p: &Principal, raw: &[u8], rcpts: Vec<Destination>) -> S
         .map(|destination| Submission {
             class: m.class,
             priority: None,
+            body: payload(&m, &destination),
             destination,
             lifetime_s: None,
             // As from the web page: marked as encrypted, it would stay off amateur links.
             protection: m.protection.unwrap_or_default(),
             content_type: MAIL_CONTENT_TYPE.into(),
-            body: payload(&m),
             region: None,
         })
         .collect();
