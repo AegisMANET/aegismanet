@@ -13,6 +13,27 @@
 //! - a contact closes when its link goes down or the peer is silent for three refresh
 //!   intervals, and moves to another link to the same peer if there is one.
 //!
+//! ## Links that work one way only
+//!
+//! A firewall, or a network that drops one address family, can let a node hear a peer
+//! on a link that the peer cannot hear it on. So on links with per-contact hellos (all
+//! but the slow radio channels) a hello also says whether its sender hears the other
+//! node *on that link* ([`WireHello::hears`]):
+//!
+//! - A node greets a peer on every link of the contact's carrier that reaches it, once
+//!   per refresh interval, not only on the one the contact sends on. It answers at once
+//!   when it first hears the peer on a link, or when the peer says it does not hear it.
+//! - The contact moves to a better link only when the peer has said there that it hears
+//!   this node. It leaves a link where the peer has not said so for two refresh
+//!   intervals and 10 s, if there is another link where it has.
+//! - A link that failed this way is taken again only once the peer has confirmed it for
+//!   longer than that, so one stray packet does not bring it back.
+//! - With only one link to a peer there is nothing to choose, and it is used as before.
+//!   A hello without this field (an older router) counts as "I hear you".
+//! - Over the backbone, two nodes that are not both serving gateways exchange only
+//!   bundles addressed to each other, so a peer whose LAN link fails is still reached
+//!   and no local traffic crosses the internet.
+//!
 //! ## Node names
 //!
 //! A node's display name (`[node] name`) is part of discovery: when a contact opens,
@@ -326,6 +347,9 @@ const IDENT_OPEN_SHARE: f64 = 0.01;
 const IDENT_MIN_MS: u64 = 10_000;
 const IDENT_MAX_MS: u64 = 900_000;
 const HELLO_RETRY_MS: u64 = 3_000;
+/// How long a link that stopped working both ways is remembered as such while its peer
+/// is not heard there.
+const LINK_FAILED_MS: u64 = 3_600_000;
 /// Most hellos sent to a station that does not answer before it is left heard-only.
 const HELLO_TRIES: u8 = 5;
 /// On radio channels, the share of the link's airtime allowance that refresh hellos may
@@ -527,6 +551,56 @@ struct LinkInfo {
     /// When to send an ident out of turn, to a station that wrote to us and that we
     /// cannot place.
     ident_due_ms: Option<u64>,
+    /// Which peers hear us here (see "Links that work one way only").
+    both_ways: BTreeMap<NodeId, BothWays>,
+}
+
+/// What this node and a peer know about hearing each other on one link.
+#[derive(Debug, Clone, Copy, Default)]
+struct BothWays {
+    /// Last sealed frame from the peer here.
+    heard_ms: Option<u64>,
+    /// Our last hello to it here: when, and whether it said that we hear the peer.
+    told: Option<(u64, bool)>,
+    /// The peer's hellos here said that it hears us: since when without a gap, and last.
+    confirmed: Option<(u64, u64)>,
+    /// When a contact last left this link because the peer no longer heard us here.
+    failed: Option<u64>,
+    /// The peer has said that it does not hear us here since then.
+    deaf_since: Option<u64>,
+    deaf_logged: bool,
+}
+
+impl BothWays {
+    /// The peer's hello here said whether it hears us.
+    fn said(&mut self, hears: bool, now: u64, window: u64) {
+        if hears {
+            let since = match self.confirmed {
+                Some((since, last)) if now.saturating_sub(last) <= window => since,
+                _ => now,
+            };
+            self.confirmed = Some((since, now));
+            self.deaf_since = None;
+            self.deaf_logged = false;
+        } else {
+            self.confirmed = None;
+            self.deaf_since.get_or_insert(now);
+        }
+    }
+
+    /// The peer hears us here, by what it said within `window`.
+    fn works(&self, now: u64, window: u64) -> bool {
+        self.confirmed
+            .is_some_and(|(_, last)| now.saturating_sub(last) <= window)
+    }
+
+    /// Good enough to move a contact here: after a failure, one confirmation is not.
+    /// The peer goes on saying that it hears us for `window` after the last frame it
+    /// heard, so only a longer run shows that it heard another.
+    fn trusted(&self, now: u64, window: u64) -> bool {
+        self.works(now, window)
+            && (self.failed.is_none() || self.confirmed.is_some_and(|(a, b)| b - a > window))
+    }
 }
 
 /// Most short ids remembered per link.
@@ -2077,6 +2151,7 @@ impl Router {
             hello_bytes: HELLO_BYTES_GUESS,
             ident_wait_ms: 0,
             ident_due_ms: None,
+            both_ways: BTreeMap::new(),
         });
         info.queue = l.queue;
         info.duty_permille = l.envelope.duty_cycle_cap_permille.clamp(1, 1000);
@@ -2401,6 +2476,192 @@ impl Router {
             batches: self.links.get(link).is_some_and(|l| {
                 crate::radiolog::is_radio(l.carrier) && l.bitrate_bps > 0 && l.slots.is_none()
             }),
+            hears: None,
+        }
+    }
+
+    /// How long a peer's word that it hears us on a link holds.
+    fn both_ways_ms(&self) -> u64 {
+        self.cfg.hello_refresh_s * 2_000 + 10_000
+    }
+
+    /// Whether hellos on `link` say if their sender hears the other node there.
+    fn checks_both_ways(&self, link: &LinkId) -> bool {
+        self.links
+            .get(link)
+            .is_some_and(|l| !l.leaf && l.ident_every_ms.is_none())
+    }
+
+    /// Say in `wh`, a hello to `peer` on `link`, whether we hear the peer there.
+    fn say_hears(&mut self, wh: &mut WireHello, peer: NodeId, link: &LinkId, now: u64) {
+        if !self.checks_both_ways(link) {
+            return;
+        }
+        let window = self.both_ways_ms();
+        if let Some(l) = self.links.get_mut(link) {
+            let b = l.both_ways.entry(peer).or_default();
+            let hears = b.heard_ms.is_some_and(|t| now.saturating_sub(t) <= window);
+            b.told = Some((now, hears));
+            wh.hears = Some(hears);
+        }
+    }
+
+    /// A refresh hello to `key`'s peer on `link`, which need not be the contact's own, so
+    /// that both learn whether the link works both ways.
+    fn send_check(
+        &mut self,
+        key: (NodeId, CarrierClass),
+        link: &LinkId,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(h) = self.engine.refresh_hello(key.0, key.1, ts(now)) else {
+            return;
+        };
+        let mut wh = self.hello_to_wire(&h, link, now);
+        // The peer may not have heard our key on this link.
+        wh.public = Some(self.public);
+        self.say_hears(&mut wh, key.0, link, now);
+        self.send(link, key.0 .0, Body::Hello(wh), None, out);
+    }
+
+    /// Take in what a hello from `key`'s peer on `link` said about hearing us there, and
+    /// answer if the peer still has to learn that we hear it.
+    fn on_hears(
+        &mut self,
+        key: (NodeId, CarrierClass),
+        link: &LinkId,
+        hears: Option<bool>,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
+        if !self.checks_both_ways(link) {
+            return;
+        }
+        let window = self.both_ways_ms();
+        let Some(b) = self
+            .links
+            .get_mut(link)
+            .map(|l| l.both_ways.entry(key.0).or_default())
+        else {
+            return;
+        };
+        b.said(hears.unwrap_or(true), now, window);
+        let answer = hears.is_some()
+            && match b.told {
+                Some((_, true)) if hears == Some(true) => false,
+                Some((at, true)) => now.saturating_sub(at) >= HELLO_GUARD_MS,
+                _ => true,
+            };
+        if answer {
+            self.send_check(key, link, now, out);
+        }
+        self.settle_link(key, now);
+    }
+
+    /// Keep `key`'s contact on the best link that works both ways, if any does.
+    fn settle_link(&mut self, key: (NodeId, CarrierClass), now: u64) {
+        let Some(c) = self.contacts.get(&key) else {
+            return;
+        };
+        if c.kept || c.flight.is_some() {
+            return;
+        }
+        let from = c.link.clone();
+        let window = self.both_ways_ms();
+        let Some(cur) = self.links.get(&from) else {
+            return;
+        };
+        // Not known on a radio channel: it is left for a better link only.
+        let works = !self.checks_both_ways(&from)
+            || cur
+                .both_ways
+                .get(&key.0)
+                .is_some_and(|b| b.works(now, window));
+        let cur_rank = rank(cur.interface);
+        let best = self
+            .links
+            .iter()
+            .filter(|(id, l)| {
+                *id != &from
+                    && l.carrier == key.1
+                    && l.may_transmit
+                    && !l.leaf
+                    && l.ident_every_ms.is_none()
+                    && (!works || rank(l.interface) < cur_rank)
+                    && l.both_ways
+                        .get(&key.0)
+                        .is_some_and(|b| b.trusted(now, window))
+            })
+            .min_by_key(|(_, l)| rank(l.interface))
+            .map(|(id, _)| id.clone());
+        let Some(to) = best else {
+            return;
+        };
+        if works {
+            tracing::info!(peer = %hex(key.0), %from, %to, "contact moves to a better link");
+        } else {
+            tracing::info!(peer = %hex(key.0), %from, %to, "the peer does not hear us on this link: contact moves to one that works both ways");
+            if let Some(b) = self
+                .links
+                .get_mut(&from)
+                .and_then(|l| l.both_ways.get_mut(&key.0))
+            {
+                b.failed = Some(now);
+            }
+        }
+        if let Some(c) = self.contacts.get_mut(&key) {
+            c.link = to;
+            // Failures on the old link say nothing about this one.
+            c.failures = 0;
+            c.paused_until = 0;
+        }
+        self.engine.retry_unanswered(key.0, key.1, ts(now));
+    }
+
+    /// Check the links of every contact: greet its peer where a check is due, and move
+    /// the contact if its link stopped working both ways.
+    fn check_links(&mut self, now: u64, out: &mut Vec<Action>) {
+        let every = self.cfg.hello_refresh_s * 1000;
+        let keys: Vec<_> = self
+            .contacts
+            .iter()
+            .filter(|(_, c)| !c.kept && c.hello_rcvd_ms.is_some())
+            .map(|(k, c)| (*k, c.link.clone()))
+            .collect();
+        for (key, own) in keys {
+            let due: Vec<LinkId> = self
+                .links
+                .iter()
+                .filter(|(id, l)| {
+                    // The contact's own link gets its refresh hellos.
+                    **id != own
+                        && l.carrier == key.1
+                        && !l.leaf
+                        && l.ident_every_ms.is_none()
+                        && l.peers.contains_key(&key.0)
+                        && l.both_ways
+                            .get(&key.0)
+                            .and_then(|b| b.told)
+                            .is_none_or(|(at, _)| now.saturating_sub(at) >= every)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for link in due {
+                self.send_check(key, &link, now, out);
+            }
+            self.settle_link(key, now);
+        }
+        for (id, l) in &mut self.links {
+            for (peer, b) in &mut l.both_ways {
+                if !b.deaf_logged
+                    && b.deaf_since
+                        .is_some_and(|t| now.saturating_sub(t) >= 2 * every)
+                {
+                    b.deaf_logged = true;
+                    tracing::warn!(peer = %hex(*peer), link = %id, "we hear this peer but it does not hear us on this link: a firewall there may block our packets");
+                }
+            }
         }
     }
 
@@ -2416,7 +2677,8 @@ impl Router {
         let Some(hello) = self.ready_contact(peer, carrier, link, now) else {
             return;
         };
-        let wh = self.hello_to_wire(&hello, link, now);
+        let mut wh = self.hello_to_wire(&hello, link, now);
+        self.say_hears(&mut wh, peer, link, now);
         tracing::debug!(peer = %hex(peer), %link, "contact hello sent");
         self.send(link, peer.0, Body::Hello(wh), None, out);
         self.send_name(link, peer, out);
@@ -2908,6 +3170,7 @@ impl Router {
         if with_key {
             wh.public = Some(self.public);
         }
+        self.say_hears(&mut wh, key.0, &link, now);
         let Some(c) = self.contacts.get_mut(&key) else {
             return;
         };
@@ -2933,12 +3196,20 @@ impl Router {
                 self.close_contact(key, reason, now);
                 continue;
             }
-            // Move to another link that reaches the same peer on the same carrier.
+            // Move to another link that reaches the same peer on the same carrier, one
+            // where it hears us if there is one.
+            let window = self.both_ways_ms();
             let alt = self
                 .links
                 .iter()
                 .filter(|(_, l)| l.carrier == info.carrier && l.peers.contains_key(&key.0))
-                .min_by_key(|(_, l)| rank(l.interface))
+                .min_by_key(|(_, l)| {
+                    let works = l
+                        .both_ways
+                        .get(&key.0)
+                        .is_some_and(|b| b.works(now, window));
+                    (!works, rank(l.interface))
+                })
                 .map(|(id, _)| id.clone());
             self.close_contact(key, reason, now);
             if let Some(alt) = alt {
@@ -2966,8 +3237,10 @@ impl Router {
     }
 
     /// Note that `peer` was heard on `link`. A frame whose seal checked (`authentic`)
-    /// also keeps its contact alive and moves the contact to this link if it is
-    /// better; any frame could be a replay or carry a false sender.
+    /// also keeps its contact alive and, on a radio channel, moves the contact to this
+    /// link if it is better; elsewhere the peer must first say that it hears us here
+    /// (see "Links that work one way only"). Any other frame could be a replay or carry
+    /// a false sender.
     fn heard(
         &mut self,
         peer: NodeId,
@@ -2982,9 +3255,13 @@ impl Router {
         if !authentic {
             return Some(carrier);
         }
+        let checked = !info.leaf && info.ident_every_ms.is_none();
+        if checked {
+            info.both_ways.entry(peer).or_default().heard_ms = Some(now);
+        }
         if let Some(c) = self.contacts.get_mut(&(peer, carrier)) {
             c.last_heard_ms = now;
-            if &c.link != link && c.flight.is_none() {
+            if &c.link != link && c.flight.is_none() && !checked {
                 let cur = self
                     .links
                     .get(&c.link)
@@ -3719,6 +3996,7 @@ impl Router {
                 tracing::info!(peer = %hex(peer), link = %c.link, carrier = carrier_name(carrier), "contact open");
             }
         }
+        self.on_hears(key, link, wh.hears, now, out);
         if again {
             answer = self.contacts.get(&key).map(|c| c.link.clone());
         }
@@ -4806,6 +5084,7 @@ impl Router {
                 self.send_refresh(key, now, out);
             }
         }
+        self.check_links(now, out);
         self.broadcast_hellos(now, out);
         let mut pending_reports = Vec::new();
         let links: Vec<_> = self.links.keys().cloned().collect();
@@ -4834,6 +5113,14 @@ impl Router {
                 .map_or(silent_ms, |every| (every * 5 / 4) * 3 + 10_000);
             l.peers
                 .retain(|_, heard| now.saturating_sub(*heard) <= silent_here);
+            let peers = &l.peers;
+            // A failure is remembered while the peer is silent here, or the next stray
+            // frame would bring the contact back.
+            l.both_ways.retain(|p, b| {
+                peers.contains_key(p)
+                    || b.failed
+                        .is_some_and(|t| now.saturating_sub(t) < LINK_FAILED_MS)
+            });
             l.slot_mismatch
                 .retain(|_, at| now.saturating_sub(*at) < 3_600_000);
             l.called_by
@@ -5260,6 +5547,13 @@ impl Router {
             .filter(|l| crate::radiolog::is_radio(l.carrier) && l.bitrate_bps > 0)
             .map(|l| l.bitrate_bps)
         else {
+            // No airtime to reckon with on a wire: the ack is due from now.
+            for c in self.contacts.values_mut().filter(|c| &c.link == link) {
+                if let Some(f) = c.flight.as_mut().filter(|f| f.key == key) {
+                    f.sent = true;
+                    f.deadline_ms = f.deadline_ms.max(now + ACK_TIMEOUT_MS);
+                }
+            }
             return;
         };
         // Another station's frame of at most the MTU may hold the channel before ours
@@ -5631,15 +5925,21 @@ impl Router {
             } else {
                 Priority::Civilian
             };
-            // A backbone link carries bundles only between two serving gateways, and
-            // then only what the policy sends to exits: never local traffic.
-            if !l.may_transmit
-                || (l.interface == InterfaceKind::Backbone
-                    && !(self.serving && self.gateways.get(&key.0).is_some_and(|g| g.serving)))
-            {
+            if !l.may_transmit {
                 continue;
             }
-            let Some(offer) = self.engine.next_for_tier(key.0, key.1, tier, ts(now)) else {
+            // Between two serving gateways a backbone link carries what the policy sends
+            // to exits; between other nodes only bundles for the peer itself, which has no
+            // better link. Never other local traffic.
+            let direct_only = l.interface == InterfaceKind::Backbone
+                && !(self.serving && self.gateways.get(&key.0).is_some_and(|g| g.serving));
+            let offer = if direct_only {
+                self.engine
+                    .next_for_peer_itself(key.0, key.1, tier, ts(now))
+            } else {
+                self.engine.next_for_tier(key.0, key.1, tier, ts(now))
+            };
+            let Some(offer) = offer else {
                 continue;
             };
             if owes_hello {
@@ -6306,6 +6606,8 @@ impl Forwarder for Router {
                     "transmit": l.may_transmit,
                     "carries_names": l.names && !l.leaf,
                     "peers": l.peers.keys().map(|p| hex(*p)).collect::<Vec<_>>(),
+                    // Peers heard here that say they do not hear us here.
+                    "not_heard_by": l.both_ways.iter().filter(|(_, b)| b.deaf_since.is_some()).map(|(p, _)| hex(*p)).collect::<Vec<_>>(),
                     // The host's transmit queue and duty-cycle meter (issues 62, 63).
                     "queue": ctx.links.iter().find(|v| &v.id == id).map(|v| v.queue),
                     "why_not_transmitting": ctx.links.iter().find(|v| &v.id == id).filter(|v| !v.envelope.may_transmit).map(|v| v.envelope.reasons.join("; ")),
@@ -6620,6 +6922,29 @@ fn minute(now_ms: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_that_failed_is_not_taken_again_on_one_stray_hello() {
+        let window = 70_000;
+        let mut b = BothWays::default();
+        assert!(!b.trusted(0, window), "nothing said yet");
+        b.said(true, 0, window);
+        assert!(b.trusted(0, window), "the first time, at once");
+        assert!(!b.works(70_001, window), "its word expires");
+        b.failed = Some(80_000);
+        b.said(true, 100_000, window);
+        assert!(b.works(100_000, window) && !b.trusted(100_000, window));
+        // The next stray one comes too late to count with it.
+        b.said(true, 200_000, window);
+        assert!(!b.trusted(200_000, window));
+        // Until 70 s after it, the peer says so on the strength of that one frame.
+        b.said(true, 270_000, window);
+        assert!(!b.trusted(270_000, window));
+        b.said(true, 300_000, window);
+        assert!(b.trusted(300_000, window), "it heard another");
+        b.said(false, 301_000, window);
+        assert!(!b.works(301_000, window) && b.deaf_since == Some(301_000));
+    }
 
     #[test]
     fn mail_held_for_a_person_survives_a_restart_until_it_expires() {

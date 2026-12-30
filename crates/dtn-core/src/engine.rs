@@ -905,7 +905,23 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         if !self.peers[si].in_flight.is_empty() {
             return None;
         }
-        self.pick(si, tier, u32::MAX, now, None)
+        self.pick(si, tier, u32::MAX, now, None, false)
+    }
+
+    /// As [`Engine::next_for_tier`], but only a bundle whose destination is `peer`
+    /// itself: for a link that is not to carry anything else.
+    pub fn next_for_peer_itself(
+        &mut self,
+        peer: NodeId,
+        carrier: CarrierClass,
+        tier: Priority,
+        now: Timestamp,
+    ) -> Option<Offer> {
+        let si = self.slot(peer, carrier)?;
+        if !self.peers[si].in_flight.is_empty() {
+            return None;
+        }
+        self.pick(si, tier, u32::MAX, now, None, true)
     }
 
     /// Another bundle to send to `peer` over `carrier` together with those already in
@@ -923,7 +939,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         if self.peers[si].in_flight.is_full() {
             return None;
         }
-        self.pick(si, tier, max_size, now, None)
+        self.pick(si, tier, max_size, now, None, false)
     }
 
     /// Bundle `id`, already on its way to another neighbour, for `peer` over `carrier`
@@ -941,11 +957,11 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         if !self.peers[si].in_flight.is_empty() {
             return None;
         }
-        self.pick(si, Priority::Civilian, u32::MAX, now, Some(id))
+        self.pick(si, Priority::Civilian, u32::MAX, now, Some(id), false)
     }
 
-    /// The best bundle for the link in slot `si`, or `only` that one if it may go; now
-    /// in flight there.
+    /// The best bundle for the link in slot `si`, or `only` that one if it may go; with
+    /// `itself`, only one for that peer. It is now in flight there.
     fn pick(
         &mut self,
         si: usize,
@@ -953,6 +969,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         max_size: u32,
         now: Timestamp,
         only: Option<BundleId>,
+        itself: bool,
     ) -> Option<Offer> {
         let me = self.me;
         let reg = self.reg;
@@ -981,7 +998,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         let mut best: Option<Candidate> = None;
         let renewal = self.policy.renewal();
         for ((m, d), via) in self.store.iter_with_digest().zip(self.store.vias()) {
-            if only.is_some_and(|id| id != m.id) {
+            if only.is_some_and(|id| id != m.id) || (itself && !m.dst.is(peer)) {
                 continue;
             }
             if m.is_expired(now) || m.copies == 0 || busy_elsewhere(&m.id) {
@@ -1232,6 +1249,16 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
                     .size_cap(p.link.bitrate_bps, &p.link.air)
                     .is_none_or(|cap| m.size <= cap)
         })
+    }
+
+    /// Offer `peer` at once what was held back because it did not answer: the contact
+    /// moved to another link, and the failures were the old one's.
+    pub fn retry_unanswered(&mut self, peer: NodeId, carrier: CarrierClass, now: Timestamp) {
+        if let Some(i) = self.slot(peer, carrier) {
+            for d in self.peers[i].deferred.iter_mut().filter(|d| !d.refused) {
+                d.until = now;
+            }
+        }
     }
 
     /// The bundles held back on the link to `peer` over `carrier`.

@@ -25,6 +25,12 @@
 //! Beacons to a peer added by address carry one payload byte, [`ANSWER_ME`]: the peer
 //! answers with a beacon straight back, so it shows as answering even when it does not
 //! list this node and has nothing to send yet. Older nodes ignore the byte.
+//!
+//! Hearing a peer does not mean that it hears this node: a firewall may let IPv4 in and
+//! drop IPv6. So a discovered peer heard over both is asked for an answer at each of
+//! its addresses with every beacon. The answer carries [`ANSWER`], and frames go to an
+//! address that answered, IPv6 first; if none did (an older node does not send the
+//! byte), to IPv6 as before.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -51,6 +57,8 @@ const BEACON: u8 = 0x11;
 const DATA: u8 = 0x12;
 /// Beacon payload asking the receiver to answer with a unicast beacon.
 pub const ANSWER_ME: u8 = 0x01;
+/// Beacon payload of such an answer.
+pub const ANSWER: u8 = 0x02;
 /// Magic, kind, node id, session tag.
 pub const HEADER: usize = 2 + 1 + 16 + 4;
 
@@ -410,6 +418,21 @@ struct PeerAddrs {
     session: [u8; 4],
     v4: Option<(SocketAddr, Instant)>,
     v6: Option<(SocketAddr, Instant)>,
+    /// When it last answered us at its IPv4 and at its IPv6 address.
+    answered4: Option<Instant>,
+    answered6: Option<Instant>,
+}
+
+impl PeerAddrs {
+    const fn new(session: [u8; 4]) -> Self {
+        Self {
+            session,
+            v4: None,
+            v6: None,
+            answered4: None,
+            answered6: None,
+        }
+    }
 }
 
 /// Peer nodes and the addresses they were last heard from. Pure state, no I/O.
@@ -451,20 +474,12 @@ impl PeerTable {
                 Heard::Known
             }
             Some(p) => {
-                *p = PeerAddrs {
-                    session,
-                    v4: None,
-                    v6: None,
-                };
+                *p = PeerAddrs::new(session);
                 slot(p);
                 Heard::Restarted
             }
             None => {
-                let mut p = PeerAddrs {
-                    session,
-                    v4: None,
-                    v6: None,
-                };
+                let mut p = PeerAddrs::new(session);
                 slot(&mut p);
                 self.peers.insert(node, p);
                 Heard::New
@@ -472,16 +487,50 @@ impl PeerTable {
         }
     }
 
-    /// Where to send to `node`: its IPv6 link-local address if heard recently, else
-    /// IPv4.
+    /// `node` answered a beacon we sent straight to it, from `from`: it hears us there.
+    pub fn answered(&mut self, node: &[u8; 16], from: SocketAddr, now: Instant) {
+        if let Some(p) = self.peers.get_mut(node) {
+            if from.is_ipv6() {
+                p.answered6 = Some(now);
+            } else {
+                p.answered4 = Some(now);
+            }
+        }
+    }
+
+    /// The addresses `node` was heard from recently: IPv6 link-local, IPv4.
+    fn fresh(&self, p: &PeerAddrs, now: Instant) -> [Option<SocketAddr>; 2] {
+        [p.v6, p.v4].map(|e| {
+            e.filter(|(_, t)| now.saturating_duration_since(*t) <= self.ttl)
+                .map(|(a, _)| a)
+        })
+    }
+
+    /// Where to send to `node`, of the addresses it was heard from recently: its IPv6
+    /// link-local one, unless only the IPv4 one answers us.
     #[must_use]
     pub fn best(&self, node: &[u8; 16], now: Instant) -> Option<SocketAddr> {
         let p = self.peers.get(node)?;
-        let fresh = |e: Option<(SocketAddr, Instant)>| {
-            e.filter(|(_, t)| now.saturating_duration_since(*t) <= self.ttl)
-                .map(|(a, _)| a)
-        };
-        fresh(p.v6).or_else(|| fresh(p.v4))
+        let [v6, v4] = self.fresh(p, now);
+        let answers =
+            |t: Option<Instant>| t.is_some_and(|t| now.saturating_duration_since(t) <= self.ttl);
+        if v4.is_some() && answers(p.answered4) && !answers(p.answered6) {
+            return v4;
+        }
+        v6.or(v4)
+    }
+
+    /// Addresses to ask for an answer: both, of every node heard over IPv6 and IPv4.
+    #[must_use]
+    pub fn to_ask(&self, now: Instant) -> Vec<SocketAddr> {
+        self.peers
+            .values()
+            .filter_map(|p| match self.fresh(p, now) {
+                [Some(a), Some(b)] => Some([a, b]),
+                _ => None,
+            })
+            .flatten()
+            .collect()
     }
 
     /// Forget nodes with no fresh address; returns them.
@@ -854,6 +903,9 @@ impl Run {
             }
         }
         let now = Instant::now();
+        for a in self.table.to_ask(now) {
+            send(&self.shared, a, &ask).await;
+        }
         let ttl = self.ttl;
         self.answered
             .retain(|_, t| now.saturating_duration_since(*t) <= ttl);
@@ -872,8 +924,9 @@ impl Run {
         self.publish().await;
     }
 
-    /// Answer a beacon that asked for one, at most once per beacon interval per address.
-    async fn answer(&mut self, to: SocketAddr) {
+    /// Answer a beacon that asked for one, at most once per beacon interval per address,
+    /// from the discovery port if it came in there (`shared`).
+    async fn answer(&mut self, to: SocketAddr, shared: bool) {
         let now = Instant::now();
         let gap = Duration::from_secs(self.d.cfg.beacon_s.max(1)) / 2;
         if self
@@ -884,13 +937,16 @@ impl Run {
             return;
         }
         self.answered.insert(to, now);
-        let pkt = encode(false, &self.ctx.node_id, &self.session, &[]);
-        Via::Uni(self.uni.clone(), self.shared.clone())
-            .send(to, &pkt)
-            .await;
+        let pkt = encode(false, &self.ctx.node_id, &self.session, &[ANSWER]);
+        let via = if shared {
+            Via::Shared(self.shared.clone())
+        } else {
+            Via::Uni(self.uni.clone(), self.shared.clone())
+        };
+        via.send(to, &pkt).await;
     }
 
-    async fn packet(&mut self, p: &[u8], from: SocketAddr) {
+    async fn packet(&mut self, p: &[u8], from: SocketAddr, shared: bool) {
         let Some((h, payload)) = decode(p) else {
             return;
         };
@@ -899,7 +955,7 @@ impl Run {
         }
         let deliver = h.is_data() && payload.len() <= self.caps.mtu;
         if !h.is_data() && payload.first() == Some(&ANSWER_ME) {
-            self.answer(from).await;
+            self.answer(from, shared).await;
         }
         if let Some(f) = self
             .fixed
@@ -927,6 +983,9 @@ impl Run {
                 self.link_up(h.node).await;
             }
             Heard::Known => {}
+        }
+        if !h.is_data() && payload.first() == Some(&ANSWER) {
+            self.table.answered(&h.node, from, now);
         }
         let best = self.table.best(&h.node, now);
         if let Some((id, w)) = self.links.get(&h.node) {
@@ -991,22 +1050,22 @@ impl Run {
                 _ = beacon.tick() => self.beacon().await,
                 got = recv(s4, &mut buf4) => {
                     if let Ok((n, from)) = got {
-                        self.packet(&buf4[..n], from).await;
+                        self.packet(&buf4[..n], from, true).await;
                     }
                 }
                 got = recv(s6, &mut buf6) => {
                     if let Ok((n, from)) = got {
-                        self.packet(&buf6[..n], from).await;
+                        self.packet(&buf6[..n], from, true).await;
                     }
                 }
                 got = recv(u4.clone(), &mut ubuf4) => {
                     if let Ok((n, from)) = got {
-                        self.packet(&ubuf4[..n], from).await;
+                        self.packet(&ubuf4[..n], from, false).await;
                     }
                 }
                 got = recv(u6.clone(), &mut ubuf6) => {
                     if let Ok((n, from)) = got {
-                        self.packet(&ubuf6[..n], from).await;
+                        self.packet(&ubuf6[..n], from, false).await;
                     }
                 }
             }
@@ -1100,6 +1159,34 @@ mod tests {
         let t2 = t0 + Duration::from_secs(30);
         assert_eq!(t.expire(t2), vec![A]);
         assert_eq!(t.best(&A, t2), None);
+    }
+
+    #[test]
+    fn sends_over_ipv4_when_only_that_is_answered() {
+        let mut t = PeerTable::new(Duration::from_secs(15));
+        let t0 = Instant::now();
+        let v4: SocketAddr = "10.0.0.2:4717".parse().unwrap();
+        let v6: SocketAddr = "[fe80::1%4]:4717".parse().unwrap();
+        t.heard(A, [1; 4], v4, t0);
+        assert!(t.to_ask(t0).is_empty(), "nothing to choose");
+        t.heard(A, [1; 4], v6, t0);
+        assert_eq!(t.to_ask(t0), vec![v6, v4]);
+        // An older node answers without saying so: IPv6, as ever.
+        assert_eq!(t.best(&A, t0), Some(v6));
+        t.answered(&A, v4, t0);
+        assert_eq!(t.best(&A, t0), Some(v4));
+        t.answered(&A, v6, t0);
+        assert_eq!(t.best(&A, t0), Some(v6));
+        // IPv6 stops being answered while its multicast beacons still come in.
+        let t1 = t0 + Duration::from_secs(20);
+        t.heard(A, [1; 4], v6, t1);
+        t.heard(A, [1; 4], v4, t1);
+        t.answered(&A, v4, t1);
+        assert_eq!(t.best(&A, t1), Some(v4));
+        // The IPv4 address went quiet: IPv6 is all there is.
+        let t2 = t1 + Duration::from_secs(10);
+        t.heard(A, [1; 4], v6, t2);
+        assert_eq!(t.best(&A, t2 + Duration::from_secs(6)), Some(v6));
     }
 
     #[test]

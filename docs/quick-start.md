@@ -316,8 +316,16 @@ The web page has no encryption (TLS) yet, so leave it on `127.0.0.1`.
   wired network card. Use `wifi`, or name the card yourself, which virtual machines often
   need: `config = { port = 4717, interface = "eth0" }`. The command
   `am-node interfaces` lists the names.
-- **A firewall blocks UDP port 4717.** On Ubuntu with ufw: `sudo ufw allow 4717/udp`. On
-  a Mac, allow the connection when the system asks. On Windows, the package opens the port
+- **A firewall blocks UDP port 4717.** Nodes use both IPv4 and IPv6, so open the port for
+  both. On Ubuntu with ufw, `sudo ufw allow 4717/udp` does that. To allow only your own
+  network, add two rules, with your network's addresses in the first:
+
+  ```sh
+  sudo ufw allow from 192.168.1.0/24 to any port 4717 proto udp
+  sudo ufw allow from fe80::/10 to any port 4717 proto udp
+  ```
+
+  On a Mac, allow the connection when the system asks. On Windows, the package opens the port
   on private networks only, so set your network to **Private**.
 - **The network keeps its devices apart.** Hotel, office and guest Wi-Fi often do. Try a
   home router or a phone hotspot.
