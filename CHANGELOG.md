@@ -7,6 +7,14 @@
 - Mail to several recipients goes to all of them, or to nobody if one is refused. Before,
   the rest could be dropped while the mail client said it was sent.
 - **Reply all works:** mail to several recipients shows everyone in To and Cc.
+- **Local network links that work one way only:** if a firewall lets a node hear another
+  but not answer it, the two now use another link, or IPv4 instead of IPv6. Before, they
+  kept going back to the broken link and messages waited. The log names a neighbour that
+  does not hear this node. Update both nodes to get this.
+- A message that gets no answer on a local network or internet link no longer holds up the
+  others to that node for up to 10 minutes.
+- Two nodes connected over the internet that are not both gateways now deliver messages
+  addressed to each other over that connection.
 - The [quick start](docs/quick-start.md#use-a-mail-client) explains how to set up a mail
   client, and the addresses for people, nodes, channels, roles and nodes nearby.
 

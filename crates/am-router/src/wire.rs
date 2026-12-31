@@ -51,7 +51,8 @@
 //!   A hello ends with up to [`HELLO_VIEWS`] 4-byte view tags. If the last two are
 //!   [`AREA_TAG`] and a packed cell, they give the sender's area instead (8 bytes). A
 //!   router that predates this reads them as the tags of two views it does not know,
-//!   which has no effect, so it needs no new version.
+//!   which has no effect, so it needs no new version. In the same way [`HEARS_TAG`] or
+//!   [`DEAF_TAG`] says whether the sender hears the addressed station on this link.
 //! - **Bundle.** A flag byte says which optional fields follow; numbers are LEB128
 //!   varints; creation is 4 bytes of seconds since the Unix epoch and lifetime is
 //!   seconds; class and tier share no space with JSON any more. The originator's 32-byte
@@ -390,6 +391,10 @@ pub struct WireHello {
     /// Version 3: the sender reads batches ([`Body::Batch`]). It takes the room of one
     /// view tag.
     pub batches: bool,
+    /// Version 3, in a hello to one station on a link with per-contact hellos: whether
+    /// the sender hears that station on this link. `None` from a router that predates
+    /// it, and on radio channels. It takes the room of one view tag.
+    pub hears: Option<bool>,
 }
 
 /// Most view tags in a hello.
@@ -399,6 +404,11 @@ pub const AREA_TAG: [u8; 4] = *b"area";
 /// In place of a view tag in a hello: the sender reads batches and frames for several
 /// stations.
 pub const BATCH_TAG: [u8; 4] = *b"bshr";
+/// In place of a view tag in a hello: the sender hears the station it is addressed to on
+/// this link.
+pub const HEARS_TAG: [u8; 4] = *b"hear";
+/// In place of a view tag in a hello: it does not.
+pub const DEAF_TAG: [u8; 4] = *b"deaf";
 /// Most stations besides the one it is addressed to that a [`Body::Shared`] names.
 pub const ALSO_MAX: usize = 3;
 
@@ -1352,11 +1362,16 @@ impl Frame {
                 }
                 w.push(h.backbone_p);
                 let area = h.area.and_then(pack_area);
-                let extra = usize::from(h.batches) + if area.is_some() { 2 } else { 0 };
+                let extra = usize::from(h.batches)
+                    + usize::from(h.hears.is_some())
+                    + if area.is_some() { 2 } else { 0 };
                 let nv = h.views.len().min(HELLO_VIEWS - extra);
                 w.push(u8::try_from(nv + extra).unwrap_or(0));
                 for v in &h.views[..nv] {
                     w.extend_from_slice(v);
+                }
+                if let Some(hears) = h.hears {
+                    w.extend_from_slice(if hears { &HEARS_TAG } else { &DEAF_TAG });
                 }
                 if h.batches {
                     w.extend_from_slice(&BATCH_TAG);
@@ -1598,6 +1613,14 @@ impl Frame {
                 if batches {
                     views.pop();
                 }
+                let hears = match views.last() {
+                    Some(&HEARS_TAG) => Some(true),
+                    Some(&DEAF_TAG) => Some(false),
+                    _ => None,
+                };
+                if hears.is_some() {
+                    views.pop();
+                }
                 // Absent from a router that predates it.
                 let salt = r.u8();
                 Body::Hello(WireHello {
@@ -1618,6 +1641,7 @@ impl Frame {
                     views,
                     area,
                     batches,
+                    hears,
                 })
             }
             K_BATCH => {
@@ -1873,6 +1897,7 @@ impl Frame {
                     views,
                     area: None,
                     batches: false,
+                    hears: None,
                     summary,
                     salt: None,
                     channels,
@@ -3117,6 +3142,42 @@ mod tests {
         let at = plain.len() - 4 * 3 - 1;
         assert_eq!((plain[at], b[at]), (3, 4));
         assert_eq!(b[at + 5..at + 9], BATCH_TAG);
+    }
+
+    #[test]
+    fn a_hello_says_whether_it_hears_the_station_as_one_more_view_tag() {
+        let hello = |hears| Frame {
+            from: [1; 16],
+            to: [2; 16],
+            body: Body::Hello(WireHello {
+                session: 1,
+                views: vec![[7; 4]],
+                batches: true,
+                area: None,
+                hears,
+                ..WireHello::default()
+            }),
+        };
+        let plain = hello(None).encode();
+        for (hears, tag) in [(true, HEARS_TAG), (false, DEAF_TAG)] {
+            let f = hello(Some(hears));
+            let b = f.encode();
+            assert_eq!(Frame::decode(&b), Some(f));
+            // What a router that predates it reads: a tag count within bounds.
+            assert_eq!(b.len(), plain.len() + 4);
+            let at = plain.len() - 4 * 2 - 1;
+            assert_eq!((plain[at], b[at]), (2, 3));
+            assert_eq!(b[at + 5..at + 9], tag);
+        }
+        // Never more tags than an older router takes.
+        let mut full = hello(Some(true));
+        if let Body::Hello(h) = &mut full.body {
+            h.views = vec![[7; 4]; 4];
+        }
+        let Some(Body::Hello(h)) = Frame::decode(&full.encode()).map(|f| f.body) else {
+            panic!("not a hello");
+        };
+        assert_eq!((h.views.len(), h.hears, h.batches), (2, Some(true), true));
     }
 
     #[test]
