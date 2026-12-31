@@ -12,6 +12,12 @@
   they come and go. In a new node, `lan` works this way. Before, it used one wired
   interface. To change a node that you already have, set `kind = "lan-udp"` and
   `enabled = "auto"` for `lan`.
+- **Ad-hoc Wi-Fi leaves your other networks alone.** If you switch the `wifi-adhoc` driver
+  on, it waits until a Wi-Fi interface has been off every network for a minute, and gives
+  way when the interface joins another network. Before, it took the interface at once. To
+  use ad-hoc Wi-Fi now, disconnect that interface from its network. The driver also has
+  its own UDP port, 4718, so that it and `lan` no longer get each other's messages: update
+  all nodes that use it, and allow that port in a firewall.
 - On Linux, the Bluetooth driver finds an adapter that is plugged in or switched on later.
 - **Message kinds from a mail client:** start the subject with one, such as
   `[status] Water at noon`. The mail client also shows them on received messages.

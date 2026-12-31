@@ -12,8 +12,26 @@
 
 use crate::election::Bssid;
 
+/// What a Wi-Fi interface is doing now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkUse {
+    /// Not on any network, nor connecting to one.
+    Free,
+    /// On the network that this driver joined or hosts.
+    Ours,
+    /// On another network, or connecting to one; the text names it for the operator.
+    Other(String),
+}
+
 /// Wi-Fi control for one interface.
 pub trait WifiControl: Send + Sync + 'static {
+    /// The interface's name.
+    fn interface(&self) -> &str;
+    /// What the interface is doing. Only a [`NetworkUse::Free`] interface may be taken.
+    ///
+    /// # Errors
+    /// The backend cannot tell.
+    fn network_use(&self) -> Result<NetworkUse, String>;
     /// The backend can host the network.
     fn can_host(&self) -> bool;
     /// Hosts with this network name in range, or `None` if this backend cannot see
@@ -22,7 +40,7 @@ pub trait WifiControl: Send + Sync + 'static {
     /// # Errors
     /// The scan failed.
     fn scan(&self, ssid: &str) -> Result<Option<Vec<Bssid>>, String>;
-    /// Join the network.
+    /// Join the network, and stop hosting it if this node does.
     ///
     /// # Errors
     /// The join failed.
@@ -34,8 +52,6 @@ pub trait WifiControl: Send + Sync + 'static {
     fn host(&self, ssid: &str, channel: u8) -> Result<Bssid, String>;
     /// Leave or stop hosting, whichever applies.
     fn stop(&self);
-    /// Still on the network (joined or hosting), as far as the backend can tell.
-    fn connected(&self) -> bool;
 }
 
 /// Parse a MAC address such as `AA:BB:CC:DD:EE:FF`.
@@ -87,6 +103,53 @@ pub fn parse_nmcli_scan(out: &str, ssid: &str) -> Vec<Bssid> {
         .collect()
 }
 
+/// Read `nmcli -t -f GENERAL.STATE,GENERAL.CONNECTION device show` output. `None` if
+/// `NetworkManager` does not manage the interface, or the output makes no sense.
+#[must_use]
+pub fn parse_nmcli_use(out: &str, ours: &[&str]) -> Option<NetworkUse> {
+    let field = |name: &str| {
+        out.lines().find_map(|l| {
+            let f = nmcli_fields(l);
+            (f.len() >= 2 && f[0] == name).then(|| f[1..].join(":"))
+        })
+    };
+    let state = field("GENERAL.STATE")?;
+    let connection = field("GENERAL.CONNECTION").unwrap_or_default();
+    // NMDeviceState: 40 to 90 connecting, 100 connected, 110 disconnecting.
+    match state.split_whitespace().next()?.parse::<u32>().ok()? {
+        40..=110 if ours.contains(&connection.as_str()) => Some(NetworkUse::Ours),
+        40..=110 => Some(NetworkUse::Other(format!("connected to '{connection}'"))),
+        20 | 30 | 120 => Some(NetworkUse::Free),
+        _ => None,
+    }
+}
+
+/// Whether `ifconfig` output for one macOS interface says that it is on a network.
+#[must_use]
+pub fn parse_ifconfig_active(out: &str) -> Option<bool> {
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix("status:"))
+        .map(|s| s.trim() == "active")
+}
+
+/// What a Mac's Wi-Fi is doing. macOS hides the network's name, so this goes by the
+/// addresses: our network has no DHCP server and no router, so an address from one means
+/// another network. `joined`: this process joined our network and has not left it.
+#[must_use]
+pub fn mac_use(active: bool, addrs: &[std::net::IpAddr], joined: bool) -> NetworkUse {
+    use crate::netif::{scope_of, AddrScope};
+    let routed = addrs
+        .iter()
+        .any(|a| matches!(scope_of(a), AddrScope::Ipv4 | AddrScope::Ipv6));
+    if routed || (active && !joined) {
+        NetworkUse::Other("connected to another network".into())
+    } else if active {
+        NetworkUse::Ours
+    } else {
+        NetworkUse::Free
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::Nmcli;
 
@@ -94,7 +157,8 @@ pub use linux::Nmcli;
 mod linux {
     use std::process::Command;
 
-    use super::{parse_mac, parse_nmcli_scan, Bssid, WifiControl};
+    use super::{parse_mac, parse_nmcli_scan, parse_nmcli_use, Bssid, NetworkUse, WifiControl};
+    use crate::wifi_adhoc::NM_CONNECTION;
 
     const JOIN: &str = "aegismanet-join";
     const HOST: &str = "aegismanet-host";
@@ -151,6 +215,31 @@ mod linux {
     }
 
     impl WifiControl for Nmcli {
+        fn interface(&self) -> &str {
+            &self.iface
+        }
+
+        fn network_use(&self) -> Result<NetworkUse, String> {
+            let out = Self::run(&[
+                "-t",
+                "-f",
+                "GENERAL.STATE,GENERAL.CONNECTION",
+                "device",
+                "show",
+                &self.iface,
+            ])?;
+            Ok(
+                parse_nmcli_use(&out, &[NM_CONNECTION, JOIN, HOST]).unwrap_or_else(|| {
+                    // Something else manages it. An address means that it is in use.
+                    if crate::netif::by_name(&self.iface).is_some() {
+                        NetworkUse::Other("connected to a network outside NetworkManager".into())
+                    } else {
+                        NetworkUse::Free
+                    }
+                }),
+            )
+        }
+
         fn can_host(&self) -> bool {
             true
         }
@@ -196,14 +285,9 @@ mod linux {
         }
 
         fn stop(&self) {
-            for p in [JOIN, HOST] {
+            for p in [NM_CONNECTION, JOIN, HOST] {
                 let _ = Self::run(&["connection", "down", "id", p]);
             }
-        }
-
-        fn connected(&self) -> bool {
-            Self::run(&["-t", "-f", "NAME", "connection", "show", "--active"])
-                .is_ok_and(|o| o.lines().any(|l| l == JOIN || l == HOST))
         }
     }
 }
@@ -214,24 +298,49 @@ pub use mac::Networksetup;
 #[cfg(target_os = "macos")]
 mod mac {
     use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{Bssid, WifiControl};
+    use super::{mac_use, parse_ifconfig_active, Bssid, NetworkUse, WifiControl};
 
     /// `networksetup`: join only, without scanning.
     #[derive(Debug)]
     pub struct Networksetup {
         iface: String,
+        /// This process joined our network, and the Wi-Fi has not been off it since.
+        joined: AtomicBool,
     }
 
     impl Networksetup {
         /// Control `iface`.
         #[must_use]
         pub const fn new(iface: String) -> Self {
-            Self { iface }
+            Self {
+                iface,
+                joined: AtomicBool::new(false),
+            }
         }
     }
 
     impl WifiControl for Networksetup {
+        fn interface(&self) -> &str {
+            &self.iface
+        }
+
+        fn network_use(&self) -> Result<NetworkUse, String> {
+            let out = Command::new("/sbin/ifconfig")
+                .arg(&self.iface)
+                .output()
+                .map_err(|e| format!("cannot run ifconfig: {e}"))?;
+            let active = parse_ifconfig_active(&String::from_utf8_lossy(&out.stdout))
+                .ok_or_else(|| format!("ifconfig gives no status for {}", self.iface))?;
+            let addrs = crate::netif::by_name(&self.iface).map_or_else(Vec::new, |i| i.addrs);
+            let u = mac_use(active, &addrs, self.joined.load(Ordering::Relaxed));
+            if u != NetworkUse::Ours {
+                self.joined.store(false, Ordering::Relaxed);
+            }
+            Ok(u)
+        }
+
         fn can_host(&self) -> bool {
             false
         }
@@ -248,6 +357,7 @@ mod mac {
             // networksetup exits 0 on failure too, and prints the reason.
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if out.status.success() && text.is_empty() {
+                self.joined.store(true, Ordering::Relaxed);
                 Ok(())
             } else {
                 Err(text)
@@ -259,14 +369,6 @@ mod mac {
         }
 
         fn stop(&self) {}
-
-        /// macOS hides the current network's name too, so this goes by the address: on
-        /// a network with no DHCP server macOS self-assigns 169.254/16.
-        fn connected(&self) -> bool {
-            crate::netif::by_name(&self.iface)
-                .and_then(|i| i.ipv4())
-                .is_some_and(|a| a.is_link_local())
-        }
     }
 }
 
@@ -296,6 +398,56 @@ mod tests {
         );
         assert_eq!(parse_mac("aa:bb:cc"), None);
         assert_eq!(parse_mac("aa:bb:cc:dd:ee:ff:00"), None);
+    }
+
+    #[test]
+    fn nmcli_use() {
+        let u = |s: &str| parse_nmcli_use(s, &["aegismanet-join"]);
+        let other = |s: &str| Some(NetworkUse::Other(format!("connected to '{s}'")));
+        assert_eq!(
+            u("GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:Home\\: 5G\n"),
+            other("Home: 5G")
+        );
+        // Still connecting: taking it now would stop the connection from coming up.
+        assert_eq!(
+            u("GENERAL.STATE:50 (connecting (configuring))\nGENERAL.CONNECTION:Home\n"),
+            other("Home")
+        );
+        assert_eq!(
+            u("GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:aegismanet-join\n"),
+            Some(NetworkUse::Ours)
+        );
+        assert_eq!(
+            u("GENERAL.STATE:30 (disconnected)\nGENERAL.CONNECTION:\n"),
+            Some(NetworkUse::Free)
+        );
+        assert_eq!(
+            u("GENERAL.STATE:10 (unmanaged)\nGENERAL.CONNECTION:\n"),
+            None
+        );
+        assert_eq!(u(""), None);
+    }
+
+    #[test]
+    fn mac_wifi_use() {
+        let a = |s: &[&str]| s.iter().map(|x| x.parse().unwrap()).collect::<Vec<_>>();
+        let taken = |u| matches!(u, NetworkUse::Other(_));
+        assert_eq!(mac_use(false, &[], false), NetworkUse::Free);
+        assert_eq!(mac_use(false, &a(&["fe80::1"]), false), NetworkUse::Free);
+        // Associated, but DHCP has not answered yet.
+        assert!(taken(mac_use(true, &a(&["fe80::1"]), false)));
+        assert!(taken(mac_use(true, &a(&["192.168.1.4"]), false)));
+        let ours = a(&["fe80::1", "169.254.3.7"]);
+        assert_eq!(mac_use(true, &ours, true), NetworkUse::Ours);
+        // The user picked another network after we joined ours.
+        assert!(taken(mac_use(true, &a(&["192.168.1.4"]), true)));
+        assert!(taken(mac_use(true, &a(&["2001:db8::4"]), true)));
+        assert_eq!(
+            parse_ifconfig_active("en0:\n\tstatus: active\n"),
+            Some(true)
+        );
+        assert_eq!(parse_ifconfig_active("\tstatus: inactive\n"), Some(false));
+        assert_eq!(parse_ifconfig_active("en0: flags\n"), None);
     }
 
     #[test]
