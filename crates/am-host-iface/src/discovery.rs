@@ -260,6 +260,16 @@ mod dht {
     /// gateway with a home region also announces under its region's topic: SHA-1 of
     /// this text followed by the region's H3 index (8 bytes, big-endian).
     pub const TOPIC: &[u8] = b"aegismanet backbone gateways v1";
+    /// The BEP 5 topic of one node is SHA-1 of this text followed by its node id (16
+    /// bytes). The node announces there, and so do the nodes that hold its mail, so that
+    /// a sender who has only a mail address finds one that knows its ticket.
+    pub const NODE_TOPIC: &[u8] = b"aegismanet node v1";
+    /// How often one node's topic is searched, at most.
+    pub const NODE_SEARCH_EVERY: Duration = Duration::from_secs(5 * 60);
+    /// Node topics announced under, and searched, per round, at most.
+    const NODES_PER_ROUND: usize = 2;
+    /// Addresses from a node's topic asked for their ticket, at most.
+    const NODE_TICKETS: usize = 4;
     /// How often a serving gateway stores its ticket and, if it announces, announces.
     pub const PUBLISH_EVERY: Duration = Duration::from_secs(30 * 60);
     /// How often one gateway's key is looked up, at most.
@@ -286,6 +296,12 @@ mod dht {
         let mut b = TOPIC.to_vec();
         b.extend_from_slice(&region.to_bytes());
         Id::from(sha1(&b))
+    }
+
+    /// The topic of one node.
+    #[must_use]
+    pub fn node_topic(node: &[u8; 16]) -> Id {
+        Id::from(sha1(&[NODE_TOPIC, node].concat()))
     }
 
     fn sha1(b: &[u8]) -> [u8; 20] {
@@ -365,6 +381,23 @@ mod dht {
         Ok(b.build()?.as_async())
     }
 
+    /// Ask each address for its ticket.
+    async fn fetch_tickets(
+        addrs: impl IntoIterator<Item = SocketAddr>,
+        found: &Mutex<Vec<Found>>,
+        count: &std::sync::atomic::AtomicU64,
+    ) {
+        for a in addrs {
+            match crate::gwticket::fetch(a, TICKET_WAIT).await {
+                Ok(t) => {
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    found.lock().expect("lock").push((t, Some(a)));
+                }
+                Err(e) => tracing::debug!(%a, error = %e, "no ticket from a DHT address"),
+            }
+        }
+    }
+
     async fn save_nodes(dht: &mainline::async_dht::AsyncDht, path: Option<&std::path::Path>) {
         let Some(path) = path else { return };
         let nodes = sample(&dht.to_bootstrap().await);
@@ -397,6 +430,9 @@ mod dht {
         published_at: Option<tokio::time::Instant>,
         searched_at: Option<tokio::time::Instant>,
         asked: HashMap<PublicKey, tokio::time::Instant>,
+        /// Nodes announced under their own topics, and searched for there: when.
+        nodes_announced: HashMap<[u8; 16], tokio::time::Instant>,
+        nodes_searched: HashMap<[u8; 16], tokio::time::Instant>,
         /// This gateway's home region, if it has a position.
         region: Option<Cell>,
         /// Searches made, to take the neighbouring regions in turn.
@@ -450,6 +486,8 @@ mod dht {
                 published_at: None,
                 searched_at: None,
                 asked: HashMap::new(),
+                nodes_announced: HashMap::new(),
+                nodes_searched: HashMap::new(),
                 region: None,
                 searches: 0,
                 tried: Arc::default(),
@@ -493,6 +531,7 @@ mod dht {
         /// What was announced lapses from the DHT by itself.
         pub fn set_announce(&mut self, port: Option<u16>) {
             if port.is_some() && self.announce != port {
+                self.nodes_announced.clear();
                 self.published_at = None;
             }
             self.announce = port;
@@ -632,16 +671,65 @@ mod dht {
                         }
                     }
                 }
-                for a in addrs.into_iter().take(TOPIC_TICKETS) {
-                    match crate::gwticket::fetch(a, TICKET_WAIT).await {
-                        Ok(t) => {
-                            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            found.lock().expect("lock").push((t, Some(a)));
-                        }
-                        Err(e) => tracing::debug!(%a, error = %e, "no ticket from a DHT address"),
-                    }
-                }
+                fetch_tickets(addrs.into_iter().take(TOPIC_TICKETS), &found, &count).await;
             });
+        }
+
+        /// While announcing: announce under the topics of `nodes` too (this node and
+        /// those it holds mail for), a few per round, each every [`PUBLISH_EVERY`].
+        pub fn announce_nodes(&mut self, nodes: impl IntoIterator<Item = [u8; 16]>) {
+            self.nodes_announced
+                .retain(|_, t| t.elapsed() < PUBLISH_EVERY);
+            let Some(port) = self.announce else { return };
+            let due: Vec<[u8; 16]> = nodes
+                .into_iter()
+                .filter(|n| !self.nodes_announced.contains_key(n))
+                .take(NODES_PER_ROUND)
+                .collect();
+            for n in due {
+                self.nodes_announced.insert(n, tokio::time::Instant::now());
+                let dht = self.handle();
+                tokio::spawn(async move {
+                    if let Err(e) = dht.announce_peer(node_topic(&n), Some(port)).await {
+                        tracing::debug!(error = %e, "announcing a node on the DHT failed");
+                    }
+                });
+            }
+        }
+
+        /// Ask who announced under the topics of `nodes`, which cannot be reached
+        /// otherwise, and ask those for their tickets: a few per round, each at most
+        /// every [`NODE_SEARCH_EVERY`].
+        pub fn search_nodes(&mut self, nodes: impl IntoIterator<Item = [u8; 16]>) {
+            self.nodes_searched
+                .retain(|_, t| t.elapsed() < NODE_SEARCH_EVERY);
+            let due: Vec<[u8; 16]> = nodes
+                .into_iter()
+                .filter(|n| !self.nodes_searched.contains_key(n))
+                .take(NODES_PER_ROUND)
+                .collect();
+            for n in due {
+                self.nodes_searched.insert(n, tokio::time::Instant::now());
+                let dht = self.handle();
+                let found = self.found.clone();
+                let count = self.found_count.clone();
+                tokio::spawn(async move {
+                    use futures_lite::StreamExt as _;
+                    let mut addrs: Vec<SocketAddr> = Vec::new();
+                    let mut stream = dht.get_peers(node_topic(&n));
+                    while let Some(batch) = stream.next().await {
+                        for a in batch.into_iter().map(SocketAddr::V4) {
+                            if !addrs.contains(&a) {
+                                addrs.push(a);
+                            }
+                        }
+                        if addrs.len() >= NODE_TICKETS {
+                            break;
+                        }
+                    }
+                    fetch_tickets(addrs.into_iter().take(NODE_TICKETS), &found, &count).await;
+                });
+            }
         }
 
         /// Forget which keys were looked up and which topic addresses were asked, so
@@ -649,6 +737,7 @@ mod dht {
         #[cfg(test)]
         pub fn forget_asks(&mut self) {
             self.asked.clear();
+            self.nodes_searched.clear();
             self.searched_at = None;
             self.tried.lock().expect("lock").clear();
         }
@@ -858,5 +947,39 @@ mod dht_tests {
         assert_eq!(s.len(), NODES_KEPT);
         assert_eq!(s[0], all[0]);
         assert_eq!(s[NODES_KEPT - 1], all[96]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_is_found_by_its_id_through_the_one_that_holds_its_mail() {
+        let net = mainline::Testnet::builder(10).build().unwrap();
+        let sk = SigningKey::from_bytes(&[12; 32]);
+        let ticket = TicketBody {
+            key: sk.verifying_key().to_bytes(),
+            issued: 100,
+            endpoints: vec![b"192.0.2.9:7400".to_vec()],
+            peers: Vec::new(),
+            region: None,
+        }
+        .sign(|m| sk.sign(m).to_bytes())
+        .unwrap();
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = sock.local_addr().unwrap().port() - 1;
+        let slot = Arc::new(Mutex::new(Some(ticket.encode())));
+        tokio::spawn(crate::gwticket::serve(sock, slot));
+        let mut holder = Dht::start(&net.bootstrap, true, None).unwrap();
+        holder.set_announce(Some(port));
+        holder.announce_nodes([[7; 16]]);
+        let mut sender = Dht::start(&net.bootstrap, true, None).unwrap();
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            got.extend(sender.take());
+            if !got.is_empty() {
+                break;
+            }
+            sender.forget_asks();
+            sender.search_nodes([[7; 16]]);
+        }
+        assert!(got.iter().any(|(t, at)| *t == ticket && at.is_some()));
     }
 }

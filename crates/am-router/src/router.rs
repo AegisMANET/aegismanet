@@ -330,8 +330,9 @@ use crate::{PolicyKind, RouterConfig};
 /// Most bundles the engine can hold: about 5 MB on disk with short messages, 40 MB if
 /// every one is of the largest size.
 pub const STORE: usize = 8192;
-/// Most open contacts.
-pub const PEERS: usize = 64;
+/// Most open contacts. A node that others can reach over the internet holds mail for
+/// many of them and has a contact with each.
+pub const PEERS: usize = 512;
 /// The channel every router joins: neighbourhood destinations, bounded by hop limit.
 pub const NEIGHBOURHOOD: u32 = 0;
 
@@ -421,7 +422,7 @@ const GATEWAY_MAP_SKEW_MIN: u32 = 10;
 /// How often the backbone driver is told which nodes have messages waiting.
 const SOUGHT_EVERY_MS: u64 = 2_000;
 /// Nodes with messages waiting that it is told of, at most.
-const SOUGHT_MAX: usize = 32;
+const SOUGHT_MAX: usize = 128;
 /// Beacons waiting for this node's backbone driver, at most.
 const BEACONS_FOR_DRIVER: usize = 64;
 /// A partial frame is dropped once no piece of it has come for this long, or for 16
@@ -1156,6 +1157,8 @@ pub struct Router {
     beacons: BeaconCache,
     /// When the backbone driver was last told which nodes have messages waiting.
     sought_ms: u64,
+    /// Nodes connected over the internet that hold mail for others, and for whom.
+    keeps: HashMap<NodeId, Vec<NodeId>>,
     /// This gateway's own beacon, from the backbone driver, while serving.
     own_beacon: Vec<u8>,
     /// When each view last went to, or came from, each neighbour.
@@ -1571,6 +1574,7 @@ impl Router {
             names: BTreeMap::new(),
             beacons: BeaconCache::new(BEACONS_CARRIED),
             sought_ms: 0,
+            keeps: HashMap::new(),
             own_beacon: Vec::new(),
             beacon_sent: HashMap::new(),
             beacons_for_driver: Vec::new(),
@@ -2094,6 +2098,11 @@ impl Router {
                 g.sought.clear();
                 self.sought_ms = 0;
             }
+            self.keeps = g
+                .keeps
+                .iter()
+                .map(|(peer, held)| (NodeId(*peer), held.iter().copied().map(NodeId).collect()))
+                .collect();
             let serving = self.cfg.gateway && g.driver && g.serving;
             self.own_beacon = if serving {
                 g.beacon.clone()
@@ -5947,6 +5956,16 @@ impl Router {
                     .is_some_and(|l| l.may_transmit && l.interface != InterfaceKind::Backbone);
             self.engine.set_answering(key.0, key.1, answering);
         }
+        let waiting: HashSet<NodeId> = if self
+            .links
+            .values()
+            .any(|l| l.interface == InterfaceKind::Backbone)
+        {
+            let store = self.engine.store();
+            store.iter().filter_map(|m| m.dst.node()).collect()
+        } else {
+            HashSet::new()
+        };
         for key in keys {
             let Some(c) = self.contacts.get(&key) else {
                 continue;
@@ -5980,15 +5999,25 @@ impl Router {
             }
             // Between two serving gateways a backbone link carries what the policy sends
             // to exits; between other nodes only bundles for the peer itself, which has no
-            // better link. Never other local traffic.
-            let direct_only = l.interface == InterfaceKind::Backbone
-                && !(self.serving && self.gateways.get(&key.0).is_some_and(|g| g.serving));
-            let offer = if direct_only {
-                self.engine
-                    .next_for_peer_itself(key.0, key.1, tier, ts(now))
-            } else {
-                self.engine.next_for_tier(key.0, key.1, tier, ts(now))
-            };
+            // better link, and for the nodes it holds mail for. Never other local traffic.
+            let internet = l.interface == InterfaceKind::Backbone;
+            let direct_only =
+                internet && !(self.serving && self.gateways.get(&key.0).is_some_and(|g| g.serving));
+            let mut offer = None;
+            if !direct_only {
+                offer = self.engine.next_for_tier(key.0, key.1, tier, ts(now));
+            }
+            let kept = self.keeps.get(&key.0).map_or(&[][..], Vec::as_slice);
+            // Such a node may have hundreds of contacts, and a store too long to go
+            // through for each.
+            if internet
+                && offer.is_none()
+                && kept.iter().chain([&key.0]).any(|n| waiting.contains(n))
+            {
+                offer = self
+                    .engine
+                    .next_for_peer_or_kept(key.0, key.1, tier, kept, ts(now));
+            }
             let Some(offer) = offer else {
                 continue;
             };

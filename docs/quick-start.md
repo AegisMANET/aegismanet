@@ -307,6 +307,11 @@ address that others can reach is also listed there for everyone. To stop that, s
 `dht_announce = false` for `backbone` in the configuration file. To stay off the internet,
 choose **Off** for `backbone`.
 
+If the other node is off, or both nodes are behind home routers and can't connect to each
+other, the message waits at a node that others can reach from outside. Each node picks up to
+three of these by itself and collects its mail there. A node that others can reach holds
+mail for other nodes in the same way. To stop that, set `hold_mail = false` for `backbone`.
+
 The driver also asks your home router to open UDP port 7400, so that other nodes can
 connect to this one. `port_mapping = false` stops that.
 

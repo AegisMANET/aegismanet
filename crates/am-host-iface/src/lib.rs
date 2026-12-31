@@ -27,6 +27,8 @@ pub mod discovery;
 pub mod election;
 #[cfg(feature = "backbone")]
 pub mod gwticket;
+#[cfg(feature = "backbone")]
+mod keepers;
 pub mod lan;
 pub mod netif;
 pub mod wifi;
