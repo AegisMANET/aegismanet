@@ -102,7 +102,7 @@ impl Rig {
         DriverConfig {
             name: "r".into(),
             kind: "kiss".into(),
-            enabled: true,
+            enabled: true.into(),
             config: toml::from_str(&format!(
                 "profile = 'reference-node'\nmtu = 1024\nlink = {link}\n\
                  [tnc]\ntype = '{kind}'\ncommand = {command:?}\n\
@@ -298,7 +298,7 @@ async fn a_change_that_starts_a_transmitter_is_known_beforehand() {
     let tnc = listens.config["tnc"].as_table_mut().unwrap();
     tnc.remove("ptt");
     let mut off = with_ptt.clone();
-    off.enabled = false;
+    off.enabled = false.into();
     let card = serde_json::json!({ "r": { "input": "alsa:CARD=One,DEV=0", "name": "One" } });
     let driver = |d: &DriverConfig| serde_json::json!({ "drivers": { "r": d } });
     let both = |d: &DriverConfig| serde_json::json!({ "drivers": { "r": d }, "audio": card });

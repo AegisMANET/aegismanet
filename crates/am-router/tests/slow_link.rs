@@ -133,7 +133,7 @@ async fn node_with_router(tnc_port: u16, extra: &str, bps: u64, router: &str) ->
     cfg.drivers.push(DriverConfig {
         name: "tnc".into(),
         kind: "kiss".into(),
-        enabled: true,
+        enabled: true.into(),
         config,
     });
     Node::start(cfg, registry(), None).await.unwrap()
@@ -1025,10 +1025,10 @@ async fn delivered_after_a_restart(whole_node: bool, ident_lost: bool) {
         b = Node::start(b.config(), registry(), None).await.unwrap();
     } else {
         let mut tnc = b.drivers()[0].config.clone();
-        tnc.enabled = false;
+        tnc.enabled = false.into();
         b.replace_driver("tnc", tnc.clone()).unwrap();
         tokio::time::sleep(Duration::from_secs(2)).await;
-        tnc.enabled = true;
+        tnc.enabled = true.into();
         b.replace_driver("tnc", tnc).unwrap();
     }
     tokio::time::sleep(Duration::from_secs(10)).await;

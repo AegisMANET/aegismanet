@@ -36,7 +36,7 @@ async fn node_with(port: u16, profile: &str, callsign: Option<&str>, extra: &str
     cfg.drivers.push(DriverConfig {
         name: "tnc".into(),
         kind: "kiss".into(),
-        enabled: true,
+        enabled: true.into(),
         config,
     });
     let mut reg = Registry::with_builtins();

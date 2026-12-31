@@ -24,7 +24,7 @@ async fn radio_node(medium: &str) -> Node {
     cfg.drivers.push(DriverConfig {
         name: "air".into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!("medium = '{medium}'\ncarrier = 'licence-free'")).unwrap(),
     });
     let mut r = Registry::with_builtins();
@@ -100,7 +100,7 @@ async fn a_node_past_its_airtime_share_says_so() {
         cfg.drivers.push(DriverConfig {
             name: "air".into(),
             kind: "sim".into(),
-            enabled: true,
+            enabled: true.into(),
             config: toml::from_str(&format!(
                 "medium = '{m}'\ncarrier = 'licence-free'\nbitrate_bps = 1200\nmtu = 240"
             ))

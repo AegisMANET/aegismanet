@@ -47,7 +47,7 @@ async fn node(media: &[String]) -> Node {
         cfg.drivers.push(DriverConfig {
             name: format!("air{i}"),
             kind: "sim".into(),
-            enabled: true,
+            enabled: true.into(),
             config: toml::from_str(&format!("medium = '{m}'")).unwrap(),
         });
     }

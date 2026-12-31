@@ -484,6 +484,65 @@ fn store_default() -> ComponentRef {
     ComponentRef::of("file")
 }
 
+/// Whether a driver runs: `enabled = "auto"`, `true` (or `"on"`) or `false` (or `"off"`).
+/// Whatever the operator chooses wins; `auto` leaves it to the driver kind
+/// ([`crate::Registry::runs`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Enabled {
+    /// What is best for this kind of driver.
+    Auto,
+    /// Always.
+    #[default]
+    On,
+    /// Never.
+    Off,
+}
+
+impl From<bool> for Enabled {
+    fn from(on: bool) -> Self {
+        if on {
+            Self::On
+        } else {
+            Self::Off
+        }
+    }
+}
+
+/// On and off are written as booleans, as in files and API answers from before `auto`.
+impl Serialize for Enabled {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => s.serialize_str("auto"),
+            Self::On => s.serialize_bool(true),
+            Self::Off => s.serialize_bool(false),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Enabled {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = Enabled;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("\"auto\", true or false")
+            }
+            fn visit_bool<E>(self, on: bool) -> Result<Enabled, E> {
+                Ok(on.into())
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Enabled, E> {
+                match s {
+                    "auto" => Ok(Enabled::Auto),
+                    "on" => Ok(Enabled::On),
+                    "off" => Ok(Enabled::Off),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(s), &self)),
+                }
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 /// `[[drivers]]`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -492,9 +551,9 @@ pub struct DriverConfig {
     pub name: String,
     /// Registered driver kind.
     pub kind: String,
-    /// Start it.
-    #[serde(default = "yes")]
-    pub enabled: bool,
+    /// Whether it runs. A file that leaves this out means [`Enabled::On`].
+    #[serde(default)]
+    pub enabled: Enabled,
     /// Kind-specific settings.
     #[serde(default)]
     pub config: toml::Table,
@@ -662,6 +721,32 @@ mod tests {
         let cfg: NodeConfig = toml::from_str(NodeConfig::template()).unwrap();
         cfg.validate().unwrap();
         assert!(!cfg.drivers.is_empty());
+        assert!(cfg.drivers.iter().all(|d| d.enabled == Enabled::Auto));
+    }
+
+    #[test]
+    fn a_driver_is_on_off_or_auto() {
+        let d = |line: &str| {
+            toml::from_str::<DriverConfig>(&format!("name = 'x'\nkind = 'sim'\n{line}"))
+                .map(|d| d.enabled)
+        };
+        // Files from before `auto` mean what they did.
+        assert_eq!(d("").unwrap(), Enabled::On);
+        assert_eq!(d("enabled = true").unwrap(), Enabled::On);
+        assert_eq!(d("enabled = false").unwrap(), Enabled::Off);
+        assert_eq!(d("enabled = 'auto'").unwrap(), Enabled::Auto);
+        assert_eq!(d("enabled = 'on'").unwrap(), Enabled::On);
+        assert_eq!(d("enabled = 'off'").unwrap(), Enabled::Off);
+        let e = d("enabled = 'maybe'").unwrap_err().to_string();
+        assert!(e.contains("\"auto\", true or false"), "{e}");
+        for (e, json) in [
+            (Enabled::Auto, "\"auto\""),
+            (Enabled::On, "true"),
+            (Enabled::Off, "false"),
+        ] {
+            assert_eq!(serde_json::to_string(&e).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Enabled>(json).unwrap(), e);
+        }
     }
 
     #[test]

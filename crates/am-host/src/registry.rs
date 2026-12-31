@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::audio::SoundInputs;
 use crate::caps::InterfaceKind;
-use crate::config::DriverConfig;
+use crate::config::{DriverConfig, Enabled};
 use crate::driver::{parse_config, DriverFactory, DriverKind};
 use crate::error::HostError;
 use crate::forwarder::{FloodTest, Forwarder, LocalOnly};
@@ -185,7 +185,8 @@ impl Registry {
         r
     }
 
-    /// Register a driver kind.
+    /// Register a driver kind. Its drivers are off when set to `auto`, unless
+    /// [`Registry::run_automatically`] says otherwise.
     pub fn add_driver(
         &mut self,
         kind: &'static str,
@@ -199,9 +200,29 @@ impl Registry {
                 kind,
                 interface,
                 summary,
+                auto: false,
                 factory,
             },
         );
+    }
+
+    /// Drivers of this kind run when set to `auto`. For kinds that need no settings, do
+    /// no harm where their hardware is missing and notice when it appears.
+    pub fn run_automatically(&mut self, kind: &str) {
+        if let Some(k) = self.drivers.get_mut(kind) {
+            k.auto = true;
+        }
+    }
+
+    /// Whether a driver with this configuration runs: the operator's choice, or its
+    /// kind's own default for `auto`.
+    #[must_use]
+    pub fn runs(&self, d: &DriverConfig) -> bool {
+        match d.enabled {
+            Enabled::On => true,
+            Enabled::Off => false,
+            Enabled::Auto => self.drivers.get(d.kind.as_str()).is_some_and(|k| k.auto),
+        }
     }
 
     /// Register a device detector (usually alongside the driver kind it suggests).

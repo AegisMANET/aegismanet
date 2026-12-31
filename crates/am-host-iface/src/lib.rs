@@ -62,7 +62,7 @@ pub fn register(r: &mut Registry) {
     r.add_driver(
         "lan-udp",
         InterfaceKind::Other,
-        "UDP over a named interface or fixed peers",
+        "UDP over every network interface, or one you name, with multicast discovery",
         Arc::new(|c| lan::LanDriver::from_config(c, None)),
     );
     r.add_driver(
@@ -77,6 +77,11 @@ pub fn register(r: &mut Registry) {
         "Onboard Bluetooth LE: GATT service for phone leaf nodes",
         Arc::new(ble::BleDriver::from_config),
     );
+    // These use whatever network or adapter there is, and wait where there is none. Not
+    // `wifi-adhoc`: it takes the Wi-Fi interface away from the network it is on.
+    for kind in ["ethernet", "wifi", "lan-udp", "ble"] {
+        r.run_automatically(kind);
+    }
 }
 
 /// Interfaces, Wi-Fi and BLE state as JSON, for the management API.

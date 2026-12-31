@@ -90,7 +90,7 @@ async fn node(me: usize, lan: &Wire, backbone: &Wire) -> Node {
         cfg.drivers.push(DriverConfig {
             name: name.into(),
             kind: name.into(),
-            enabled: true,
+            enabled: true.into(),
             config: toml::Table::new(),
         });
         let wire = wire.clone();

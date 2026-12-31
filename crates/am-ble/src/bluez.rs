@@ -306,11 +306,23 @@ impl std::fmt::Debug for Peripheral {
     }
 }
 
+/// How often to look for an adapter, and to check that the one in use is still there.
+const RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+const POWERED_OFF: &str = "adapter is powered off";
+
+fn powered_off(e: &zbus::Error) -> bool {
+    matches!(e, zbus::Error::Failure(m) if m == POWERED_OFF)
+}
+
 fn state_of(e: &zbus::Error) -> AdapterState {
     let text = e.to_string();
     if text.contains("AccessDenied") || text.contains("NotPermitted") {
         AdapterState::Unauthorized
-    } else if text.contains("UnknownObject") || text.contains("ServiceUnknown") {
+    } else if ["UnknownObject", "ServiceUnknown", "failed to connect"]
+        .iter()
+        .any(|missing| text.contains(missing))
+    {
+        // No adapter, no BlueZ, or no system D-Bus at all.
         AdapterState::Unsupported
     } else {
         AdapterState::Unknown
@@ -345,7 +357,7 @@ async fn bring_up(
     let powered: bool = get(&conn, &adapter, "org.bluez.Adapter1", "Powered").await?;
     if !powered {
         let _ = events.send(BleEvent::State(AdapterState::PoweredOff));
-        return Err(zbus::Error::Failure("adapter is powered off".into()));
+        return Err(zbus::Error::Failure(POWERED_OFF.into()));
     }
     let _ = events.send(BleEvent::State(AdapterState::PoweredOn));
     let secondary: Vec<String> = get(
@@ -439,8 +451,8 @@ async fn bring_up(
 
 impl Peripheral {
     /// Connect to BlueZ and start advertising, in the background. Must be called inside
-    /// a tokio runtime. Progress and failures arrive as [`BleEvent`]s; a powered-off
-    /// adapter is retried every ten seconds.
+    /// a tokio runtime. Progress and failures arrive as [`BleEvent`]s. An adapter that is
+    /// missing, powered off or unplugged is looked for every ten seconds.
     ///
     /// # Errors
     /// Never today; kept for parity with other backends.
@@ -450,25 +462,30 @@ impl Peripheral {
         let task = tokio::spawn(async move {
             loop {
                 match bring_up(&cfg, &events, &w).await {
-                    Ok((conn, _adapter, coded)) => {
+                    Ok((conn, adapter, coded)) => {
                         let _ = events.send(BleEvent::Advertising(Ok(Advertising { coded })));
                         // Hold the connection: BlueZ drops our objects when it closes.
-                        std::future::pending::<()>().await;
-                        drop(conn);
+                        while let Ok(true) =
+                            get::<bool>(&conn, &adapter, "org.bluez.Adapter1", "Powered").await
+                        {
+                            tokio::time::sleep(RETRY).await;
+                        }
+                        // Unplugged or powered off: every central is gone.
+                        lock(&w).clear();
+                        let _ = events.send(BleEvent::State(AdapterState::Resetting));
                     }
                     Err(e) => {
                         let state = state_of(&e);
+                        // A powered-off adapter has been reported by `bring_up`.
                         if state != AdapterState::Unknown {
                             let _ = events.send(BleEvent::State(state));
+                        } else if !powered_off(&e) {
+                            let _ = events.send(BleEvent::Advertising(Err(e.to_string())));
                         }
-                        let _ = events.send(BleEvent::Advertising(Err(e.to_string())));
-                        if matches!(
-                            state,
-                            AdapterState::Unauthorized | AdapterState::Unsupported
-                        ) {
+                        if state == AdapterState::Unauthorized {
                             return;
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                        tokio::time::sleep(RETRY).await;
                     }
                 }
             }
@@ -496,6 +513,26 @@ impl Drop for Peripheral {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_adapter_is_not_a_failure() {
+        let e = |m: &str| zbus::Error::Failure(m.into());
+        for (m, state) in [
+            (
+                "org.freedesktop.DBus.Error.UnknownObject: no hci0",
+                AdapterState::Unsupported,
+            ),
+            (
+                "failed to connect to `unix:path=/run/dbus/x`: No such file",
+                AdapterState::Unsupported,
+            ),
+            ("org.bluez.Error.NotPermitted", AdapterState::Unauthorized),
+            (POWERED_OFF, AdapterState::Unknown),
+        ] {
+            assert_eq!(state_of(&e(m)), state, "{m}");
+        }
+        assert!(powered_off(&e(POWERED_OFF)));
+    }
 
     fn opts(pairs: Vec<(&str, Variant<'static>)>) -> HashMap<String, OwnedVariant> {
         pairs

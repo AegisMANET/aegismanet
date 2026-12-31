@@ -2,6 +2,17 @@
 
 ## Not released yet
 
+- **Drivers can choose for themselves.** Each driver on the Drivers page is now set to
+  **Auto**, **On** or **Off**. In a new node all are on Auto: the local network and
+  Bluetooth run by themselves, and a radio with a TNC stays off until you switch it on.
+  Your own choice always wins. A node that you already have keeps its settings, so choose
+  Auto there yourself.
+- **The local network driver uses every network.** `lan-udp` with no interface named finds
+  other nodes on wired, Wi-Fi and other interfaces at the same time, and follows them as
+  they come and go. In a new node, `lan` works this way. Before, it used one wired
+  interface. To change a node that you already have, set `kind = "lan-udp"` and
+  `enabled = "auto"` for `lan`.
+- On Linux, the Bluetooth driver finds an adapter that is plugged in or switched on later.
 - **Message kinds from a mail client:** start the subject with one, such as
   `[status] Water at noon`. The mail client also shows them on received messages.
 - Mail to several recipients goes to all of them, or to nobody if one is refused. Before,

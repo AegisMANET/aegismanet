@@ -924,7 +924,7 @@ pub async fn drivers(State(st): State<AppState>, h: HeaderMap) -> R {
         .node
         .driver_kinds()
         .into_iter()
-        .map(|(kind, interface, summary)| json!({ "kind": kind, "interface": interface, "summary": summary }))
+        .map(|k| json!({ "kind": k.kind, "interface": k.interface, "summary": k.summary, "auto": k.auto }))
         .collect();
     Ok(Json(
         json!({ "kinds": kinds, "instances": st.node.drivers() }),

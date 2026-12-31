@@ -33,7 +33,7 @@ async fn node(dir: PathBuf, port: u16) -> Node {
     cfg.drivers.push(DriverConfig {
         name: "backbone".into(),
         kind: "backbone".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!(
             "port = {port}\nport_mapping = false\nloopback_only = true\nticket_port = 0\n"
         ))

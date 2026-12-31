@@ -72,6 +72,21 @@ impl NetInterface {
             .any(|a| scope_of(a) == AddrScope::Ipv6LinkLocal)
     }
 
+    /// Whether the interface has any IPv6 address.
+    #[must_use]
+    pub fn has_ipv6(&self) -> bool {
+        self.addrs.iter().any(IpAddr::is_ipv6)
+    }
+
+    /// Whether other computers can be on the other side: not loopback, nor the links that
+    /// macOS keeps for its own device-to-device features (AirDrop, Sidecar), which have an
+    /// address but never carry other traffic.
+    #[must_use]
+    pub fn on_a_network(&self) -> bool {
+        let apple = ["awdl", "llw"].iter().any(|p| self.name.starts_with(p));
+        !self.loopback && !(cfg!(target_os = "macos") && apple)
+    }
+
     /// Usable for the mesh: not loopback, and has IPv4 or IPv6 link-local.
     #[must_use]
     pub fn usable(&self) -> bool {
