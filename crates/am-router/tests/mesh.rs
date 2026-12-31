@@ -23,7 +23,7 @@ fn sim(name: &str, medium: &str) -> DriverConfig {
     DriverConfig {
         name: name.into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!("medium = '{medium}'")).unwrap(),
     }
 }
@@ -467,7 +467,7 @@ async fn names_stay_off_slow_radio_links() {
     let radio = |n: &str| DriverConfig {
         name: n.into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!("medium = '{m}'\ncarrier = 'licence-free'")).unwrap(),
     };
     let a = node(&[], "").await;
@@ -495,7 +495,7 @@ async fn the_radio_log_lists_stations_and_a_timeline() {
     let radio = |n: &str| DriverConfig {
         name: n.into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!(
             "medium = '{m}'\ncarrier = 'licence-free'\nsnr_db = 6.5\nrssi_dbm = -97"
         ))
@@ -554,7 +554,7 @@ async fn a_short_chat_fits_one_radio_frame() {
     let radio = |n: &str| DriverConfig {
         name: n.into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!(
             "medium = '{m}'\ncarrier = 'licence-free'\nmtu = {MTU}\nbitrate_bps = 1200"
         ))
@@ -619,7 +619,7 @@ async fn big_messages_wait_off_a_slow_radio_for_a_faster_link() {
     let radio = DriverConfig {
         name: "hf".into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!(
             "medium = '{m}'\ncarrier = 'licence-free'\nbitrate_bps = 100"
         ))
@@ -809,7 +809,7 @@ async fn the_gateway_map_crosses_local_links_only() {
     let radio = DriverConfig {
         name: "lora".into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!("medium = '{air}'\ncarrier = 'licence-free'")).unwrap(),
     };
     n1.add_driver(radio.clone()).unwrap();
@@ -854,7 +854,7 @@ async fn a_serving_gateway_says_its_own_area_by_radio() {
     let radio = DriverConfig {
         name: "lora".into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!("medium = '{m}'\ncarrier = 'licence-free'")).unwrap(),
     };
     let gw = node(&[], "gateway = true\nposition = [39.4712, -0.3809]").await;

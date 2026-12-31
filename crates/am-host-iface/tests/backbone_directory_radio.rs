@@ -52,14 +52,14 @@ async fn gateway(
     cfg.drivers.push(DriverConfig {
         name: "air".into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!("medium = '{medium}'\ncarrier = 'licence-free'")).unwrap(),
     });
     let peer = am_host::util::hex(&NodeKey::from_seed(&[peer_seed; 32]).public());
     cfg.drivers.push(DriverConfig {
         name: "backbone".into(),
         kind: "backbone".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!(
             "port = {port}\nport_mapping = false\nloopback_only = true\nticket_port = 0\n\
              [[peers]]\nkey = '{peer}'\nendpoints = ['[::1]:{peer_port}', '127.0.0.1:{peer_port}']"
@@ -87,7 +87,7 @@ fn radio(medium: &str) -> DriverConfig {
     DriverConfig {
         name: "air".into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!("medium = '{medium}'\ncarrier = 'licence-free'")).unwrap(),
     }
 }

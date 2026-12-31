@@ -65,7 +65,7 @@ async fn relay(
     cfg.drivers.push(DriverConfig {
         name: "backbone".into(),
         kind: "backbone".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&text).unwrap(),
     });
     let dir = cfg.node.state_dir.clone();

@@ -287,15 +287,17 @@ To start the node whenever you log in, turn on **AegisMANET Node** in **Settings
 Then, on each computer:
 
 1. Open <http://127.0.0.1:8470/> on that computer and sign in as `admin`.
-2. Open **Communications**, then **Drivers**. All drivers are off at first.
-3. Tick **Enabled** for `lan` and press **Apply and Save**. The state changes to
-   `running`, and the detail ends in `discovering`.
+2. Open **Network**. Under **Nodes in contact**, each computer lists the other within about
+   10 seconds. Send messages as in step 3.
 
-When both computers are done, each lists the other under **Network**, **Nodes in
-contact**, within about 10 seconds. Send messages as in step 3.
+There is nothing to switch on. Under **Communications**, **Drivers**, the driver `lan` is
+set to **Auto**: it runs, and looks for nodes on every network the computer is on, wired or
+Wi-Fi. Its detail names them and ends in `discovering`. To keep a node off the local
+network, choose **Off** and press **Apply and Save**.
 
-**On Wi-Fi,** open the configuration file, change `kind = "ethernet"` to `kind = "wifi"`,
-and set `enabled = true` for `lan`. A running node picks up the change by itself.
+If you set up this node with version 0.2.0 or earlier, `lan` keeps its old settings. Open
+the configuration file, and set `kind = "lan-udp"` and `enabled = "auto"` for `lan`. A
+running node picks up the change by itself.
 
 The configuration file is `am-node.toml` in this folder. `am-node init` prints its path.
 
@@ -312,10 +314,8 @@ The web page has no encryption (TLS) yet, so leave it on `127.0.0.1`.
 
 ### If the computers don't see each other
 
-- **The detail says "waiting: no Ethernet interface with an address".** The node found no
-  wired network card. Use `wifi`, or name the card yourself, which virtual machines often
-  need: `config = { port = 4717, interface = "eth0" }`. The command
-  `am-node interfaces` lists the names.
+- **The detail of `lan` says "waiting: no network interface has an address".** The computer
+  isn't connected to a network. The node goes on by itself once it is.
 - **A firewall blocks UDP port 4717.** Nodes use both IPv4 and IPv6, so open the port for
   both. On Ubuntu with ufw, `sudo ufw allow 4717/udp` does that. To allow only your own
   network, add two rules, with your network's addresses in the first:

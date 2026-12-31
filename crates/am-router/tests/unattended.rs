@@ -24,7 +24,7 @@ async fn ham_node(medium: &str, unattended: UnattendedMode) -> Node {
     cfg.drivers.push(DriverConfig {
         name: "air".into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!(
             "medium = '{medium}'\ncarrier = 'amateur'\ncertification = 'amateur'\nstation_id = true"
         ))

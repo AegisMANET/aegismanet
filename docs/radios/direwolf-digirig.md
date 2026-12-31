@@ -118,8 +118,8 @@ On the node's web page, <http://127.0.0.1:8470/>:
 2. **Communications**, **Radio Policy:** under **Amateur mode**, tick the declaration and
    press **Turn amateur mode on**. If the orange bar at the top says that changes are not
    saved, press **Save to file**.
-3. **Communications**, **Drivers:** a new node lists the driver `tnc`, switched off. Tick
-   **Enabled** and press **Apply and Save**. The state changes to `running`.
+3. **Communications**, **Drivers:** a new node lists the driver `tnc`, switched off. Set
+   **Enabled** to **On** and press **Apply and Save**. The state changes to `running`.
 
    If there is no `tnc`, go to **Add a driver** on the same page. Press **Find what is
    plugged in** and then **Use** beside **KISS over TCP (Direwolf's default port)**, and
@@ -237,7 +237,7 @@ On macOS and Linux, Direwolf opens no network port this way, so step 3 isn't nee
      with **Could be a Digirig**, unplug the Digirig and reload the page: its entry is the
      one that is gone. To try receiving first, without any chance of transmitting, choose
      **None**. VOX must be off on the radio.
-5. Tick **Enabled** for `tnc` and press **Apply and Save**. Allow the microphone if macOS
+5. Set **Enabled** to **On** for `tnc` and press **Apply and Save**. Allow the microphone if macOS
    asks. What Direwolf prints is in the **Event log**.
 6. Go on with part 4 of step 5, then [step 6](#6-set-the-receive-volume).
 
@@ -246,8 +246,8 @@ own lines to it, or change the **Startup command** to use a file of your own. Th
 [quick start](../quick-start.md#let-the-node-start-the-tnc-program) has the details.
 
 After a restart of the computer, the node starts Direwolf as well, so if the node is in
-attended operation the radio can transmit without any further step. To stop it, untick
-**Enabled** and press **Apply and Save**, or switch the radio off.
+attended operation the radio can transmit without any further step. To stop it, set
+**Enabled** to **Off** and press **Apply and Save**, or switch the radio off.
 
 ## If something is wrong
 

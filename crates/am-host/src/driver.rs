@@ -522,6 +522,8 @@ pub struct DriverKind {
     pub interface: InterfaceKind,
     /// One line for the operator.
     pub summary: &'static str,
+    /// Whether a driver of this kind runs when its setting is `auto`.
+    pub auto: bool,
     /// Factory.
     pub factory: DriverFactory,
 }

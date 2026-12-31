@@ -123,7 +123,7 @@ async fn node(medium: &str, me: usize, drop: bool) -> Node {
     cfg.drivers.push(DriverConfig {
         name: "air".into(),
         kind: "confirming".into(),
-        enabled: true,
+        enabled: true.into(),
         config,
     });
     let mut reg = Registry::with_builtins();

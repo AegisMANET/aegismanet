@@ -58,7 +58,7 @@ async fn node(s: Spec<'_>) -> Node {
     cfg.drivers.push(DriverConfig {
         name: "air".into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!(
             "medium = '{}'\ncarrier = 'licence-free'",
             s.medium
@@ -70,7 +70,7 @@ async fn node(s: Spec<'_>) -> Node {
         cfg.drivers.push(DriverConfig {
             name: "backbone".into(),
             kind: "backbone".into(),
-            enabled: true,
+            enabled: true.into(),
             config: toml::from_str(&format!(
                 "port = {port}\nport_mapping = false\nloopback_only = true\nticket_port = 0\n\
                  [[peers]]\nkey = '{peer}'\nendpoints = ['[::1]:{peer_port}', '127.0.0.1:{peer_port}']"

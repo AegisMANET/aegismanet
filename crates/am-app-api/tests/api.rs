@@ -1436,7 +1436,7 @@ async fn receive_volume_and_gain() {
         .add_driver(am_host::config::DriverConfig {
             name: "r".into(),
             kind: "sim".into(),
-            enabled: false,
+            enabled: false.into(),
             config: toml::Table::new(),
         })
         .unwrap();

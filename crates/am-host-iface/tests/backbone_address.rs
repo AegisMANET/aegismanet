@@ -37,7 +37,7 @@ async fn node(dir: PathBuf, port: u16, peer_address: Option<&str>) -> Node {
     cfg.drivers.push(DriverConfig {
         name: "backbone".into(),
         kind: "backbone".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&text).unwrap(),
     });
     let mut reg = Registry::with_builtins();

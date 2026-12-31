@@ -175,7 +175,7 @@ fn driver(link: toml::Table) -> DriverConfig {
     DriverConfig {
         name: "tnc".into(),
         kind: "kiss".into(),
-        enabled: true,
+        enabled: true.into(),
         config,
     }
 }

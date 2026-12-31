@@ -118,22 +118,24 @@ persist = true              # keep carried messages on disk across restarts
 # actions = ["sound", "banner", "notify"]
 
 # Driver instances. Kinds available in a build: `am-node components`.
+# enabled = "auto" runs the drivers that need no setup (local network and Bluetooth) and
+# leaves the others off. true and false are your own choice, and always win.
 
 [[drivers]]
 name = "lan"
-kind = "ethernet"           # UDP over the first wired interface; "wifi" for the onboard Wi-Fi
-enabled = false
-config = { port = 4717 }
+kind = "lan-udp"            # UDP over every network interface that has an address
+enabled = "auto"
+config = { port = 4717 }    # interface = "eth0" here: only that one
 
 [[drivers]]
 name = "ble"
 kind = "ble"                # onboard Bluetooth LE: phone leaf nodes connect here
-enabled = false
+enabled = "auto"
 
 [[drivers]]
 name = "tnc"
 kind = "kiss"               # handheld or base station via a KISS TNC
-enabled = false
+enabled = "auto"            # off; true once the settings below fit your radio
 [drivers.config]
 link = { type = "tcp", address = "127.0.0.1:8001" }   # Direwolf; or { type = "serial", path = "/dev/ttyUSB0", baud = 9600 }
 profile = "amateur-tnc"

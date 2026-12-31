@@ -8,9 +8,13 @@
 //! (DHCP, static or self-assigned 169.254/16) as well where the interface has it. See
 //! docs/design/link-drivers.md.
 //!
-//! The interface is watched, not resolved once: a cable plugged in later, an address
-//! that arrives late or a USB adapter that appears all bring the driver up without a
-//! restart.
+//! `lan-udp` with no interface named uses every interface that has an address: one
+//! socket per address family joins the discovery group on each, and beacons go out on
+//! each. A node heard on several of them is still one link.
+//!
+//! Interfaces are watched, not resolved once: a cable plugged in later, an address that
+//! arrives late, another Wi-Fi network or a USB adapter that appears are all taken up
+//! without a restart.
 //!
 //! Peers are keyed by node id, not address, so one node heard over IPv4 and IPv6 is one
 //! link, and a node that restarts (new session tag) gets a fresh link.
@@ -44,7 +48,7 @@ use am_host::driver::{
 };
 use am_host::HostError;
 use serde::Deserialize;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
@@ -66,7 +70,8 @@ pub const HEADER: usize = 2 + 1 + 16 + 4;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LanConfig {
-    /// Interface name; default: the best Ethernet (or Wi-Fi) interface for those kinds.
+    /// Interface name; default: the best Ethernet (or Wi-Fi) interface for those kinds,
+    /// and every interface for `lan-udp`.
     #[serde(default)]
     pub interface: Option<String>,
     /// UDP port.
@@ -137,10 +142,45 @@ pub struct LanDriver {
 enum Where {
     /// On this interface.
     Iface(NetInterface),
-    /// Any interface (`lan-udp` with no interface named): the OS picks.
+    /// On every interface that has an address.
+    All(Vec<Segment>),
+    /// No interface in particular: nothing to discover, or the operator gave an address
+    /// to bind.
     Any,
     /// The interface is not there, or has no usable address yet.
     Missing(String),
+}
+
+/// An interface to discover on, and the addresses that decide how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Segment {
+    name: String,
+    /// The IPv4 address to discover from.
+    v4: Option<Ipv4Addr>,
+    /// The IPv6 scope, if it has IPv6.
+    v6: Option<u32>,
+}
+
+impl Segment {
+    fn of(i: &NetInterface) -> Self {
+        Self {
+            name: i.name.clone(),
+            v4: i.ipv4(),
+            v6: i.index.filter(|_| i.has_ipv6()),
+        }
+    }
+}
+
+/// The interfaces to discover on, from all there are.
+fn segments(all: &[NetInterface]) -> Vec<Segment> {
+    let mut all: Vec<_> = all.iter().filter(|i| i.on_a_network()).collect();
+    // The OS may limit how many groups one socket joins, so real networks first and
+    // bridges and tunnels last.
+    all.sort_by_key(|i| (i.kind == InterfaceKind::Other, !i.up));
+    all.into_iter()
+        .map(Segment::of)
+        .filter(|s| s.v4.is_some() || s.v6.is_some())
+        .collect()
 }
 
 impl LanDriver {
@@ -196,7 +236,11 @@ impl LanDriver {
                 || Where::Missing(format!("no {kind:?} interface with an address")),
                 Where::Iface,
             ),
-            (None, None) => Where::Any,
+            (None, None) if !self.cfg.discovery || self.cfg.bind.is_some() => Where::Any,
+            (None, None) => match segments(&netif::list()) {
+                s if s.is_empty() => Where::Missing("no network interface has an address".into()),
+                s => Where::All(s),
+            },
         }
     }
 
@@ -208,7 +252,9 @@ impl LanDriver {
         }
     }
 
-    fn socket_v4(&self, iface: Option<Ipv4Addr>) -> std::io::Result<UdpSocket> {
+    /// The IPv4 socket, with the discovery group joined on each of `ifaces`, given by
+    /// address. Returns those that worked.
+    fn socket_v4(&self, ifaces: &[Ipv4Addr]) -> std::io::Result<(UdpSocket, Vec<Ipv4Addr>)> {
         let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         reuse(&s)?;
         let bind = SocketAddrV4::new(
@@ -216,30 +262,30 @@ impl LanDriver {
             self.cfg.port,
         );
         s.bind(&bind.into())?;
+        let mut joined = Vec::new();
         if self.cfg.discovery {
-            let ifa = iface.unwrap_or(Ipv4Addr::UNSPECIFIED);
-            s.join_multicast_v4(&self.cfg.group, &ifa)?;
-            s.set_multicast_if_v4(&ifa)?;
+            joined = join_each(ifaces, |a| s.join_multicast_v4(&self.cfg.group, a))?;
             s.set_multicast_loop_v4(true)?;
             s.set_multicast_ttl_v4(1)?;
         }
         s.set_nonblocking(true)?;
-        UdpSocket::from_std(s.into())
+        Ok((UdpSocket::from_std(s.into())?, joined))
     }
 
-    fn socket_v6(&self, scope: u32) -> std::io::Result<UdpSocket> {
+    /// The IPv6 socket, likewise; `scopes` are interface indexes.
+    fn socket_v6(&self, scopes: &[u32]) -> std::io::Result<(UdpSocket, Vec<u32>)> {
         let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
         s.set_only_v6(true)?;
         reuse(&s)?;
         s.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, self.cfg.port, 0, 0).into())?;
+        let mut joined = Vec::new();
         if self.cfg.discovery {
-            s.join_multicast_v6(&self.cfg.group6, scope)?;
-            s.set_multicast_if_v6(scope)?;
+            joined = join_each(scopes, |i| s.join_multicast_v6(&self.cfg.group6, *i))?;
             s.set_multicast_loop_v6(true)?;
             s.set_multicast_hops_v6(1)?;
         }
         s.set_nonblocking(true)?;
-        UdpSocket::from_std(s.into())
+        Ok((UdpSocket::from_std(s.into())?, joined))
     }
 
     /// Sockets on ephemeral ports for peers added by address.
@@ -263,6 +309,26 @@ impl LanDriver {
             v4: self.cfg.ipv4.then(v4).and_then(Result::ok).map(Arc::new),
             v6: self.cfg.ipv6.then(v6).and_then(Result::ok).map(Arc::new),
         }
+    }
+}
+
+/// Join on each interface, and return those that worked. A tunnel that cannot multicast
+/// must not keep the others from being used, so it is an error only if none works.
+fn join_each<T: Copy>(
+    ifaces: &[T],
+    join: impl Fn(&T) -> std::io::Result<()>,
+) -> std::io::Result<Vec<T>> {
+    let mut joined = Vec::new();
+    let mut failed = None;
+    for i in ifaces {
+        match join(i) {
+            Ok(()) => joined.push(*i),
+            Err(e) => failed = Some(e),
+        }
+    }
+    match failed {
+        Some(e) if joined.is_empty() => Err(e),
+        _ => Ok(joined),
     }
 }
 
@@ -460,12 +526,13 @@ impl PeerTable {
         from: SocketAddr,
         now: Instant,
     ) -> Heard {
+        // A peer on two of our networks is heard at two addresses in turn. Stay with the
+        // one in use until it misses a beacon.
+        let settled = self.ttl / 2;
         let slot = |p: &mut PeerAddrs| {
-            let e = Some((from, now));
-            if from.is_ipv6() {
-                p.v6 = e;
-            } else {
-                p.v4 = e;
+            let e = if from.is_ipv6() { &mut p.v6 } else { &mut p.v4 };
+            if e.is_none_or(|(a, t)| a == from || now.saturating_duration_since(t) > settled) {
+                *e = Some((from, now));
             }
         };
         match self.peers.get_mut(&node) {
@@ -563,8 +630,10 @@ impl PeerTable {
 struct Sockets {
     v4: Option<Arc<UdpSocket>>,
     v6: Option<Arc<UdpSocket>>,
-    /// IPv6 scope (interface index) for the multicast group.
-    scope: u32,
+    /// Where to send IPv4 beacons: the addresses of the interfaces.
+    on4: Vec<Ipv4Addr>,
+    /// Where to send IPv6 beacons: the interfaces' indexes.
+    on6: Vec<u32>,
 }
 
 type Shared = Arc<RwLock<Sockets>>;
@@ -712,6 +781,22 @@ impl Fixed {
     }
 }
 
+/// The socket that was opened, if it was, and the interfaces it discovers on.
+fn opened<T>(
+    r: Option<std::io::Result<(UdpSocket, Vec<T>)>>,
+    family: &str,
+    errors: &mut Vec<String>,
+) -> (Option<Arc<UdpSocket>>, Vec<T>) {
+    match r {
+        Some(Ok((s, on))) => (Some(Arc::new(s)), on),
+        Some(Err(e)) => {
+            errors.push(format!("{family}: {e}"));
+            (None, Vec::new())
+        }
+        None => (None, Vec::new()),
+    }
+}
+
 /// How often a peer's host name is looked up again.
 const RELOOKUP: Duration = Duration::from_secs(60);
 
@@ -822,7 +907,7 @@ impl Run {
         }
         self.caps = self.d.caps_for(&w);
         let cfg = &self.d.cfg;
-        let (v4, v6, scope, label) = match &w {
+        let (v4, v6, label) = match &w {
             Where::Missing(why) => {
                 if let Ok(mut g) = self.shared.write() {
                     *g = Sockets::default();
@@ -833,35 +918,37 @@ impl Run {
                 return;
             }
             Where::Any => (
-                cfg.ipv4.then(|| self.d.socket_v4(None)),
-                cfg.ipv6.then(|| self.d.socket_v6(0)),
-                0,
+                cfg.ipv4.then(|| self.d.socket_v4(&[Ipv4Addr::UNSPECIFIED])),
+                cfg.ipv6.then(|| self.d.socket_v6(&[0])),
                 "any interface".to_string(),
             ),
             Where::Iface(i) => {
                 let scope = i.index.unwrap_or(0);
                 (
-                    (cfg.ipv4 && i.ipv4().is_some()).then(|| self.d.socket_v4(i.ipv4())),
-                    (cfg.ipv6 && i.has_ipv6_link_local()).then(|| self.d.socket_v6(scope)),
-                    scope,
+                    i.ipv4()
+                        .filter(|_| cfg.ipv4)
+                        .map(|a| self.d.socket_v4(&[a])),
+                    (cfg.ipv6 && i.has_ipv6_link_local()).then(|| self.d.socket_v6(&[scope])),
                     i.describe(),
+                )
+            }
+            Where::All(on) => {
+                let v4: Vec<_> = on.iter().filter_map(|s| s.v4).collect();
+                let v6: Vec<_> = on.iter().filter_map(|s| s.v6).collect();
+                let names: Vec<_> = on.iter().map(|s| s.name.as_str()).collect();
+                (
+                    (cfg.ipv4 && !v4.is_empty()).then(|| self.d.socket_v4(&v4)),
+                    (cfg.ipv6 && !v6.is_empty()).then(|| self.d.socket_v6(&v6)),
+                    names.join(", "),
                 )
             }
         };
         let mut errors = Vec::new();
-        let mut take = |r: Option<std::io::Result<UdpSocket>>, fam: &str| match r {
-            Some(Ok(s)) => Some(Arc::new(s)),
-            Some(Err(e)) => {
-                errors.push(format!("{fam}: {e}"));
-                None
-            }
-            None => None,
-        };
-        let v4 = take(v4, "IPv4");
-        let v6 = take(v6, "IPv6");
+        let (v4, on4) = opened(v4, "IPv4", &mut errors);
+        let (v6, on6) = opened(v6, "IPv6", &mut errors);
         let any = v4.is_some() || v6.is_some();
         if let Ok(mut g) = self.shared.write() {
-            *g = Sockets { v4, v6, scope };
+            *g = Sockets { v4, v6, on4, on6 };
         }
         if any {
             self.applied = Some(w);
@@ -886,14 +973,37 @@ impl Run {
         }
     }
 
+    /// Send a beacon to the discovery groups on each interface.
+    async fn discover(&self, pkt: &[u8]) {
+        let (v4, v6, on4, on6) = match self.shared.read() {
+            Ok(g) => (g.v4.clone(), g.v6.clone(), g.on4.clone(), g.on6.clone()),
+            Err(_) => return,
+        };
+        let cfg = &self.d.cfg;
+        // Only multicast follows the interface set here, and only this task sends any,
+        // so other traffic on the sockets is not affected.
+        if let Some(s) = v4 {
+            for a in on4 {
+                if SockRef::from(&*s).set_multicast_if_v4(&a).is_ok() {
+                    let _ = s.send_to(pkt, (cfg.group, cfg.port)).await;
+                }
+            }
+        }
+        if let Some(s) = v6 {
+            for scope in on6 {
+                let to = SocketAddrV6::new(cfg.group6, cfg.port, 0, scope);
+                if SockRef::from(&*s).set_multicast_if_v6(scope).is_ok() {
+                    let _ = s.send_to(pkt, to).await;
+                }
+            }
+        }
+    }
+
     async fn beacon(&mut self) {
         let cfg = &self.d.cfg;
         let pkt = encode(false, &self.ctx.node_id, &self.session, &[]);
-        let scope = self.shared.read().map(|g| g.scope).unwrap_or(0);
         if cfg.discovery {
-            send(&self.shared, SocketAddr::from((cfg.group, cfg.port)), &pkt).await;
-            let g6 = SocketAddrV6::new(cfg.group6, cfg.port, 0, scope);
-            send(&self.shared, SocketAddr::V6(g6), &pkt).await;
+            self.discover(&pkt).await;
         }
         let via = Via::Uni(self.uni.clone(), self.shared.clone());
         let ask = encode(false, &self.ctx.node_id, &self.session, &[ANSWER_ME]);
@@ -1187,6 +1297,64 @@ mod tests {
         let t2 = t1 + Duration::from_secs(10);
         t.heard(A, [1; 4], v6, t2);
         assert_eq!(t.best(&A, t2 + Duration::from_secs(6)), Some(v6));
+    }
+
+    #[test]
+    fn stays_with_one_of_two_networks_until_it_goes_quiet() {
+        let mut t = PeerTable::new(Duration::from_secs(15));
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let wired: SocketAddr = "[fe80::1%4]:4717".parse().unwrap();
+        let wifi: SocketAddr = "[fe80::2%5]:4717".parse().unwrap();
+        for s in [0, 5, 10] {
+            t.heard(A, [1; 4], wired, at(s));
+            t.heard(A, [1; 4], wifi, at(s));
+            assert_eq!(t.best(&A, at(s)), Some(wired));
+        }
+        // The cable is pulled.
+        t.heard(A, [1; 4], wifi, at(15));
+        t.heard(A, [1; 4], wifi, at(20));
+        assert_eq!(t.best(&A, at(20)), Some(wifi));
+        assert!(t.expire(at(30)).is_empty());
+    }
+
+    #[test]
+    fn discovers_on_every_interface_with_an_address() {
+        let i = |name: &str, kind, index, addrs: &[&str]| NetInterface {
+            name: name.into(),
+            kind,
+            addrs: addrs.iter().map(|a| a.parse().unwrap()).collect(),
+            loopback: name == "lo",
+            index: Some(index),
+            up: true,
+        };
+        let s = segments(&[
+            i("lo", InterfaceKind::Other, 1, &["127.0.0.1", "::1"]),
+            i("wg0", InterfaceKind::Other, 2, &["10.9.0.2"]),
+            i("eth0", InterfaceKind::Ethernet, 3, &["fe80::3"]),
+            i("eth1", InterfaceKind::Ethernet, 4, &[]),
+            i("wlan0", InterfaceKind::Wifi, 5, &["192.168.1.7", "fe80::5"]),
+            i("ppp0", InterfaceKind::Other, 6, &["2001:db8::6"]),
+        ]);
+        let s: Vec<_> = s.iter().map(|s| (s.name.as_str(), s.v4, s.v6)).collect();
+        let v4 = |a: &str| Some(a.parse().unwrap());
+        assert_eq!(
+            s,
+            [
+                ("eth0", None, Some(3)),
+                ("wlan0", v4("192.168.1.7"), Some(5)),
+                ("wg0", v4("10.9.0.2"), None),
+                ("ppp0", None, Some(6)),
+            ]
+        );
+    }
+
+    #[test]
+    fn one_interface_that_cannot_multicast_does_not_stop_the_others() {
+        let no = || std::io::Error::other("no multicast here");
+        let join = |i: &u32| if *i == 2 { Err(no()) } else { Ok(()) };
+        assert_eq!(join_each(&[1, 2, 3], join).unwrap(), [1, 3]);
+        assert!(join_each(&[2], join).is_err());
     }
 
     #[test]

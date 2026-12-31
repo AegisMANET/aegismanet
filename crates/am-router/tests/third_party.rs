@@ -31,7 +31,7 @@ async fn node(links: &[(&str, &str)]) -> Node {
         cfg.drivers.push(DriverConfig {
             name: format!("air{i}"),
             kind: "sim".into(),
-            enabled: true,
+            enabled: true.into(),
             config: toml::from_str(&format!("medium = '{medium}'\n{more}")).unwrap(),
         });
     }

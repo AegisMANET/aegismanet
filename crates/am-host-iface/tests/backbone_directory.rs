@@ -47,14 +47,14 @@ async fn gateway(seed: u8, position: [f64; 2], port: u16, peer_seed: u8, peer_po
     cfg.drivers.push(DriverConfig {
         name: "air".into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!("medium = '{medium}'\ncarrier = 'licence-free'")).unwrap(),
     });
     let peer = am_host::util::hex(&NodeKey::from_seed(&[peer_seed; 32]).public());
     cfg.drivers.push(DriverConfig {
         name: "backbone".into(),
         kind: "backbone".into(),
-        enabled: true,
+        enabled: true.into(),
         // No ticket responder: it would take the next port, which is the other node's.
         config: toml::from_str(&format!(
             "port = {port}\nport_mapping = false\nloopback_only = true\nticket_port = 0\n\

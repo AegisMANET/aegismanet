@@ -535,7 +535,10 @@ window.addEventListener("beforeunload", (e) => { if (isDirty()) { e.preventDefau
 // The host's own network hardware (GET /interfaces), shown on the Drivers page next to the
 // drivers that use it. Use puts a driver for that interface in the editor.
 function hostHardware(p, instances, open) {
-  const usedBy = (name) => instances.filter((i) => i.config && i.config.interface === name).map((i) => i.name);
+  // A lan-udp driver with no interface named is on every one that has an address.
+  const onAll = (i, f) => i.kind === "lan-udp" && i.on && !i.config.interface && !i.config.bind && i.config.discovery !== false
+    && f.addrs.length > 0 && !(p.os === "macos" && /^(awdl|llw)/.test(f.name));
+  const usedBy = (f) => instances.filter((i) => i.config && (i.config.interface === f.name || onAll(i, f))).map((i) => i.name);
   const wifi = new Map((p.wifi || []).map((w) => [w.interface, w]));
   const wifiText = (name) => {
     const w = wifi.get(name);
@@ -549,7 +552,7 @@ function hostHardware(p, instances, open) {
   const ifs = (p.interfaces || []).filter((i) => !i.loopback)
     .sort((a, b) => (b.up - a.up) || (a.kind === "other") - (b.kind === "other") || a.name.localeCompare(b.name));
   const rows = ifs.map((i) => {
-    const used = usedBy(i.name);
+    const used = usedBy(i);
     const addrs = [...i.addrs].sort((a, b) => a.includes(":") - b.includes(":"));
     const kind = driverKind[i.kind] || "lan-udp";
     // Offer a driver only where one could carry traffic: up, unused, with an IPv4 address
@@ -713,7 +716,7 @@ async function tncSection(d) {
   };
   const drafts = radios.map((i, n) => {
     const c = i.config, link = c.link || {}, t = c.tnc || {};
-    const x = { name: i.name, enabled: i.enabled, config: c, programs: new Map(programs[n].map((p) => [p.id, p])),
+    const x = { name: i.name, enabled: i.enabled, on: i.on, config: c, programs: new Map(programs[n].map((p) => [p.id, p])),
       type: !isTnc(i) ? "" : t.type || (link.type === "serial" || link.type === "ble" ? "hardware" : "manual"),
       address: link.type === "tcp" ? link.address : DEFAULT_KISS, path: link.path || "", baud: String(link.baud || 9600),
       card: audio.radios[i.name]?.input || "", cardName: audio.radios[i.name]?.name || "", ptt: pttKey(t.ptt), commands: {} };
@@ -759,7 +762,7 @@ async function tncSection(d) {
   };
   const text = (what, value, attrs, set) => { const i = el("input", { "aria-label": what, spellcheck: "false", ...attrs }); i.value = value; i.addEventListener("input", () => { set(i.value); updateBar(); }); return i; };
   const boxes = drafts.map((x) => {
-    const box = el("fieldset", {}, el("legend", {}, x.name + (x.enabled ? "" : " (disabled)")));
+    const box = el("fieldset", {}, el("legend", {}, x.name + (x.on ? "" : " (disabled)")));
     const fields = el("div");
     const draw = () => {
       const p = x.programs.get(x.type), of = " of " + x.name, rows = [];
@@ -1327,7 +1330,8 @@ const views = {
     const [d] = await Promise.all([api("GET", "/drivers"), loadNames()]);
     const blank = JSON.stringify({ name: "sim1", kind: "sim", enabled: true, config: { medium: "lab" } }, null, 2);
     const body = (i) => ({ name: i.name, kind: i.kind, enabled: i.enabled, config: i.config });
-    // Staged state: enabled toggles, removals, and the editor's text against what was loaded.
+    const autoOn = new Set(d.kinds.filter((k) => k.auto).map((k) => k.kind));
+    // Staged state: enabled choices, removals, and the editor's text against what was loaded.
     const toggled = new Map(); const removed = new Set();
     const statusCells = new Map(); // instance -> redraw its state and detail
     let editing = null, loaded = blank;
@@ -1346,10 +1350,12 @@ const views = {
     ta.addEventListener("input", updateBar);
     label();
     const rows = d.instances.map((i) => {
-      const on = el("input", { type: "checkbox", "aria-label": "enable " + i.name });
-      on.checked = i.enabled; on.disabled = !me.admin;
+      const on = el("select", { "aria-label": "enable " + i.name },
+        [["auto", "Auto (" + (autoOn.has(i.kind) ? "on" : "off") + ")"], ["true", "On"], ["false", "Off"]].map(([value, text]) => el("option", { value }, text)));
+      on.value = String(i.enabled); on.disabled = !me.admin;
       on.addEventListener("change", () => {
-        if (on.checked === i.enabled) toggled.delete(i.name); else toggled.set(i.name, on.checked);
+        const want = on.value === "auto" ? "auto" : on.value === "true";
+        if (want === i.enabled) toggled.delete(i.name); else toggled.set(i.name, want);
         on.classList.toggle("changed", toggled.has(i.name)); updateBar();
       });
       const rm = el("button", { class: "act" }, "Remove");
@@ -1417,12 +1423,13 @@ const views = {
         way("Write it by hand", () => open(null, blank, true), "For anything else, if you know the driver's settings. The form starts with a simulated radio as an example. For a network interface, press Use beside it under This computer's network hardware instead.")));
     v.replaceChildren(
       table(["Instance", "Kind", "Enabled", "State", "Detail", ""], rows),
+      el("p", { class: "muted" }, "Auto runs the drivers that need no setup: the local network, on every interface that has an address, and Bluetooth. The others are off until you switch them on. On and Off are your own choice, whatever the node would do by itself."),
       ...(me.admin ? [tncs.section] : levels.map((x) => el("fieldset", { class: "level" }, el("legend", {}, x.name), x.meter.box))),
       me.admin ? peers.section : "",
       me.admin ? addSection : "",
       me.admin ? form : "",
       el("h3", {}, "Driver kinds in this build"),
-      table(["Kind", "Interface", ""], d.kinds.map((k) => [k.kind, k.interface, k.summary])));
+      table(["Kind", "Interface", "Auto", ""], d.kinds.map((k) => [k.kind, k.interface, k.auto ? "on" : "off", k.summary])));
     if (me.admin) v.append(...hostHardware(await api("GET", "/interfaces"), d.instances, open));
     if (me.admin) every(ctx, 3000, () => api("GET", "/drivers").then((x) => {
       for (const i of x.instances) statusCells.get(i.name)?.(i.status);
@@ -1797,7 +1804,7 @@ const views = {
     const rigMode = (c, kind) => (!c || !c.mode ? "" : /^FM narrow/i.test(c.mode) ? (kind === "rigctld" ? "FMN" : "") : /^FM/i.test(c.mode) ? "FM" : kind === "rigctld" && /^USB data/i.test(c.mode) ? "PKTUSB" : /data/i.test(c.mode) ? "" : c.mode.toUpperCase());
     const radios = drv.instances.filter((i) => i.kind === "kiss").map((i) => {
       const rig = i.config.rig;
-      const x = { name: i.name, enabled: i.enabled, config: i.config, carrier: i.config.profile === "amateur-tnc" ? "amateur" : "licence-free", type: i.config.radio_type || "",
+      const x = { name: i.name, enabled: i.enabled, on: i.on, config: i.config, carrier: i.config.profile === "amateur-tnc" ? "amateur" : "licence-free", type: i.config.radio_type || "",
         kind: rig?.kind || "rigctld", address: rig?.address || RIGS.rigctld[1], mode: rig?.set_mode || rig?.modes?.[0] || "" };
       if (!TYPES.has(x.type)) x.type = "";
       x.chan = matching(x)?.key ?? null;
@@ -1865,7 +1872,7 @@ const views = {
         const set = x.config.frequency_hz, on = list.find((c) => c.key === x.chan);
         const head = modem ? "Set your modem to " : auto ? "The node tunes this radio to " : "Tune your radio to ";
         const many = list.length > 1;
-        return el("fieldset", {}, el("legend", {}, x.name + (x.enabled ? "" : " (disabled)")),
+        return el("fieldset", {}, el("legend", {}, x.name + (x.on ? "" : " (disabled)")),
           el("div", { class: "toolbar" }, el("label", {}, "Radio type ", type),
             auto ? [el("label", {}, "Rig control ", kind), el("label", {}, "Address ", text("address", "Rig control address", { size: 18 })),
               el("label", {}, "Mode name ", text("mode", "Mode name", { size: 9, placeholder: "not checked" }))] : ""),
@@ -2209,7 +2216,7 @@ const views = {
         el("div", { class: "toolbar" }, el("label", { for: "my-callsign" }, "Your callsign"), call,
           ssids.length === 1 ? el("span", {}, el("label", { for: "my-ssid" }, "SSID on this node "), ssids[0].pick, " ", ssidHelp()) : "",
           ssids.length > 1 ? "" : el("button", { class: "act", on: { click: saveCall } }, "Save")),
-        ssids.length > 1 ? [table(["Radio on this node", ["SSID ", ssidHelp()]], radios.map((x, n) => [x.name + (x.driver.enabled ? "" : " (off)"), ssids[n].pick])),
+        ssids.length > 1 ? [table(["Radio on this node", ["SSID ", ssidHelp()]], radios.map((x, n) => [x.name + (x.driver.on ? "" : " (off)"), ssids[n].pick])),
           el("p", {}, el("button", { class: "act", on: { click: saveCall } }, "Save"))] : "",
         el("p", { class: "muted" }, "Only if you hold an amateur radio licence. By entering it you declare that you do; nobody checks it. Messages you write here are then labelled as an amateur's, so amateur radio links can carry them on any day. Leave it empty if you have no licence. It applies at this node only, so enter it at each node you use."),
         onAir ? el("p", {}, "This node's amateur radio sends ", el("strong", {}, am.callsign), " on air. ", sentAs.length ? ["Packets are sent as ", sentAs, ". "] : "", "A change here changes it there too.",

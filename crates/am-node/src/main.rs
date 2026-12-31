@@ -198,7 +198,7 @@ fn peer_info(cfg: &NodeConfig) -> Result<(), String> {
             d.config
                 .clone()
                 .try_into::<BackboneConfig>()
-                .map(|c| (d.enabled, c))
+                .map(|c| (registry().runs(d), c))
                 .map_err(|e| format!("driver '{}': {e}", d.name))
         })
         .transpose()?;

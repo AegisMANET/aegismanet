@@ -33,7 +33,7 @@ async fn node_with(driver_config: &str) -> Node {
     cfg.drivers.push(DriverConfig {
         name: "lan".into(),
         kind: "lan-udp".into(),
-        enabled: true,
+        enabled: true.into(),
         config,
     });
     let mut reg = Registry::with_builtins();
@@ -175,4 +175,36 @@ async fn peer_by_address_reports_answering() {
 fn platform_info_reports() {
     let v = am_host_iface::platform_info();
     assert!(v["interfaces"].as_array().is_some_and(|a| !a.is_empty()));
+}
+
+/// With no interface named, nodes find each other on whatever networks there are, over
+/// each address family alone. Both are on this computer, which hears its own multicast.
+#[tokio::test]
+async fn nodes_discover_each_other_on_any_interface() {
+    let on: Vec<_> = am_host_iface::netif::list()
+        .into_iter()
+        .filter(|i| i.on_a_network() && i.up)
+        .collect();
+    for (port, off, there) in [
+        (47_201, "ipv6", on.iter().any(|i| i.ipv4().is_some())),
+        (47_202, "ipv4", on.iter().any(|i| i.has_ipv6_link_local())),
+    ] {
+        if !there {
+            eprintln!("skipped with {off} off: no interface has an address");
+            continue;
+        }
+        let cfg = format!("port = {port}\nbeacon_s = 1\n{off} = false");
+        let (a, b) = (node_with(&cfg).await, node_with(&cfg).await);
+        let id = format!("lan/{}", b.node_id());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !a.links().iter().any(|l| l.id == id) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("found with {off} off: {:?}", a.drivers()[0].status));
+        assert!(a.drivers()[0].status.detail.ends_with(", discovering"));
+        a.shutdown();
+        b.shutdown();
+    }
 }

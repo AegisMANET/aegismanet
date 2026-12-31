@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::auth::{Authenticator, Principal};
-use crate::config::{ComponentRef, DriverConfig, NodeConfig};
+use crate::config::{ComponentRef, DriverConfig, Enabled, NodeConfig};
 use crate::driver::{
     DriverContext, DriverState, DriverStatus, FrameSender, LinkEvent, LinkId, LinkSink,
 };
@@ -118,6 +118,8 @@ pub struct DriverInfo {
     /// Configuration.
     #[serde(flatten)]
     pub config: DriverConfig,
+    /// Whether it is switched on, by the operator or, for `auto`, by its kind.
+    pub on: bool,
     /// Status.
     pub status: DriverStatus,
 }
@@ -2212,7 +2214,7 @@ impl Node {
         // The radio a driver transmits with under these settings, once it is running.
         let on_air =
             |cfg: &NodeConfig, profile: &ModeProfile, policy: &dyn PolicyProvider, name: &str| {
-                let d = cfg.drivers.iter().find(|d| d.name == name && d.enabled)?;
+                let d = cfg.drivers.iter().find(|d| d.name == name && reg.runs(d))?;
                 let radio = reg.radio_link(dir, d, cfg.audio.get(name))?;
                 // This forwarder never sends anything.
                 let sends = cfg.components.forwarder.kind != "local-only";
@@ -3473,14 +3475,10 @@ impl Node {
 
     // ---- drivers ---------------------------------------------------------------------
 
-    /// Driver kinds in this build: (kind, interface, summary).
+    /// Driver kinds in this build.
     #[must_use]
-    pub fn driver_kinds(&self) -> Vec<(&'static str, crate::caps::InterfaceKind, &'static str)> {
-        self.inner
-            .registry
-            .driver_kinds()
-            .map(|k| (k.kind, k.interface, k.summary))
-            .collect()
+    pub fn driver_kinds(&self) -> Vec<crate::driver::DriverKind> {
+        self.inner.registry.driver_kinds().cloned().collect()
     }
 
     /// Look for attachable devices with every registered detector. Each suggestion
@@ -3544,6 +3542,7 @@ impl Node {
             .values()
             .map(|d| DriverInfo {
                 config: d.cfg.clone(),
+                on: self.inner.registry.runs(&d.cfg),
                 status: d.status.clone(),
             })
             .collect()
@@ -3551,12 +3550,17 @@ impl Node {
 
     fn install_driver(&self, cfg: DriverConfig) {
         let name = cfg.name.clone();
+        let runs = self.inner.registry.runs(&cfg);
+        let off = match cfg.enabled {
+            Enabled::Auto => "off until you switch it on",
+            Enabled::On | Enabled::Off => "disabled",
+        };
         let mut inst = DriverInstance {
             cfg: cfg.clone(),
-            status: DriverStatus::new(DriverState::Stopped, "disabled"),
+            status: DriverStatus::new(DriverState::Stopped, off),
             cancel: None,
         };
-        if cfg.enabled {
+        if runs {
             match self
                 .inner
                 .registry

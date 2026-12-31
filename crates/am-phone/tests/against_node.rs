@@ -116,7 +116,7 @@ async fn node_in(profile: &str, medium: &str, phone: Option<Air>) -> Node {
     cfg.drivers.push(DriverConfig {
         name: "air".into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!("medium = '{medium}'")).unwrap(),
     });
     let mut r = Registry::with_builtins();
@@ -132,7 +132,7 @@ async fn node_in(profile: &str, medium: &str, phone: Option<Air>) -> Node {
         cfg.drivers.push(DriverConfig {
             name: "ble".into(),
             kind: "fake-ble".into(),
-            enabled: true,
+            enabled: true.into(),
             config: toml::Table::new(),
         });
     }

@@ -23,7 +23,7 @@ fn sim(name: &str, medium: &str, extra: &str) -> DriverConfig {
     DriverConfig {
         name: name.into(),
         kind: "sim".into(),
-        enabled: true,
+        enabled: true.into(),
         config,
     }
 }
@@ -166,7 +166,7 @@ async fn unknown_driver_kind_reports_failure() {
     a.add_driver(DriverConfig {
         name: "x".into(),
         kind: "no-such".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::Table::new(),
     })
     .unwrap();
@@ -179,6 +179,41 @@ async fn unknown_driver_kind_reports_failure() {
     assert!(a.add_driver(sim("x", "m3", "")).is_err());
     a.remove_driver("x").unwrap();
     a.shutdown();
+}
+
+/// `auto` follows the driver kind, and the operator's choice wins over it.
+#[tokio::test]
+async fn auto_follows_the_kind_and_a_choice_wins() {
+    use am_host::config::Enabled;
+    use am_host::driver::DriverState;
+    for kind_runs in [false, true] {
+        let mut cfg = NodeConfig::default();
+        cfg.node.state_dir = std::env::temp_dir().join(format!(
+            "am-auto-{}",
+            am_host::util::hex(&am_host::util::random_bytes::<8>())
+        ));
+        for (name, enabled) in [
+            ("auto", Enabled::Auto),
+            ("on", Enabled::On),
+            ("off", Enabled::Off),
+        ] {
+            let mut d = sim(name, &format!("auto-{kind_runs}"), "");
+            d.enabled = enabled;
+            cfg.drivers.push(d);
+        }
+        let mut reg = Registry::with_builtins();
+        if kind_runs {
+            reg.run_automatically("sim");
+        }
+        let n = Node::start(cfg, reg, None).await.unwrap();
+        for (name, runs) in [("auto", kind_runs), ("on", true), ("off", false)] {
+            let d = n.drivers();
+            let d = d.iter().find(|d| d.config.name == name).unwrap();
+            assert_eq!(d.on, runs, "{name}");
+            assert_eq!(d.status.state != DriverState::Stopped, runs, "{name}");
+        }
+        n.shutdown();
+    }
 }
 
 #[tokio::test]
@@ -617,7 +652,7 @@ async fn drivers_stopped_waits_for_cleanup() {
         cfg.drivers.push(DriverConfig {
             name: name.into(),
             kind: "slow".into(),
-            enabled: true,
+            enabled: true.into(),
             config: toml::Table::new(),
         });
     }

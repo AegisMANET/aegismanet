@@ -168,7 +168,7 @@ async fn node_and_neighbour(batches: bool, router: &str) -> (Node, Neighbour) {
     cfg.drivers.push(DriverConfig {
         name: "tnc".into(),
         kind: "kiss".into(),
-        enabled: true,
+        enabled: true.into(),
         config: toml::from_str(&format!(
             "profile = 'reference-node'\nmtu = {MTU}\nbitrate_bps = 9600\nkeyup_ms = 50\n\
              link = {{ type = 'tcp', address = '127.0.0.1:{port}' }}"

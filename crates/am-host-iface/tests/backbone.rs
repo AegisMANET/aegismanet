@@ -40,7 +40,7 @@ async fn node(seed: u8, port: u16, peer_seed: u8, peer_port: u16) -> Node {
     cfg.drivers.push(DriverConfig {
         name: "backbone".into(),
         kind: "backbone".into(),
-        enabled: true,
+        enabled: true.into(),
         config,
     });
     let mut reg = Registry::with_builtins();
