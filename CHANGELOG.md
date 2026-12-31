@@ -2,6 +2,18 @@
 
 ## Not released yet
 
+- **A node with internet joins the mesh by itself.** A new node has the driver `backbone`
+  set to **Auto**. It finds other nodes on the public BitTorrent lookup network (the DHT)
+  and connects to them. There is nothing to set up, and the node need not be a gateway.
+- **Messages go straight to nodes far away.** When a message waits for a node that is not
+  near, this node finds that node's current address and connects to it, if both have
+  internet. If two nodes behind home routers have no IPv6, they often can't connect yet.
+- **Nodes that others can reach are listed.** A node with a public IPv4 address that others
+  can reach announces itself on the DHT, so anyone can see that address. A node behind a
+  home router is not listed. To turn this off, set `dht_announce = false` for `backbone`.
+  Before, it was off unless you turned it on.
+- A node that moves to another network updates its address on the DHT within about a minute
+  or two, not after half an hour.
 - **Drivers can choose for themselves.** Each driver on the Drivers page is now set to
   **Auto**, **On** or **Off**. In a new node all are on Auto: the local network and
   Bluetooth run by themselves, and a radio with a TNC stays off until you switch it on.

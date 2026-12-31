@@ -299,6 +299,17 @@ If you set up this node with version 0.2.0 or earlier, `lan` keeps its old setti
 the configuration file, and set `kind = "lan-udp"` and `enabled = "auto"` for `lan`. A
 running node picks up the change by itself.
 
+**Nodes elsewhere.** On a computer with internet, the driver `backbone` is on **Auto** too.
+It finds other nodes and connects to them, and sends a message straight to a node far away
+when both are online. For this it uses the public BitTorrent lookup network (the DHT), where
+it stores this node's current address under the node's key. A computer with a public IPv4
+address that others can reach is also listed there for everyone. To stop that, set
+`dht_announce = false` for `backbone` in the configuration file. To stay off the internet,
+choose **Off** for `backbone`.
+
+The driver also asks your home router to open UDP port 7400, so that other nodes can
+connect to this one. `port_mapping = false` stops that.
+
 The configuration file is `am-node.toml` in this folder. `am-node init` prints its path.
 
 | System | Folder |

@@ -44,7 +44,7 @@ pub fn register(r: &mut Registry) {
     r.add_driver(
         "backbone",
         InterfaceKind::Other,
-        "Internet links to other gateways over QUIC, through NAT and firewalls",
+        "Internet links to other nodes over QUIC, through NAT and firewalls",
         Arc::new(backbone::BackboneDriver::from_config),
     );
     r.add_driver(
@@ -79,7 +79,7 @@ pub fn register(r: &mut Registry) {
     );
     // These use whatever network or adapter there is, and wait where there is none. Not
     // `wifi-adhoc`: it takes the Wi-Fi interface away from the network it is on.
-    for kind in ["ethernet", "wifi", "lan-udp", "ble"] {
+    for kind in ["ethernet", "wifi", "lan-udp", "ble", "backbone"] {
         r.run_automatically(kind);
     }
 }
