@@ -219,6 +219,31 @@ impl LanDriver {
         }
     }
 
+    /// Run until `ctx` is cancelled and the links are down.
+    pub(crate) async fn run_on(self, ctx: DriverContext) {
+        let ttl = Duration::from_secs(self.cfg.beacon_s.max(1) * 3);
+        Run {
+            d: self,
+            ctx,
+            session: am_host::util::random_bytes(),
+            shared: Arc::default(),
+            table: PeerTable::new(ttl),
+            links: HashMap::new(),
+            fixed: Vec::new(),
+            uni: Arc::default(),
+            ident: None,
+            applied: None,
+            caps: LinkCapabilities::ip_lan(InterfaceKind::Other),
+            state: DriverState::Starting,
+            detail: String::new(),
+            last_status: None,
+            ttl,
+            answered: HashMap::new(),
+        }
+        .run()
+        .await;
+    }
+
     fn caps_for(&self, w: &Where) -> LinkCapabilities {
         self.caps
             .clone()
@@ -1189,26 +1214,7 @@ impl Run {
 
 impl Driver for LanDriver {
     fn start(self: Box<Self>, ctx: DriverContext) -> Result<(), HostError> {
-        let ttl = Duration::from_secs(self.cfg.beacon_s.max(1) * 3);
-        let run = Run {
-            d: *self,
-            ctx,
-            session: am_host::util::random_bytes(),
-            shared: Arc::default(),
-            table: PeerTable::new(ttl),
-            links: HashMap::new(),
-            fixed: Vec::new(),
-            uni: Arc::default(),
-            ident: None,
-            applied: None,
-            caps: LinkCapabilities::ip_lan(InterfaceKind::Other),
-            state: DriverState::Starting,
-            detail: String::new(),
-            last_status: None,
-            ttl,
-            answered: HashMap::new(),
-        };
-        tokio::spawn(run.run());
+        tokio::spawn(self.run_on(ctx));
         Ok(())
     }
 }

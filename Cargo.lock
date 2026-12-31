@@ -236,6 +236,7 @@ dependencies = [
  "sha1_smol",
  "socket2",
  "tokio",
+ "tokio-util",
  "toml",
  "tracing",
 ]
