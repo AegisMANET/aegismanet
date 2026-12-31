@@ -299,7 +299,7 @@ use am_host::driver::FrameMeta;
 use am_host::forwarder::{
     Action, Forwarder, ForwarderCtx, ForwarderInput, LinkView, Notice, OperatorCommand,
 };
-use am_host::gateway::GatewayDirectory;
+use am_host::gateway::{GatewayDirectory, Sought};
 use am_host::message::{
     Destination, Flow, Lifecycle, MessageClass as HostClass, MessageId, MessageRecord,
     Protection as HostProtection,
@@ -418,6 +418,10 @@ pub const GATEWAY_MAP_KEPT: usize = 1024;
 pub const GATEWAY_MAP_RESEND_MS: u64 = 20 * 60_000;
 /// How far ahead of this node's clock a record's issue time may be (minutes).
 const GATEWAY_MAP_SKEW_MIN: u32 = 10;
+/// How often the backbone driver is told which nodes have messages waiting.
+const SOUGHT_EVERY_MS: u64 = 2_000;
+/// Nodes with messages waiting that it is told of, at most.
+const SOUGHT_MAX: usize = 32;
 /// Beacons waiting for this node's backbone driver, at most.
 const BEACONS_FOR_DRIVER: usize = 64;
 /// A partial frame is dropped once no piece of it has come for this long, or for 16
@@ -1150,6 +1154,8 @@ pub struct Router {
     names: BTreeMap<NodeId, KnownName>,
     /// Backbone beacons carried for gateways.
     beacons: BeaconCache,
+    /// When the backbone driver was last told which nodes have messages waiting.
+    sought_ms: u64,
     /// This gateway's own beacon, from the backbone driver, while serving.
     own_beacon: Vec<u8>,
     /// When each view last went to, or came from, each neighbour.
@@ -1564,6 +1570,7 @@ impl Router {
             name: None,
             names: BTreeMap::new(),
             beacons: BeaconCache::new(BEACONS_CARRIED),
+            sought_ms: 0,
             own_beacon: Vec::new(),
             beacon_sent: HashMap::new(),
             beacons_for_driver: Vec::new(),
@@ -1961,7 +1968,7 @@ impl Router {
         if *self.engine.reg() != reg {
             self.engine.set_reg(reg);
         }
-        if self.share_gateway(ctx.gateway, reg.amateur_licensed) {
+        if self.share_gateway(ctx.gateway, reg.amateur_licensed, now) {
             // Neighbours learn at once that this node started or stopped serving; one
             // whose hello is still on its way, as soon as that is in.
             for c in self.contacts.values_mut() {
@@ -2033,10 +2040,44 @@ impl Router {
         e
     }
 
+    /// The nodes that messages carried here are addressed to and that are not in
+    /// contact: own messages first, then by urgency, then the newest.
+    fn sought(&self) -> Vec<Sought> {
+        let mut waiting: Vec<_> = self
+            .engine
+            .store()
+            .iter()
+            .filter_map(|m| Some((m.dst.node()?, m)))
+            .filter(|(n, _)| *n != self.me && !self.contacts.keys().any(|(p, _)| p == n))
+            .map(|(n, m)| {
+                (
+                    (m.id.src != self.me, m.tier, std::cmp::Reverse(m.created)),
+                    n,
+                )
+            })
+            .collect();
+        waiting.sort_unstable();
+        let mut seen = HashSet::new();
+        waiting
+            .into_iter()
+            .map(|(_, n)| n)
+            .filter(|n| seen.insert(*n))
+            .take(SOUGHT_MAX)
+            .map(|n| Sought {
+                node: n.0,
+                key: self
+                    .keys
+                    .get(&n)
+                    .or_else(|| self.origin_keys.get(&n))
+                    .copied(),
+            })
+            .collect()
+    }
+
     /// Tell the backbone driver what the router knows about this node's gateway role,
     /// and take what the driver knows: whether it serves, and the exits per region.
     /// True if this node started or stopped serving.
-    fn share_gateway(&mut self, dir: &GatewayDirectory, amateur: bool) -> bool {
+    fn share_gateway(&mut self, dir: &GatewayDirectory, amateur: bool, now: u64) -> bool {
         let (serving, exits) = {
             let Ok(mut g) = dir.lock() else {
                 return false;
@@ -2044,6 +2085,15 @@ impl Router {
             g.designated = self.cfg.gateway;
             g.position = self.cfg.position;
             g.egress = self.radio_egress(amateur);
+            if g.driver {
+                if now.saturating_sub(self.sought_ms) >= SOUGHT_EVERY_MS {
+                    self.sought_ms = now;
+                    g.sought = self.sought();
+                }
+            } else {
+                g.sought.clear();
+                self.sought_ms = 0;
+            }
             let serving = self.cfg.gateway && g.driver && g.serving;
             self.own_beacon = if serving {
                 g.beacon.clone()

@@ -7,17 +7,19 @@
 //!
 //! **Mainline DHT** (with the `dht` feature, `dht = true` by default). Two uses:
 //!
-//! - *By key.* While serving, a gateway stores its signed ticket on the DHT under its
-//!   own node key (a BEP 44 mutable item, salt `aegis-backbone-v1`), every 30 minutes.
-//!   Another gateway that knows the key but cannot reach the addresses it has, for
+//! - *By key.* A node with an uplink stores its signed ticket on the DHT under its own
+//!   node key (a BEP 44 mutable item, salt `aegis-backbone-v1`), every 30 minutes and
+//!   when its addresses change.
+//!   Another node that knows the key but cannot reach the addresses it has, for
 //!   example after the first one moved to another network, looks the key up and gets
 //!   its current addresses. No one else can write under that key.
-//! - *By topic* (opt-in: `dht_announce = true`). A serving gateway announces its
-//!   backbone port under one well-known info hash (BEP 5), and a gateway with fewer
-//!   than two others connected asks the DHT who announced there, then asks each address
-//!   for its ticket on the ticket port. This finds gateways no one has told it about.
-//!   Announcing makes the gateway's public IPv4 address listable by anyone, so it is
-//!   off unless the operator turns it on. Anyone can also announce there, real gateway
+//! - *By topic.* A node that others can reach at a public IPv4 address announces its
+//!   backbone port under one well-known info hash (BEP 5), and a node with fewer than
+//!   two others connected asks the DHT who announced there, then asks each address for
+//!   its ticket on the ticket port. This finds nodes no one has told it about, so a new
+//!   node needs no configuration. Announcing makes the node's address listable by
+//!   anyone. Nodes behind NAT only search. `dht_announce = false` turns announcing off,
+//!   `true` announces in any case. Anyone can also announce there, real gateway
 //!   or not, so what is found this way is dialed a few at a time and judged like any
 //!   other peer. Defences against flooding the topic (trust and reputation) are
 //!   future work.
@@ -242,7 +244,7 @@ pub async fn read_seeds(
 }
 
 #[cfg(feature = "dht")]
-pub use dht::{Dht, Start, NODES_KEPT};
+pub use dht::{Dht, Start, LOOKUP_EVERY, NODES_KEPT};
 
 #[cfg(feature = "dht")]
 mod dht {
@@ -254,7 +256,7 @@ mod dht {
 
     /// Salt of the BEP 44 item a gateway stores its ticket under.
     pub const SALT: &[u8] = b"aegis-backbone-v1";
-    /// The BEP 5 topic gateways announce under (opt-in): SHA-1 of this text. A
+    /// The BEP 5 topic gateways announce under: SHA-1 of this text. A
     /// gateway with a home region also announces under its region's topic: SHA-1 of
     /// this text followed by the region's H3 index (8 bytes, big-endian).
     pub const TOPIC: &[u8] = b"aegismanet backbone gateways v1";
@@ -389,7 +391,8 @@ mod dht {
         /// Where the nodes met are saved, if anywhere.
         nodes_path: Option<std::path::PathBuf>,
         saved_at: Option<tokio::time::Instant>,
-        announce: bool,
+        /// The port to announce under the topics, if announcing.
+        announce: Option<u16>,
         found: Arc<Mutex<Vec<Found>>>,
         published_at: Option<tokio::time::Instant>,
         searched_at: Option<tokio::time::Instant>,
@@ -415,7 +418,6 @@ mod dht {
         /// The socket could not be opened.
         pub fn start(
             bootstrap: &[String],
-            announce: bool,
             loopback: bool,
             nodes_path: Option<std::path::PathBuf>,
         ) -> std::io::Result<Self> {
@@ -443,7 +445,7 @@ mod dht {
                 dht,
                 nodes_path,
                 saved_at: Some(tokio::time::Instant::now()),
-                announce,
+                announce: None,
                 found: Arc::default(),
                 published_at: None,
                 searched_at: None,
@@ -484,7 +486,21 @@ mod dht {
         /// Whether this gateway announces itself under the public topic.
         #[must_use]
         pub fn announces(&self) -> bool {
-            self.announce
+            self.announce.is_some()
+        }
+
+        /// Announce `port` under the topics from the next round on, or stop (`None`).
+        /// What was announced lapses from the DHT by itself.
+        pub fn set_announce(&mut self, port: Option<u16>) {
+            if port.is_some() && self.announce != port {
+                self.published_at = None;
+            }
+            self.announce = port;
+        }
+
+        /// Store the ticket again at the next round: this node's addresses changed.
+        pub fn renew(&mut self) {
+            self.published_at = None;
         }
 
         /// Set this gateway's home region (or none): it announces and searches there
@@ -514,9 +530,9 @@ mod dht {
             v
         }
 
-        /// While serving: store `ticket` (encoded) under this gateway's key and, if
-        /// announcing, announce `port` under the topic, every [`PUBLISH_EVERY`].
-        pub fn publish(&mut self, secret: &[u8; 32], ticket: Option<Vec<u8>>, port: u16) {
+        /// Store `ticket` (encoded) under this node's key and, if announcing, announce
+        /// the port under the topics, every [`PUBLISH_EVERY`].
+        pub fn publish(&mut self, secret: &[u8; 32], ticket: Option<Vec<u8>>) {
             if self
                 .published_at
                 .is_some_and(|t| t.elapsed() < PUBLISH_EVERY)
@@ -527,7 +543,8 @@ mod dht {
             self.published_at = Some(tokio::time::Instant::now());
             let dht = self.handle();
             let sk = mainline::SigningKey::from_bytes(secret);
-            let topics: Vec<Id> = if self.announce {
+            let port = self.announce;
+            let topics: Vec<Id> = if port.is_some() {
                 self.region
                     .map(region_topic)
                     .into_iter()
@@ -546,7 +563,7 @@ mod dht {
                     tracing::debug!(error = %e, "storing ticket on the DHT failed");
                 }
                 for t in topics {
-                    if let Err(e) = dht.announce_peer(t, Some(port)).await {
+                    if let Err(e) = dht.announce_peer(t, port).await {
                         tracing::debug!(error = %e, "announcing on the DHT failed");
                     }
                 }
@@ -554,18 +571,14 @@ mod dht {
         }
 
         /// Look up the current tickets of `keys` (gateways we cannot reach), a few
-        /// per round, each at most every [`LOOKUP_EVERY`].
-        pub fn lookup(&mut self, keys: impl IntoIterator<Item = PublicKey>) {
+        /// per round, each at most every `every`.
+        pub fn lookup(&mut self, keys: impl IntoIterator<Item = PublicKey>, every: Duration) {
             let mut n = 0;
             for key in keys {
                 if n >= LOOKUPS_PER_ROUND {
                     break;
                 }
-                if self
-                    .asked
-                    .get(&key)
-                    .is_some_and(|t| t.elapsed() < LOOKUP_EVERY)
-                {
+                if self.asked.get(&key).is_some_and(|t| t.elapsed() < every) {
                     continue;
                 }
                 self.asked.insert(key, tokio::time::Instant::now());
@@ -724,9 +737,9 @@ mod dht_tests {
         }
         .sign(|m| sk.sign(m).to_bytes())
         .unwrap();
-        let mut a = Dht::start(&net.bootstrap, false, true, None).unwrap();
-        let mut b = Dht::start(&net.bootstrap, false, true, None).unwrap();
-        a.publish(&[9; 32], Some(ticket.encode()), 7400);
+        let mut a = Dht::start(&net.bootstrap, true, None).unwrap();
+        let mut b = Dht::start(&net.bootstrap, true, None).unwrap();
+        a.publish(&[9; 32], Some(ticket.encode()));
         let mut got = Vec::new();
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -736,7 +749,7 @@ mod dht_tests {
             }
             // Each key is asked at most every 30 minutes; ask again until stored.
             b.forget_asks();
-            b.lookup([key]);
+            b.lookup([key], LOOKUP_EVERY);
         }
         assert!(!got.is_empty(), "ticket found by key");
         assert!(got.iter().all(|(t, at)| *t == ticket && at.is_none()));
@@ -760,9 +773,10 @@ mod dht_tests {
         let port = sock.local_addr().unwrap().port() - 1;
         let slot = Arc::new(Mutex::new(Some(ticket.encode())));
         tokio::spawn(crate::gwticket::serve(sock, slot));
-        let mut a = Dht::start(&net.bootstrap, true, true, None).unwrap();
-        a.publish(&[11; 32], Some(ticket.encode()), port);
-        let mut b = Dht::start(&net.bootstrap, false, true, None).unwrap();
+        let mut a = Dht::start(&net.bootstrap, true, None).unwrap();
+        a.set_announce(Some(port));
+        a.publish(&[11; 32], Some(ticket.encode()));
+        let mut b = Dht::start(&net.bootstrap, true, None).unwrap();
         let mut got = Vec::new();
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -785,7 +799,7 @@ mod dht_tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _g = rt.enter();
         let net = mainline::Testnet::builder(3).build().unwrap();
-        let mut d = Dht::start(&net.bootstrap, false, true, None).unwrap();
+        let mut d = Dht::start(&net.bootstrap, true, None).unwrap();
         assert_eq!(d.search_topics(), vec![dht::topic()]);
         d.set_region(Some(madrid));
         let mut seen = std::collections::HashSet::new();
@@ -821,7 +835,7 @@ mod dht_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("dht-nodes.json");
         // First run: from the configured list; the nodes it met are saved at stop.
-        let a = Dht::start(&net.bootstrap, false, true, Some(path.clone())).unwrap();
+        let a = Dht::start(&net.bootstrap, true, Some(path.clone())).unwrap();
         assert!(a.handle().bootstrapped().await);
         a.save().await;
         let saved = super::dht::load_nodes(&path);
@@ -829,7 +843,7 @@ mod dht_tests {
         assert!(saved.len() <= NODES_KEPT);
         // Second run, nothing configured: it joins through the saved nodes alone (in
         // a test, the public servers are out of reach).
-        let b = Dht::start(&[], false, true, Some(path.clone())).unwrap();
+        let b = Dht::start(&[], true, Some(path.clone())).unwrap();
         assert!(
             b.handle().bootstrapped().await,
             "joined through saved nodes"

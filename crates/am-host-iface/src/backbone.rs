@@ -1,5 +1,17 @@
-//! The `backbone` driver: internet links between gateways, over QUIC through NAT
+//! The `backbone` driver: internet links between nodes, over QUIC through NAT
 //! ([`am_backbone`]), and the gateway catalog that says who the gateways are.
+//!
+//! **Every node may use it.** A node joins by connecting to any other. Only those with a
+//! radio, a position and `gateway = true` serve as gateways and are in the catalog; the
+//! text below calls every node on the backbone a gateway.
+//!
+//! **Direct delivery.** The router names the nodes that messages here wait for
+//! ([`am_host::gateway::Sought`]). For each one not connected, the driver asks the
+//! connected nodes for its signed ticket (which also gives the key, if only the node id is
+//! known), looks the key up on the DHT, and dials it. It also asks the other side,
+//! through the nodes in between, to dial back; they pass on this node's ticket first, so
+//! that works when only this side can be reached. Two nodes that both sit behind NAT
+//! without IPv6 usually cannot connect.
 //!
 //! ```toml
 //! [[drivers]]
@@ -19,7 +31,7 @@
 //! address = "203.0.113.5:7400"
 //! # Discovery beyond the peers above (see `crate::discovery`):
 //! dht = true                                   # Mainline DHT: find gateways by key
-//! dht_announce = false                         # opt-in: public DHT gateway topic
+//! # dht_announce = false                       # default: only if others can reach it
 //! seed_domains = ["_gateways.aegismanet.org"]  # signed seed lists, when alone
 //! ```
 //!
@@ -80,7 +92,7 @@
 //! forgotten.
 //!
 //! **Discovery.** Beyond configured peers, the address book and radio beacons, the
-//! driver looks gateways up on the Mainline DHT (by key, and by an opt-in public topic)
+//! driver looks gateways up on the Mainline DHT (by key, and by a public topic)
 //! and, when no other gateway has been connected for two minutes, reads signed seed
 //! lists from DNS ([`crate::discovery`]). Whatever these find goes in the address book
 //! and is dialed. A gateway stores its ticket on the DHT whenever it has an uplink,
@@ -104,6 +116,8 @@
 //! catalog.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+#[cfg(feature = "dht")]
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -219,11 +233,12 @@ pub struct BackboneConfig {
     /// `loopback_only` mode unless `dht_bootstrap` is set.
     #[serde(default = "yes")]
     pub dht: bool,
-    /// Also announce on the DHT's public gateway topic, so gateways that know nothing
-    /// of this one can find it. Opt-in: anyone can then list this gateway's public
-    /// IPv4 address.
-    #[serde(default)]
-    pub dht_announce: bool,
+    /// Announce on the DHT's public gateway topic, so nodes that know nothing of this
+    /// one can find it; anyone can then list its public IPv4 address. Left out: only
+    /// while this node has a public IPv4 address that others can reach. `true`:
+    /// always. `false`: never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dht_announce: Option<bool>,
     /// DHT nodes to start from (`host:port`), used as given. Empty: the DHT nodes met in
     /// earlier runs (saved in `<state_dir>/dht-nodes.json`), and the usual public
     /// bootstrap servers only on a first run or if none of those answers.
@@ -359,6 +374,8 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 const REQUEST_SECS: u64 = 120;
 /// How often the reachability check is repeated.
 const RECHECK: Duration = Duration::from_secs(30 * 60);
+/// The same after this node's addresses changed, such as on another network.
+const RECHECK_MOVED: Duration = Duration::from_secs(60);
 /// How often the catalog is reconciled with each connected gateway.
 const SYNC_EVERY: Duration = Duration::from_secs(60);
 /// Gateways from the catalog kept connected for sync, besides seeds and exits: one
@@ -372,6 +389,11 @@ const MISMATCH_GRACE: Minutes = 10;
 const CROSS_CHECK_PEERS: usize = 64;
 /// Gateways from the address book dialed per round, at most.
 const REDIAL_PER_ROUND: usize = 4;
+/// With this many nodes connected, others from the address book are dialed only every
+/// [`REDIAL_WHEN_ENOUGH`], one at a time.
+const ENOUGH_PEERS: usize = 8;
+/// See [`ENOUGH_PEERS`].
+const REDIAL_WHEN_ENOUGH: Duration = Duration::from_secs(5 * 60);
 /// How often the address book is saved.
 const SAVE_BOOK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// The address book's file in the state directory.
@@ -411,6 +433,12 @@ const SYNC_SUMMARY: u8 = 5;
 /// other gateways it knows, nearest to the receiver's region first, each prefixed
 /// with its length (2 bytes, big-endian).
 const SYNC_TICKETS: u8 = 6;
+/// Sync kind: "send me the tickets you hold of these nodes" (node ids, 16 bytes each,
+/// at most [`EXCHANGE_TICKETS`]). Answered with [`SYNC_TICKETS`], or not at all.
+const SYNC_WHO: u8 = 7;
+/// How often the same node is asked for, of connected nodes and on the DHT, while
+/// messages wait for it.
+const SOUGHT_EVERY: Duration = Duration::from_secs(2 * 60);
 /// Tickets sent in one peer exchange, the sender's own included.
 const EXCHANGE_TICKETS: usize = 16;
 /// Other gateways' tickets kept for peer exchange, at most.
@@ -471,6 +499,8 @@ pub fn describe(r: Reach) -> String {
 struct Checked {
     reach: Reach,
     answered: Vec<SocketAddr>,
+    /// Every address it tried.
+    tried: Vec<SocketAddr>,
 }
 
 struct State {
@@ -490,6 +520,8 @@ struct State {
     retry_at: HashMap<Key, tokio::time::Instant>,
     seen_requests: HashSet<(Key, Key, u64)>,
     checked: Option<Checked>,
+    /// The addresses the last check started with.
+    checked_for: Vec<SocketAddr>,
     checked_at: Option<tokio::time::Instant>,
     checking: Option<tokio::task::JoinHandle<()>>,
     check_slot: Arc<std::sync::Mutex<Option<Checked>>>,
@@ -538,9 +570,18 @@ struct State {
     /// The Mainline DHT client, if on.
     #[cfg(feature = "dht")]
     dht: Option<crate::discovery::Dht>,
-    /// The backbone port, which the DHT topic announces.
+    /// The backbone port.
     #[cfg(feature = "dht")]
     port: u16,
+    /// Announce on the DHT topic: the operator's choice, or by what others reach.
+    #[cfg(feature = "dht")]
+    announce: Option<bool>,
+    /// Nodes that messages here wait for, by key.
+    sought: Vec<Key>,
+    /// When connected nodes were last asked for the ticket of a node, by node id.
+    asked: HashMap<[u8; 16], tokio::time::Instant>,
+    /// When a node from the address book was last dialed again.
+    redialed_at: Option<tokio::time::Instant>,
 }
 
 impl State {
@@ -572,6 +613,17 @@ impl State {
     /// transport finds.
     fn candidates(&self) -> Vec<Endpoint> {
         with_public(&self.public, self.bb.candidates())
+    }
+
+    /// The addresses among [`State::candidates`].
+    fn direct_candidates(&self) -> Vec<SocketAddr> {
+        self.candidates()
+            .into_iter()
+            .filter_map(|e| match e {
+                Endpoint::Direct(a) => Some(a),
+                Endpoint::Relay(_) => None,
+            })
+            .collect()
     }
 
     /// Our catalog's summary.
@@ -625,6 +677,7 @@ impl State {
             &self.me, &others, SYNC_PEERS, epoch,
         ));
         w.extend(self.regional());
+        w.extend(self.sought.iter().copied());
         w.remove(&self.me);
         w
     }
@@ -690,14 +743,8 @@ impl State {
     /// region first (newest first if its region is unknown).
     fn exchange_for(&self, to: &Key) -> Vec<u8> {
         let mut out = vec![SYNC_TICKETS];
-        let mut push = |b: &[u8]| {
-            if let Ok(n) = u16::try_from(b.len()) {
-                out.extend_from_slice(&n.to_be_bytes());
-                out.extend_from_slice(b);
-            }
-        };
         if let Some(own) = self.ticket_slot.lock().expect("lock").as_ref() {
-            push(own);
+            push_ticket(&mut out, own);
         }
         let there = self.book.get(to).and_then(|e| e.region);
         let mut others: Vec<(u64, &am_catalog::Ticket)> = self
@@ -715,9 +762,17 @@ impl State {
             .collect();
         others.sort_by_key(|(r, _)| *r);
         for (_, t) in others.into_iter().take(EXCHANGE_TICKETS - 1) {
-            push(&t.encode());
+            push_ticket(&mut out, &t.encode());
         }
         out
+    }
+}
+
+/// Add an encoded ticket to a [`SYNC_TICKETS`] frame.
+fn push_ticket(out: &mut Vec<u8>, ticket: &[u8]) {
+    if let Ok(n) = u16::try_from(ticket.len()) {
+        out.extend_from_slice(&n.to_be_bytes());
+        out.extend_from_slice(ticket);
     }
 }
 
@@ -804,6 +859,7 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         retry_at: HashMap::new(),
         seen_requests: HashSet::new(),
         checked: None,
+        checked_for: Vec::new(),
         checked_at: None,
         checking: None,
         check_slot: Arc::default(),
@@ -835,6 +891,11 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         dht: start_dht(&cfg, &ctx.state_dir),
         #[cfg(feature = "dht")]
         port: cfg.port,
+        #[cfg(feature = "dht")]
+        announce: cfg.dht_announce,
+        sought: Vec::new(),
+        asked: HashMap::new(),
+        redialed_at: None,
     };
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     loop {
@@ -926,6 +987,12 @@ async fn inbound(st: &mut State, ctx: &DriverContext, got: am_backbone::Inbound)
             } else if st.bb.connected(&req.to) {
                 // Pass it on, once, to a gateway we are connected to.
                 let to = req.to;
+                // The target can only dial an address it knows.
+                if let Some(t) = st.tickets.get(&req.from) {
+                    let mut f = vec![SYNC_TICKETS];
+                    push_ticket(&mut f, &t.encode());
+                    let _ = st.bb.send(&to, &[], &Frame::Sync(f)).await;
+                }
                 let _ = st.bb.send(&to, &[], &Frame::Rendezvous(req)).await;
             }
         }
@@ -1011,6 +1078,17 @@ async fn sync_in(st: &mut State, ctx: &DriverContext, from: Key, b: &[u8]) {
                 if let Ok(t) = am_catalog::Ticket::decode(one) {
                     st.note_ticket(t, None, now);
                 }
+            }
+        }
+        SYNC_WHO => {
+            let mut f = vec![SYNC_TICKETS];
+            for id in body.chunks_exact(16).take(EXCHANGE_TICKETS) {
+                if let Some(t) = st.tickets.values().find(|t| t.key[..16] == *id) {
+                    push_ticket(&mut f, &t.encode());
+                }
+            }
+            if f.len() > 1 {
+                let _ = st.bb.send(&from, &[], &Frame::Sync(f)).await;
             }
         }
         DIR_RECORD if st.known(&from) => {
@@ -1215,9 +1293,12 @@ async fn sync_with(st: &mut State, ctx: &DriverContext, key: Key) {
     st.synced_at.insert(key, tokio::time::Instant::now());
 }
 
-fn start_rendezvous(st: &mut State, key: Key, now: bool) {
+/// Dial `key` for a while unless that was done just now. Returns whether a new attempt
+/// began, so that the far side can be asked to dial too. That may work where this side
+/// has no address to dial.
+fn start_rendezvous(st: &mut State, key: Key, now: bool) -> bool {
     if st.trying.get(&key).is_some_and(|t| !t.is_finished()) {
-        return;
+        return false;
     }
     if !now
         && st
@@ -1225,23 +1306,65 @@ fn start_rendezvous(st: &mut State, key: Key, now: bool) {
             .get(&key)
             .is_some_and(|t| *t > tokio::time::Instant::now())
     {
-        return;
+        return false;
     }
     let eps = st.endpoints(&key);
-    if eps.is_empty() {
-        return;
-    }
-    let bb = st.bb.clone();
     st.retry_at.insert(
         key,
         tokio::time::Instant::now() + RENDEZVOUS_FOR + RETRY_AFTER,
     );
+    if eps.is_empty() {
+        return true;
+    }
+    let bb = st.bb.clone();
     st.trying.insert(
         key,
         tokio::spawn(async move {
             let _ = bb.rendezvous(&key, &eps, RENDEZVOUS_FOR).await;
         }),
     );
+    true
+}
+
+/// Take in which nodes messages wait for here, and ask the connected nodes for the
+/// tickets of those not connected: the ticket gives the key, if only the node id is
+/// known, and the current addresses.
+async fn seek(st: &mut State, ctx: &DriverContext) {
+    let sought = ctx.gateway.lock().expect("lock").sought.clone();
+    st.sought.clear();
+    let mut ask = vec![SYNC_WHO];
+    st.asked.retain(|_, t| t.elapsed() < SOUGHT_EVERY);
+    let any = st.links.keys().any(|k| st.bb.connected(k));
+    for s in sought {
+        let key = s
+            .key
+            .or_else(|| st.tickets.keys().find(|k| node_id(k) == s.node).copied())
+            .or_else(|| {
+                st.book
+                    .iter()
+                    .map(|(k, _)| *k)
+                    .find(|k| node_id(k) == s.node)
+            });
+        if let Some(k) = key {
+            if k == st.me || st.bb.connected(&k) {
+                continue;
+            }
+            // Its link counts only once the node is known.
+            if !st.known(&k) {
+                st.book.learn(k, Vec::new(), now_min());
+            }
+            st.sought.push(k);
+        }
+        if any && ask.len() <= 16 * (EXCHANGE_TICKETS - 1) && !st.asked.contains_key(&s.node) {
+            st.asked.insert(s.node, tokio::time::Instant::now());
+            ask.extend_from_slice(&s.node);
+        }
+    }
+    if ask.len() > 1 {
+        for k in st.links.keys().filter(|k| st.bb.connected(k)) {
+            let _ = st.bb.send(k, &[], &Frame::Sync(ask.clone())).await;
+        }
+    }
 }
 
 async fn maintain(st: &mut State, ctx: &DriverContext) {
@@ -1250,6 +1373,7 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
     st.book.expire(now);
     ctx.directory.expire_shared(now);
     let exits = choose_exits(st, now);
+    seek(st, ctx).await;
     let wanted = st.wanted(&exits);
     // Links follow connections to known gateways.
     let connected: Vec<Key> = st
@@ -1295,9 +1419,7 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
         if st.bb.connected(key) {
             continue;
         }
-        let was_trying = st.trying.get(key).is_some_and(|t| !t.is_finished());
-        start_rendezvous(st, *key, false);
-        if !was_trying && st.trying.get(key).is_some_and(|t| !t.is_finished()) {
+        if start_rendezvous(st, *key, false) {
             // Ask the far side to dial us too, through whoever is connected.
             let req = st.bb.rendezvous_request(*key, now_unix(), REQUEST_SECS);
             send_request(st, &req).await;
@@ -1326,7 +1448,6 @@ fn start_dht(cfg: &BackboneConfig, state_dir: &std::path::Path) -> Option<crate:
     }
     match crate::discovery::Dht::start(
         &cfg.dht_bootstrap,
-        cfg.dht_announce,
         cfg.loopback_only,
         Some(state_dir.join(DHT_NODES_FILE)),
     ) {
@@ -1364,13 +1485,23 @@ fn discover(st: &mut State, now: Minutes) {
     #[cfg(feature = "dht")]
     let mut taken = Vec::new();
     #[cfg(feature = "dht")]
+    let announce = announce_port(st);
+    #[cfg(feature = "dht")]
+    let sought: Vec<Key> = st
+        .sought
+        .iter()
+        .filter(|k| !st.bb.connected(k))
+        .copied()
+        .collect();
+    #[cfg(feature = "dht")]
     if let Some(dht) = st.dht.as_mut() {
+        dht.set_announce(announce);
         // Stored whenever there is an uplink, serving or not, so that gateways that
         // carry no radio (cloud seeds) can be found by key too.
         let uplink = connected > 0 || st.bb.relay_connected();
         if uplink {
             let ticket = st.ticket_slot.lock().expect("lock").clone();
-            dht.publish(&st.secret, ticket, st.port);
+            dht.publish(&st.secret, ticket);
         }
         let lost: Vec<Key> = st
             .book
@@ -1381,7 +1512,8 @@ fn discover(st: &mut State, now: Minutes) {
             .map(|(k, _)| *k)
             .collect();
         dht.keep_nodes();
-        dht.lookup(lost);
+        dht.lookup(sought, SOUGHT_EVERY);
+        dht.lookup(lost, crate::discovery::LOOKUP_EVERY);
         // Search while few gateways are connected, or none in or near our region.
         dht.search(connected < 2 || none_near);
         taken = dht.take();
@@ -1447,10 +1579,22 @@ fn cross_check(st: &mut State, candidates: &[Key], now: Minutes) {
 /// ones whose records lapsed, which may be on the far side of a cut. Each attempt
 /// counts as failed until a connection shows up, which pushes the next one back.
 fn redial(st: &mut State, wanted: &BTreeSet<Key>, now: Minutes) {
-    let due = st.book.due(now, usize::MAX);
+    // Connected well enough: a known node now and then, in case the internet split and
+    // it is on the other side. Otherwise every node would connect to every other.
+    let enough = st.links.keys().filter(|k| st.bb.connected(k)).count() >= ENOUGH_PEERS;
+    let most = match st.redialed_at {
+        Some(t) if enough && t.elapsed() < REDIAL_WHEN_ENOUGH => 0,
+        _ if enough => 1,
+        _ => REDIAL_PER_ROUND,
+    };
+    let due = if most == 0 {
+        Vec::new()
+    } else {
+        st.book.due(now, usize::MAX)
+    };
     let mut n = 0;
     for key in due {
-        if n >= REDIAL_PER_ROUND {
+        if n >= most {
             break;
         }
         if key == st.me || wanted.contains(&key) || st.bb.connected(&key) {
@@ -1458,6 +1602,7 @@ fn redial(st: &mut State, wanted: &BTreeSet<Key>, now: Minutes) {
         }
         start_rendezvous(st, key, false);
         st.book.failed(&key, now);
+        st.redialed_at = Some(tokio::time::Instant::now());
         n += 1;
     }
     if st
@@ -1607,6 +1752,80 @@ fn resolve_addresses(st: &mut State, now: Minutes) {
     }
 }
 
+/// The addresses for this node's ticket: those that answered the dial-back check, then
+/// those it has not tried yet, then IPv6 ones that did not answer. A firewall lets
+/// those through once this node dials out too, which a rendezvous makes it do.
+fn ticket_endpoints(found: Vec<Endpoint>, checked: Option<&Checked>) -> Vec<Vec<u8>> {
+    let mut v: Vec<(u8, Endpoint)> = found
+        .into_iter()
+        .filter_map(|e| {
+            let rank = match (&e, checked) {
+                (Endpoint::Relay(_), _) | (_, None) => 0,
+                (Endpoint::Direct(a), Some(c)) if c.answered.contains(a) => 0,
+                (Endpoint::Direct(a), Some(c)) if !c.tried.contains(a) => 1,
+                (Endpoint::Direct(a), _) if a.is_ipv6() => 2,
+                _ => return None,
+            };
+            Some((rank, e))
+        })
+        .collect();
+    v.sort_by_key(|(rank, _)| *rank);
+    v.iter()
+        .take(am_catalog::MAX_ENDPOINTS)
+        .map(|(_, e)| e.to_bytes())
+        .collect()
+}
+
+/// The port to announce on the DHT's public topic, if this node should: see
+/// [`BackboneConfig::dht_announce`].
+#[cfg(feature = "dht")]
+fn announce_port(st: &State) -> Option<u16> {
+    let interfaces: Vec<IpAddr> = match st.announce {
+        Some(true) => return Some(st.port),
+        Some(false) => return None,
+        None => if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .iter()
+            .map(if_addrs::Interface::ip)
+            .collect(),
+    };
+    reached_port(
+        &st.direct_candidates(),
+        &st.public,
+        &interfaces,
+        st.checked.as_ref(),
+    )
+}
+
+/// The port of a public IPv4 address of this node that others reach, or that no other
+/// node has tried yet: the first nodes of a mesh have nobody to check them. An address
+/// that a home router mapped does not count, because the ticket port is not mapped.
+#[cfg(feature = "dht")]
+fn reached_port(
+    found: &[SocketAddr],
+    public: &[SocketAddr],
+    interfaces: &[IpAddr],
+    checked: Option<&Checked>,
+) -> Option<u16> {
+    found
+        .iter()
+        .filter(|a| {
+            // A neighbour on the same network reaches a private address too.
+            let global = match a.ip() {
+                IpAddr::V4(v) => {
+                    let [x, y, ..] = v.octets();
+                    let shared = x == 100 && (64..128).contains(&y);
+                    !(v.is_private() || v.is_link_local() || v.is_loopback() || shared)
+                }
+                IpAddr::V6(_) => false,
+            };
+            public.contains(a) || (global && interfaces.contains(&a.ip()))
+        })
+        .filter(|a| a.is_ipv4())
+        .find(|a| checked.is_none_or(|c| c.answered.contains(a) || !c.tried.contains(a)))
+        .map(SocketAddr::port)
+}
+
 /// Make this gateway's ticket again now and then: its checked endpoints and a few
 /// gateways it is connected to.
 fn make_ticket(st: &mut State, ctx: &DriverContext, now: Minutes) {
@@ -1614,15 +1833,19 @@ fn make_ticket(st: &mut State, ctx: &DriverContext, now: Minutes) {
         return;
     }
     st.ticket_at = Some(tokio::time::Instant::now());
-    let checked = st.checked.clone().unwrap_or_default();
-    let mut endpoints: Vec<Vec<u8>> = Vec::new();
-    for e in st.candidates() {
-        let keep = match &e {
-            Endpoint::Direct(a) => st.checked.is_none() || checked.answered.contains(a),
-            Endpoint::Relay(_) => true,
-        };
-        if keep && endpoints.len() < am_catalog::MAX_ENDPOINTS {
-            endpoints.push(e.to_bytes());
+    let endpoints = ticket_endpoints(st.candidates(), st.checked.as_ref());
+    #[cfg(feature = "dht")]
+    {
+        let before = st
+            .ticket_slot
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .and_then(|b| am_catalog::Ticket::decode(b).ok());
+        if before.is_some_and(|t| t.endpoints != endpoints) {
+            if let Some(d) = st.dht.as_mut() {
+                d.renew();
+            }
         }
     }
     let peers: Vec<Key> = st
@@ -1914,7 +2137,10 @@ fn check_reach(st: &mut State) {
     if st.checking.as_ref().is_some_and(|t| !t.is_finished()) {
         return;
     }
-    let due = st.checked_at.is_none_or(|t| t.elapsed() > RECHECK);
+    let cands = st.direct_candidates();
+    let due = st.checked_at.is_none_or(|t| {
+        t.elapsed() > RECHECK || (t.elapsed() > RECHECK_MOVED && cands != st.checked_for)
+    });
     let Some(peer) = st.links.keys().find(|k| st.bb.connected(k)).copied() else {
         return;
     };
@@ -1924,20 +2150,14 @@ fn check_reach(st: &mut State) {
     st.checked_at = Some(tokio::time::Instant::now());
     let bb = st.bb.clone();
     let slot = st.check_slot.clone();
-    let cands: Vec<SocketAddr> = st
-        .candidates()
-        .into_iter()
-        .filter_map(|e| match e {
-            Endpoint::Direct(a) => Some(a),
-            Endpoint::Relay(_) => None,
-        })
-        .collect();
+    st.checked_for.clone_from(&cands);
     st.checking = Some(tokio::spawn(async move {
         if let Ok(ok) = bb.check_reach(&peer, &[], &cands).await {
             let r = reach(&cands, &ok, &[], bb.relay_connected());
             *slot.lock().expect("lock") = Some(Checked {
                 reach: r,
                 answered: ok,
+                tried: cands,
             });
         }
     }));
@@ -2446,9 +2666,81 @@ mod tests {
         let c = Checked {
             reach: Reach::default(),
             answered: vec![a],
+            tried: vec![a, b],
         };
         let v = own_endpoints(&cands, Some(&c));
         assert_eq!(v[0].answered, Some(false));
         assert_eq!(v[1].answered, Some(true));
+    }
+
+    #[test]
+    fn a_ticket_keeps_addresses_that_may_still_work() {
+        let e = |a: &str| Endpoint::Direct(a.parse().unwrap());
+        let (v6, v4, new) = (
+            e("[2001:db8::7]:7400"),
+            e("198.51.100.7:7400"),
+            e("203.0.113.9:7400"),
+        );
+        let found = vec![v6.clone(), v4.clone(), new.clone()];
+        let bytes = |v: &[&Endpoint]| v.iter().map(|e| e.to_bytes()).collect::<Vec<_>>();
+        assert_eq!(
+            ticket_endpoints(found.clone(), None),
+            bytes(&[&v6, &v4, &new])
+        );
+        // Behind a firewall and NAT, and one address is new since the check. The IPv6
+        // address stays: a rendezvous opens the firewall.
+        let c = Checked {
+            tried: vec![
+                "[2001:db8::7]:7400".parse().unwrap(),
+                "198.51.100.7:7400".parse().unwrap(),
+            ],
+            ..Checked::default()
+        };
+        assert_eq!(ticket_endpoints(found, Some(&c)), bytes(&[&new, &v6]));
+    }
+
+    #[cfg(feature = "dht")]
+    #[test]
+    fn only_a_node_that_others_can_reach_announces_itself() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let (open, lan, v6) = (
+            a("198.51.100.7:7400"),
+            a("192.168.1.7:7400"),
+            a("[2001:db8::7]:7400"),
+        );
+        let ips = [open.ip(), lan.ip(), v6.ip()];
+        let checked = |answered: &[SocketAddr]| Checked {
+            answered: answered.to_vec(),
+            tried: vec![open, lan, v6],
+            ..Checked::default()
+        };
+        // Nobody to check it yet, as for the first node of a mesh.
+        assert_eq!(reached_port(&[v6, open], &[], &ips, None), Some(7400));
+        assert_eq!(
+            reached_port(&[open], &[], &ips, Some(&checked(&[open]))),
+            Some(7400)
+        );
+        assert_eq!(
+            reached_port(&[open], &[], &ips, Some(&checked(&[]))),
+            None,
+            "a firewall"
+        );
+        // A laptop at home, also when a neighbour on its own network reached it.
+        assert_eq!(reached_port(&[v6, lan], &[], &ips, None), None);
+        assert_eq!(
+            reached_port(&[lan], &[], &ips, Some(&checked(&[lan]))),
+            None
+        );
+        // An address that a home router mapped is not on an interface.
+        assert_eq!(reached_port(&[open], &[], &[lan.ip()], None), None);
+        // Unless the operator says that it reaches this node.
+        assert_eq!(
+            reached_port(&[open], &[open], &[lan.ip()], None),
+            Some(7400)
+        );
+        // Asked for or refused by the operator.
+        let cfg = |t: &str| toml::from_str::<BackboneConfig>(t).unwrap().dht_announce;
+        assert_eq!(cfg(""), None);
+        assert_eq!(cfg("dht_announce = false"), Some(false));
     }
 }

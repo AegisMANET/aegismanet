@@ -118,8 +118,8 @@ persist = true              # keep carried messages on disk across restarts
 # actions = ["sound", "banner", "notify"]
 
 # Driver instances. Kinds available in a build: `am-node components`.
-# enabled = "auto" runs the drivers that need no setup (local network and Bluetooth) and
-# leaves the others off. true and false are your own choice, and always win.
+# enabled = "auto" runs the drivers that need no setup (local network, Bluetooth and
+# internet) and leaves the others off. true and false are your own choice, and always win.
 
 [[drivers]]
 name = "lan"
@@ -131,6 +131,16 @@ config = { port = 4717 }    # interface = "eth0" here: only that one
 name = "ble"
 kind = "ble"                # onboard Bluetooth LE: phone leaf nodes connect here
 enabled = "auto"
+
+[[drivers]]
+name = "backbone"
+kind = "backbone"           # the internet: finds other nodes and connects to them
+enabled = "auto"
+[drivers.config]
+port = 7400                 # UDP
+# port_mapping = false      # do not ask the home router to open that port
+# dht = false               # do not look for nodes on the public BitTorrent DHT
+# dht_announce = false      # never list this node there; else only if others can reach it
 
 [[drivers]]
 name = "tnc"

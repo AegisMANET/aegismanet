@@ -64,6 +64,15 @@ pub struct SharedRecord {
     pub org: Option<[u8; 4]>,
 }
 
+/// A node that carried messages are addressed to and that is not in contact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sought {
+    /// Its node id (the first 16 bytes of its key).
+    pub node: [u8; 16],
+    /// Its key, if this node has it.
+    pub key: Option<[u8; 32]>,
+}
+
 /// The shared state.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct GatewayState {
@@ -96,6 +105,10 @@ pub struct GatewayState {
     /// Router: beacons from other gateways heard on radio, for the driver to take.
     #[serde(skip)]
     pub beacons_in: Vec<Vec<u8>>,
+    /// Router: nodes with messages waiting here, for the driver to connect to if they
+    /// have internet too; most urgent first.
+    #[serde(skip)]
+    pub sought: Vec<Sought>,
     /// Driver: gateways in the catalog.
     pub catalog: Vec<GatewayView>,
     /// Driver: the catalog's signed records (`am_catalog::Record` wire form), each with
