@@ -87,6 +87,10 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
 - **Fake entries on the DHT do less harm.** A node that knows nobody yet asks many
   addresses, at random and over many networks, once a minute. Made-up nodes don't push
   nodes that it has been connected to out of its address book.
+- **Mail that waits is safer.** A node picks the three that hold its mail in different
+  networks, one of them known for at least a week if there is one. The sender leaves the
+  message with all three. A node that knows nobody yet reads the signed list of first nodes
+  at once, not after two minutes.
 
 ### Drivers
 

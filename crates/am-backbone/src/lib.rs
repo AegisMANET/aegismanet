@@ -480,6 +480,19 @@ impl Backbone {
         self.cached(key).is_some()
     }
 
+    /// The IP address that `key` is connected from, if it is connected without a relay.
+    #[must_use]
+    pub fn remote_ip(&self, key: &Key) -> Option<std::net::IpAddr> {
+        let c = self.cached(key)?;
+        let paths = c.paths();
+        let mut ips = paths.iter().filter_map(|p| match p.remote_addr() {
+            TransportAddr::Ip(a) => Some((p.is_selected(), a.ip())),
+            _ => None,
+        });
+        let first = ips.next()?;
+        Some(ips.find(|(used, _)| *used && !first.0).unwrap_or(first).1)
+    }
+
     /// Send a frame to the gateway `key`, connecting through `endpoints` if there is no
     /// connection yet.
     ///
