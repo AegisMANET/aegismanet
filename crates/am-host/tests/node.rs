@@ -61,7 +61,7 @@ fn chat_to(dest: &str, body: &str) -> Submission {
         priority: None,
         destination: Destination::Node { id: dest.into() },
         lifetime_s: None,
-        protection: Protection::Encrypted,
+        protection: Protection::Signed,
         content_type: "text/plain".into(),
         body: body.into(),
         region: None,

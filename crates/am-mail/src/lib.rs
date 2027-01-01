@@ -26,9 +26,8 @@
 //! the mail. Mail to several carries the `To` and `Cc` lists, never `Bcc`, so that the
 //! reader can answer everyone.
 //!
-//! Mail is signed and readable, like a message from the web page, unless the sender asks for
-//! `Sensitivity: private` or `X-Aegis-Protection: encrypted`. That keeps it off amateur
-//! links; nothing encrypts it yet.
+//! Mail is signed and readable, like a message from the web page. Nothing encrypts it, so
+//! mail that asks for that with `X-Aegis-Protection: encrypted` is refused.
 //! Only plain text is accepted: a radio mesh cannot carry attachments, so they are
 //! refused at submission with a clear error instead of being queued for days. Text in any
 //! character set that web browsers know is turned into UTF-8, and so are encoded subjects

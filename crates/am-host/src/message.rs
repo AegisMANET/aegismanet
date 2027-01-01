@@ -225,14 +225,15 @@ impl Destination {
     }
 }
 
-/// How the payload is protected. See docs/design/carriers-and-encryption.md.
+/// How the payload is protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Protection {
     /// Signed, readable by anyone: may cross amateur links.
     #[default]
     Signed,
-    /// End-to-end encrypted (Mode 1): never crosses an amateur hop.
+    /// Marked as encrypted: never crosses an amateur hop. Nothing encrypts messages, so
+    /// [`Submission::normalise`] refuses it; an older node may still send one.
     Encrypted,
 }
 
@@ -311,6 +312,11 @@ impl Submission {
                 self.class.name(),
                 self.body.len()
             )));
+        }
+        if self.protection == Protection::Encrypted {
+            return Err(HostError::Refused(
+                "messages can't be encrypted; every node that carries one can read it".into(),
+            ));
         }
         if self.class.needs_credential() && !by.responder {
             return Err(HostError::Refused(format!(
@@ -647,6 +653,14 @@ mod tests {
         let s = chat("hi").normalise(&user()).unwrap();
         assert_eq!(s.priority, Some(Priority::Civilian));
         assert_eq!(s.lifetime_s, Some(7 * 24 * 3600));
+    }
+
+    #[test]
+    fn a_message_cannot_claim_to_be_encrypted() {
+        let mut s = chat("hi");
+        s.protection = Protection::Encrypted;
+        let e = s.normalise(&user()).unwrap_err().to_string();
+        assert!(e.contains("can't be encrypted"), "{e}");
     }
 
     #[test]

@@ -268,8 +268,7 @@ fn deliver(
             body: payload(&m, &destination),
             destination,
             lifetime_s: None,
-            // As from the web page: marked as encrypted, it would stay off amateur links.
-            protection: m.protection.unwrap_or_default(),
+            protection: am_host::message::Protection::Signed,
             content_type: MAIL_CONTENT_TYPE.into(),
             region: None,
         })

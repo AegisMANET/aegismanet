@@ -8,7 +8,7 @@ After that, you can [join two computers](#4-join-two-computers) on your own netw
 > **Before you start.** This is early research software.
 >
 > - Don't rely on it for anyone's safety, and don't send test messages as `SOS`.
-> - **Messages are signed, but not encrypted yet.** Any node that carries a message can
+> - **Messages are signed, but not encrypted.** Any node that carries a message can
 >   read it, so don't send anything private.
 
 ## 1. Install
@@ -340,7 +340,7 @@ administrator can open it.
 **Apply and Save** rewrites this file without its comments. The commented original is
 [am-node.example.toml](../crates/am-host/am-node.example.toml).
 
-The web page has no encryption (TLS) yet, so leave it on `127.0.0.1`.
+The web page has no encryption (TLS), so leave it on `127.0.0.1`.
 
 ### If the computers don't see each other
 

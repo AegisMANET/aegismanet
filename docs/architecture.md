@@ -105,9 +105,7 @@ message class. Bulletins, responder operations and SOS acknowledgements need a c
   a directory, and drop messages that fail.
 - People have identities of their own, separate from nodes. Credentials for roles, such as
   responder, must lead back to an authority that the node's operator trusts.
-- **Message contents are not encrypted yet.** A message can be marked as encrypted, and
-  such a message is kept off amateur bands, but its text is still readable by every node
-  that carries it.
+- **Message contents are not encrypted.** Every node that carries a message can read it.
 
 ## Crates
 
