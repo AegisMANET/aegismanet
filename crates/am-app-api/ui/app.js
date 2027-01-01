@@ -1383,10 +1383,10 @@ const views = {
     // Peers heard comes from the forwarder; a forwarder with no status leaves the column out.
     const heard = r ? new Map(r.links.map((l) => [l.id, l.peers])) : null;
     const peers = (id) => { const p = heard.get(id) || []; return p.length ? p.map((x) => nodeRef(x)).flatMap((e, i) => i ? [", ", e] : [e]) : el("span", { class: "muted" }, "none"); };
-    v.replaceChildren(table(["Link", "Interface", "Carrier", "Direction", "MTU", "Transmit", "Encrypted", "Why restricted"].concat(heard ? ["Peers heard"] : []),
+    v.replaceChildren(table(["Link", "Interface", "Carrier", "Direction", "MTU", "Transmit", "Why restricted"].concat(heard ? ["Peers heard"] : []),
       ls.map((l) => [l.id, l.caps.interface, l.caps.carrier, l.caps.direction, l.caps.mtu,
         el("span", { class: l.envelope.may_transmit ? "ok" : "bad" }, l.envelope.may_transmit ? "yes" : "no"),
-        l.envelope.allows_encrypted ? "yes" : "no", l.envelope.reasons.join("; ")].concat(heard ? [peers(l.id)] : []))));
+        l.envelope.reasons.join("; ")].concat(heard ? [peers(l.id)] : []))));
     // Operator transmit controls (issue 72): they take effect at once and survive a restart.
     if (me.admin) {
       const ctl = await api("GET", "/radio-silence");

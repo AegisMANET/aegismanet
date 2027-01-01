@@ -124,6 +124,7 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
 ### Good to know
 
 - Messages are signed but not encrypted. Every node that carries or holds one can read it.
+  They can no longer be marked as encrypted, because that never hid anything.
 - Joining over the internet and holding mail were tested on one Linux computer, with
   simulated networks and home routers. They were not yet tested with real routers, the
   public DHT, IPv6 between places, macOS or Windows. Ad-hoc Wi-Fi was not tested on real

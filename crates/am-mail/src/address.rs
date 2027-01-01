@@ -1,6 +1,6 @@
 //! Mesh mail addresses and plain-text message parsing.
 
-use am_host::message::{Destination, MessageClass, Protection};
+use am_host::message::{Destination, MessageClass};
 use base64::Engine as _;
 
 /// Map an address to a destination.
@@ -90,8 +90,6 @@ pub struct ParsedMail {
     pub text: String,
     /// Class.
     pub class: MessageClass,
-    /// Requested protection, if the headers said.
-    pub protection: Option<Protection>,
     /// Who the headers name.
     pub to: Recipients,
 }
@@ -356,17 +354,12 @@ pub fn parse_mail(raw: &[u8], domain: &str) -> Result<ParsedMail, String> {
     } else {
         MessageClass::Chat
     };
-    let protection = match header(&h, "X-Aegis-Protection")
-        .map(str::to_ascii_lowercase)
-        .as_deref()
+    if let Some(p) = header(&h, "X-Aegis-Protection").filter(|p| !p.eq_ignore_ascii_case("signed"))
     {
-        Some("encrypted") => Some(Protection::Encrypted),
-        Some("signed") => Some(Protection::Signed),
-        Some(other) => return Err(format!("unknown X-Aegis-Protection '{other}'")),
-        None => header(&h, "Sensitivity")
-            .filter(|s| !s.eq_ignore_ascii_case("normal"))
-            .map(|_| Protection::Encrypted),
-    };
+        return Err(format!(
+            "X-Aegis-Protection '{p}' is not possible: messages are signed, not encrypted"
+        ));
+    }
     let from_name = header(&h, "From").and_then(|f| {
         let name = f.split('<').next()?.trim().trim_matches('"').trim();
         (!name.is_empty() && !name.contains('@')).then(|| decode_words(name))
@@ -389,7 +382,6 @@ pub fn parse_mail(raw: &[u8], domain: &str) -> Result<ParsedMail, String> {
         from_name,
         text,
         class,
-        protection,
     })
 }
 
@@ -504,6 +496,14 @@ mod tests {
         assert!(parse_address(&format!("bob@{id}.aegis.mesh"), D).is_none());
         assert!(parse_address("xyz@aegis.mesh", D).is_none());
         assert!(parse_address("0@hops.aegis.mesh", D).is_none());
+    }
+
+    #[test]
+    fn mail_cannot_claim_to_be_encrypted() {
+        let parse = |h: &str| parse_mail(format!("Subject: x\r\n{h}\r\n\r\nhi").as_bytes(), D);
+        assert!(parse("X-Aegis-Protection: encrypted").is_err());
+        assert!(parse("X-Aegis-Protection: signed").is_ok());
+        assert!(parse("Sensitivity: private").is_ok());
     }
 
     #[test]
