@@ -118,6 +118,23 @@ pub struct GatewayState {
     /// there.
     #[serde(skip)]
     pub keeps: Vec<([u8; 16], Vec<[u8; 16]>)>,
+    /// Backbone driver: tickets of nodes on the internet, best first, for neighbours that
+    /// ask for a way in.
+    #[serde(skip)]
+    pub ways: Vec<Vec<u8>>,
+    /// Backbone driver: it is on but connected to nobody, so the router should ask the
+    /// neighbours for ways in.
+    #[serde(skip)]
+    pub ways_wanted: bool,
+    /// Router: tickets from neighbours, for the driver to take.
+    #[serde(skip)]
+    pub ways_in: Vec<Vec<u8>>,
+    /// Backbone driver: an invitation to give to others (`aegisjoin1:...`); empty until
+    /// there is a node to name in it.
+    pub invitation: String,
+    /// An invitation someone entered, for the driver to take.
+    #[serde(skip)]
+    pub join: Option<String>,
     /// Driver: gateways in the catalog.
     pub catalog: Vec<GatewayView>,
     /// Driver: the catalog's signed records (`am_catalog::Record` wire form), each with

@@ -601,6 +601,52 @@ pub async fn set_name(State(st): State<AppState>, h: HeaderMap, Json(b): Json<Na
     Ok(Json(json!({ "name": name })))
 }
 
+/// An invitation into the mesh, to give to someone who sets up a node. It names this
+/// node's addresses, so it is for the admin.
+pub async fn invitation(State(st): State<AppState>, h: HeaderMap) -> R {
+    admin(&st, &h)?;
+    let text = st
+        .node
+        .gateway()
+        .lock()
+        .map(|g| g.invitation.clone())
+        .unwrap_or_default();
+    let qr = (!text.is_empty())
+        .then(|| am_host::qr::encode(&text).ok())
+        .flatten();
+    Ok(Json(json!({ "invitation": text, "qr": qr })))
+}
+
+#[derive(Deserialize)]
+pub struct JoinBody {
+    invitation: String,
+}
+
+/// Take an invitation (admin): the backbone driver connects to the nodes in it.
+pub async fn join(State(st): State<AppState>, h: HeaderMap, Json(b): Json<JoinBody>) -> R {
+    admin(&st, &h)?;
+    let text: String = b.invitation.split_whitespace().collect();
+    if !text.starts_with("aegisjoin1:") || text.len() > 4096 {
+        return Err(am_host::HostError::Refused(
+            "this is not an invitation: one starts with aegisjoin1:".into(),
+        )
+        .into());
+    }
+    let gateway = st.node.gateway();
+    let mut g = gateway
+        .lock()
+        .map_err(|_| am_host::HostError::Refused("the node is busy".into()))?;
+    if !g.driver {
+        return Err(am_host::HostError::Refused(
+            "switch the backbone driver on first (Drivers page)".into(),
+        )
+        .into());
+    }
+    g.join = Some(text);
+    drop(g);
+    ok()
+}
+
 #[derive(Deserialize)]
 pub struct OperatorBody {
     attended: bool,

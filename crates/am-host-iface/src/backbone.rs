@@ -112,6 +112,12 @@
 //! mail for them too, say so when a sender asks, and leave it with this node, which
 //! delivers it over the local link.
 //!
+//! **Ways in without infrastructure.** A node that is connected to nobody asks its
+//! neighbours on other links for tickets (the router carries them). Each node also makes
+//! an invitation ([`crate::invite`]): a line of text with a few tickets and DHT nodes,
+//! which another node takes from its web page or `am-node join`. The address book keeps
+//! the nodes known for longest for good.
+//!
 //! **Regional peers.** The catalog answers how to get between radio and the backbone;
 //! discovery answers which gateways nearby get a bundle closer to a radio gateway.
 //! Relays without a radio exit publish no record, so they are found this way only. A
@@ -476,6 +482,14 @@ const NEAR_COPIES: usize = 2;
 /// Connected nodes to look for while too few of them hold this node's mail.
 const ENOUGH_TO_FIND_KEEPERS: usize = 24;
 /// The nodes that hold this node's mail, in the state directory.
+/// The current invitation, for `am-node invite`.
+pub const INVITATION_FILE: &str = "invitation.txt";
+/// An invitation to take, from `am-node join`. Removed once taken.
+pub const JOIN_FILE: &str = "join.txt";
+/// How often the invitation is made anew.
+const INVITE_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Connected to nobody for this long, a node asks its neighbours for a way in.
+const ASK_WAYS_AFTER: Duration = Duration::from_secs(10);
 const KEEPERS_FILE: &str = "backbone-keepers.json";
 /// The tickets of the nodes this node holds mail for, in the state directory.
 const HELD_FILE: &str = "backbone-held.json";
@@ -623,6 +637,10 @@ struct State {
     splits_seen: u64,
     /// Since when no other gateway has been connected.
     alone_since: Option<tokio::time::Instant>,
+    /// The invitation last made: when, and from which tickets.
+    invited: Option<(tokio::time::Instant, Vec<Vec<u8>>)>,
+    invitation_path: std::path::PathBuf,
+    join_path: std::path::PathBuf,
     /// Signed seed lists, read when alone.
     seed_reader: crate::discovery::SeedReader,
     /// This gateway's home region, from its position, if it has one.
@@ -919,6 +937,36 @@ impl State {
         }
     }
 
+    /// Tickets of nodes that others can reach, best first, for a newcomer: this node if it
+    /// is one, connected ones that hold mail, then those that held this node's mail.
+    fn ways(&self) -> Vec<Vec<u8>> {
+        let own = (self.holds_for(&self.me) != 0)
+            .then(|| self.ticket_slot.lock().expect("lock").clone())
+            .flatten();
+        let mut keys: Vec<Key> = Vec::new();
+        let holders = self.holders.keys().filter(|k| self.is_holder(k)).copied();
+        for k in self
+            .keepers
+            .named()
+            .filter(|k| self.is_holder(k))
+            .chain(holders)
+            .chain(self.keepers.wanted())
+        {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        let others = keys
+            .iter()
+            .filter_map(|k| self.tickets.get(k))
+            .filter(|t| !t.endpoints.is_empty())
+            .map(am_catalog::Ticket::encode);
+        own.into_iter()
+            .chain(others)
+            .take(crate::invite::MAX_TICKETS)
+            .collect()
+    }
+
     /// Forget tickets too old to use, and save those of the nodes this one holds mail for.
     fn save_held(&mut self, now: Minutes) {
         let keep = RETAIN_DAYS * 24 * 60;
@@ -1071,6 +1119,9 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         mismatch_logged: BTreeSet::new(),
         refused: HashMap::new(),
         alone_since: None,
+        invited: None,
+        invitation_path: ctx.state_dir.join(INVITATION_FILE),
+        join_path: ctx.state_dir.join(JOIN_FILE),
         region: None,
         tickets: HashMap::new(),
         exchanged_at: HashMap::new(),
@@ -1832,6 +1883,7 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
     make_ticket(st, ctx, now);
     let held = st.held().map(|t| (node_id(&t.key), t.encode())).collect();
     *st.held_slot.lock().expect("lock") = held;
+    ways_in(st, ctx, now).await;
     if std::mem::take(&mut st.tell_ticket) {
         let own = st.ticket_slot.lock().expect("lock").clone();
         if let Some(own) = own {
@@ -2406,6 +2458,105 @@ fn make_beacon(st: &mut State, ctx: &DriverContext, serving: bool, now: Minutes)
         return;
     };
     ctx.gateway.lock().expect("lock").beacon = b.encode();
+}
+
+/// Ways into the mesh that need no infrastructure: give some to the neighbours that ask,
+/// make the invitation, and take in what neighbours and people gave this node.
+async fn ways_in(st: &mut State, ctx: &DriverContext, now: Minutes) {
+    let ways = st.ways();
+    let wanted = st
+        .alone_since
+        .is_some_and(|t| t.elapsed() >= ASK_WAYS_AFTER);
+    let (got, mut join) = {
+        let mut g = ctx.gateway.lock().expect("lock");
+        g.ways.clone_from(&ways);
+        g.ways_wanted = wanted;
+        (std::mem::take(&mut g.ways_in), g.join.take())
+    };
+    if let Ok(text) = std::fs::read_to_string(&st.join_path) {
+        let _ = std::fs::remove_file(&st.join_path);
+        join = Some(text);
+    }
+    for t in got {
+        if let Ok(t) = am_catalog::Ticket::decode(&t) {
+            tracing::info!(node = %short(&t.key), "a neighbour named a node to connect to");
+            try_ticket(st, t, now);
+        }
+    }
+    if let Some(text) = join {
+        match crate::invite::Invitation::from_text(&text) {
+            Ok(i) => {
+                tracing::info!(
+                    nodes = i.tickets.len(),
+                    dht_nodes = i.dht.len(),
+                    "taking an invitation"
+                );
+                #[cfg(feature = "dht")]
+                if let (Some(d), false) = (&st.dht, i.dht.is_empty()) {
+                    d.start_from(i.dht.iter().map(ToString::to_string).collect());
+                }
+                for t in i.tickets {
+                    try_ticket(st, t, now);
+                }
+            }
+            Err(e) => tracing::warn!(error = ?e, "not an invitation"),
+        }
+    }
+    if st
+        .invited
+        .as_ref()
+        .is_none_or(|(t, from)| *from != ways || t.elapsed() >= INVITE_EVERY)
+    {
+        make_invitation(st, ctx, ways).await;
+    }
+}
+
+/// Dial the node that a neighbour's ticket or an invitation names. However old it is:
+/// whoever gave it knows no newer one.
+fn try_ticket(st: &mut State, t: am_catalog::Ticket, now: Minutes) {
+    let key = t.key;
+    if key == st.me {
+        return;
+    }
+    if !st.note_ticket(t.clone(), None, now) && !st.tickets.contains_key(&key) {
+        st.book.learn(key, t.endpoints.clone(), now);
+    }
+    if !st.bb.connected(&key) {
+        start_rendezvous(st, key, true);
+    }
+}
+
+async fn make_invitation(st: &mut State, ctx: &DriverContext, ways: Vec<Vec<u8>>) {
+    let own = st.ticket_slot.lock().expect("lock").clone();
+    let mut tickets: Vec<am_catalog::Ticket> = ways
+        .iter()
+        .chain(own.iter().filter(|o| !ways.contains(o)))
+        .filter_map(|b| am_catalog::Ticket::decode(b).ok())
+        .filter(|t| !t.endpoints.is_empty())
+        .collect();
+    tickets.truncate(crate::invite::MAX_TICKETS);
+    #[cfg(feature = "dht")]
+    let dht = match &st.dht {
+        Some(d) => tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::discovery::Dht::some_nodes(d.handle(), crate::invite::MAX_DHT_NODES),
+        )
+        .await
+        .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    #[cfg(not(feature = "dht"))]
+    let dht = Vec::new();
+    st.invited = Some((tokio::time::Instant::now(), ways));
+    let text = if tickets.is_empty() {
+        String::new()
+    } else {
+        crate::invite::Invitation { tickets, dht }.to_text()
+    };
+    if std::fs::write(&st.invitation_path, &text).is_err() {
+        tracing::debug!("could not save the invitation");
+    }
+    ctx.gateway.lock().expect("lock").invitation = text;
 }
 
 /// Take the beacons the router heard on radio. Each one's endpoints go in the address

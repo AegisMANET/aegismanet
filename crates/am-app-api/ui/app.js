@@ -126,6 +126,26 @@ function thisGateway(s, r) {
     el("p", { class: "muted" }, "Keep the addresses the other gateway can reach and drop the rest. Temporary IPv6 addresses change, so prefer a stable one. " +
       "Addresses are checked once another gateway is connected."));
 }
+// Ways into the mesh without DNS or any server: an invitation to give, and one to take.
+function invitations() {
+  const box = el("div", {}), text = el("textarea", { rows: 3, style: "width: 100%", placeholder: "aegisjoin1:..." });
+  const show = async () => {
+    const i = await api("GET", "/invitation");
+    if (!i.invitation) { box.replaceChildren(el("p", { class: "muted" }, "No invitation yet: this node knows no address to put in it.")); return; }
+    box.replaceChildren(i.qr ? qrCanvas(i.qr, 4) : "",
+      el("pre", { style: "user-select: all; white-space: pre-wrap; overflow-wrap: anywhere" }, i.invitation),
+      el("button", { class: "act", on: { click: () => copyText(i.invitation, "the invitation") } }, "Copy invitation"));
+  };
+  const join = async () => {
+    try { await api("POST", "/invitation", { invitation: text.value }); text.value = ""; showOk("Connecting to the nodes in the invitation"); }
+    catch (e) { showErr(e.message); }
+  };
+  return el("div", {}, el("h3", {}, "Invitations"),
+    el("p", { class: "muted" }, "An invitation lets a new node join through this one, even if it finds nobody by itself. Send it, print it, or carry it on a USB stick. It names addresses of this node and a few others, so give it only to people you want to join."),
+    el("button", { class: "act", on: { click: () => show().catch((e) => showErr(e.message)) } }, "Show invitation"), box,
+    el("p", {}, "Did someone give you an invitation? Paste it here:"), text,
+    el("button", { class: "act", on: { click: join } }, "Join"));
+}
 function gatewaySummary(r) {
   const n = r.gateways.length;
   const b = r.backbone || {};
@@ -1363,6 +1383,7 @@ const views = {
     const map = el("div", {});
     const drawMap = (x) => { if (x.backbone && x.backbone.map) map.replaceChildren(el("h3", {}, "Gateway map"), gatewayMap(x.backbone.map, x.gateways)); };
     drawMap(r); v.append(map);
+    if (r.backbone && r.backbone.driver) v.append(invitations());
     if (r.backbone && r.backbone.driver) v.append(thisGateway(s, r));
     else if (s.gateway) v.append(el("p", { class: "muted" }, "Designated a gateway, but no backbone driver is running: add one on the ", pageLink("drivers", "Drivers page"), " to connect to other gateways. Node key ", el("code", {}, s.node_key), "."));
     // The list, and the map when another gateway comes or goes, or one moves: it may be
