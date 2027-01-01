@@ -328,6 +328,14 @@ node, paste the text under **Invitations** on the same page and press **Join**. 
 without a browser, use `am-node invite` and `am-node join <text or file>`. An invitation
 names the addresses of a few nodes, so give it only to people who should join.
 
+**Nodes with a radio.** A node with a long-range radio and internet can pass messages
+between its area and the rest of the mesh, as an internet gateway. It starts by itself once
+it knows where it is: open **Gateways**, enter latitude and longitude or a Maidenhead locator
+under **This node's place**, and press **Save place**, then **Save to file** to
+keep it after a restart. Everyone in the mesh can then see the place, to about 17 km, next to the
+node's internet addresses. To never be a gateway, set `gateway = false` under
+`[components.forwarder.config]`.
+
 A node without internet, or with `backbone` off, gets mail from far away too, if a node on
 its local network or in direct radio range has internet. That node collects the mail and
 passes it on.

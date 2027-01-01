@@ -171,7 +171,7 @@ pub struct NodeStatus {
     pub attended: bool,
     /// Amateur mode: callsign plus licence declaration on record.
     pub amateur_mode: bool,
-    /// The operator designated this node a gateway: it keeps the shared person
+    /// This node is a gateway: it keeps the shared person
     /// directory and may grant responder rights.
     pub gateway: bool,
     /// When the licence was declared.
@@ -1203,7 +1203,7 @@ impl Node {
         }
     }
 
-    /// Whether the operator designated this node a gateway.
+    /// Whether this node is a gateway, by the operator's choice or by itself.
     #[must_use]
     pub fn is_gateway(&self) -> bool {
         self.inner.gateway.lock().is_ok_and(|g| g.designated)
@@ -2948,6 +2948,44 @@ impl Node {
         self.emit(NodeEvent::Config);
         self.run_forwarder(ForwarderInput::Tick);
         Ok(name)
+    }
+
+    /// Say where this node is (latitude, longitude in degrees), or take that away. A node
+    /// with a radio and internet needs it to serve as a gateway. The config file changes
+    /// only when it is saved.
+    ///
+    /// # Errors
+    /// Out of range, or the forwarder has no use for a position.
+    pub fn set_position(&self, position: Option<[f64; 2]>) -> Result<(), HostError> {
+        if position.is_some_and(|[lat, lng]| {
+            !((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lng))
+        }) {
+            return Err(HostError::Refused(
+                "latitude or longitude out of range".into(),
+            ));
+        }
+        {
+            let mut cfg = self.inner.cfg.write().expect("lock");
+            let f = &mut cfg.components.forwarder;
+            if f.kind != "dtn" {
+                return Err(HostError::Refused(
+                    "only the 'dtn' forwarder uses a position".into(),
+                ));
+            }
+            match position {
+                Some(p) => {
+                    let p = p.iter().map(|x| toml::Value::Float(*x)).collect();
+                    f.config.insert("position".into(), toml::Value::Array(p));
+                }
+                None => {
+                    f.config.remove("position");
+                }
+            }
+        }
+        self.inner.gateway.lock().expect("lock").place = Some(position);
+        self.emit(NodeEvent::Config);
+        self.run_forwarder(ForwarderInput::Tick);
+        Ok(())
     }
 
     // ---- operator transmit controls (issue 72) ----------------------------------------

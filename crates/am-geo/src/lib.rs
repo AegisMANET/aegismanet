@@ -245,8 +245,68 @@ pub fn maidenhead(lat: f64, lng: f64, pairs: u8) -> Result<String, GeoError> {
     Ok(out)
 }
 
+/// A position in degrees from text people write: latitude and longitude with a comma or
+/// space between, or a Maidenhead locator of 4 to 8 characters (the middle of its square).
+///
+/// # Errors
+/// [`GeoError`] if it is neither, or out of range.
+pub fn parse_place(text: &str) -> Result<(f64, f64), GeoError> {
+    let text = text.trim();
+    let mut n = text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|x| !x.is_empty());
+    if let (Some(a), Some(b), None) = (n.next(), n.next(), n.next()) {
+        let (lat, lng): (f64, f64) = (
+            a.parse().map_err(|_| GeoError)?,
+            b.parse().map_err(|_| GeoError)?,
+        );
+        return if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lng) {
+            Ok((lat, lng))
+        } else {
+            Err(GeoError)
+        };
+    }
+    if !matches!(text.len(), 4 | 6 | 8) || !text.is_ascii() {
+        return Err(GeoError);
+    }
+    let (mut lng, mut lat) = (-180.0, -90.0);
+    let steps: [(f64, f64, u8, u8); 4] = [
+        (20.0, 10.0, b'A', 18),
+        (2.0, 1.0, b'0', 10),
+        (5.0 / 60.0, 2.5 / 60.0, b'A', 24),
+        (0.5 / 60.0, 0.25 / 60.0, b'0', 10),
+    ];
+    let mut size = (0.0, 0.0);
+    for (pair, &(w, h, base, n)) in text.as_bytes().chunks(2).zip(&steps) {
+        let digit = |c: u8| {
+            let d = c.to_ascii_uppercase().wrapping_sub(base);
+            if d < n {
+                Ok(f64::from(d))
+            } else {
+                Err(GeoError)
+            }
+        };
+        lng += digit(pair[0])? * w;
+        lat += digit(pair[1])? * h;
+        size = (w, h);
+    }
+    Ok((lat + size.1 / 2.0, lng + size.0 / 2.0))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn places_as_people_write_them() {
+        assert_eq!(parse_place("39.47, -0.38"), Ok((39.47, -0.38)));
+        assert_eq!(parse_place(" 39.47 -0.38 "), Ok((39.47, -0.38)));
+        let (lat, lng) = parse_place("im99tl").unwrap();
+        assert_eq!(maidenhead(lat, lng, 3).unwrap(), "IM99tl");
+        assert!((lat - 39.47).abs() < 0.05 && (lng + 0.38).abs() < 0.1);
+        for bad in ["", "39,47, -0,38", "91, 0", "IM9", "ZZ99", "home", "nan, 1"] {
+            assert!(parse_place(bad).is_err(), "{bad}");
+        }
+    }
+
     use super::*;
 
     // Valencia, Spain.

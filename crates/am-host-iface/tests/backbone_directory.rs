@@ -31,7 +31,7 @@ async fn gateway(seed: u8, position: [f64; 2], port: u16, peer_seed: u8, peer_po
     cfg.components.forwarder = ComponentRef {
         kind: "dtn".into(),
         config: toml::from_str(&format!(
-            "persist = false\nhello_refresh_s = 5\nposition = [{lat}, {lng}]\ngateway = true"
+            "persist = false\nhello_refresh_s = 5\nposition = [{lat}, {lng}]"
         ))
         .unwrap(),
     };

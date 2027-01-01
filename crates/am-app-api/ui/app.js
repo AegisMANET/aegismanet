@@ -78,13 +78,18 @@ function showNodeName(name) {
 }
 // Internet gateways ("super nodes"): nodes with a working backbone uplink that carry
 // messages between distant areas.
-// This node's own role: the operator designates it; it serves (and says so in its
+// This node's own role: with a radio, a position and internet it becomes one by itself,
+// unless the operator chose otherwise; it serves (and says so in its
 // hellos) only while the backbone driver has an uplink and a published record. A reason
 // for not serving is the operator's to act on, so it is a warning.
 function ownRole(r) {
   const b = r.backbone || {};
   if (b.serving) return el("p", {}, "This node serves as an internet gateway.");
-  if (!r.gateway) return null;
+  if (!r.gateway) {
+    if (!b.driver || !b.egress || b.choice === false) return null;
+    return el("p", {}, b.position ? "This node starts as an internet gateway once it is connected to another node over the internet."
+      : "This node has a radio and can serve its area as an internet gateway. Say where it is, under This node's place.");
+  }
   const why = b.detail || (b.driver ? "" : "no backbone driver configured");
   return el("p", { class: why ? "warn" : "" }, "This node is set up as a gateway but not serving: " + (why || "starting") + ".");
 }
@@ -126,6 +131,18 @@ function thisGateway(s, r) {
     el("p", { class: "muted" }, "Keep the addresses the other gateway can reach and drop the rest. Temporary IPv6 addresses change, so prefer a stable one. " +
       "Addresses are checked once another gateway is connected."));
 }
+// Where this node is. Gateways publish it, to about 17 km.
+function nodePlace(b) {
+  const p = b.position, input = el("input", { type: "text", placeholder: "39.47, -0.38 or IM99tl", value: p ? p[0] + ", " + p[1] : "" });
+  const save = async () => {
+    try { await api("PUT", "/node/position", { place: input.value }); showOk(input.value.trim() ? "Place set" : "Place removed"); show("gateways", true); }
+    catch (e) { showErr(e.message); }
+  };
+  return el("div", {}, el("h3", {}, "This node's place"),
+    el("p", { class: "muted" }, "With a place, a radio and internet, this node passes messages between its area and the rest of the mesh by itself. Everyone in the mesh then sees the place, to about 17 km, next to this node's internet addresses. " +
+      "Messages from here also say which region they come from, about 120 km wide. Write latitude and longitude, or a Maidenhead locator. Leave it empty for no place."),
+    el("p", {}, input, " ", el("button", { class: "act", on: { click: save } }, "Save place")));
+}
 // Ways into the mesh without DNS or any server: an invitation to give, and one to take.
 function invitations() {
   const box = el("div", {}), text = el("textarea", { rows: 3, style: "width: 100%", placeholder: "aegisjoin1:..." });
@@ -149,7 +166,7 @@ function invitations() {
 function gatewaySummary(r) {
   const n = r.gateways.length;
   const b = r.backbone || {};
-  const self = b.serving ? "this node is one; " : r.gateway ? "this node is designated, not serving; " : "";
+  const self = b.serving ? "this node is one; " : r.gateway ? "this node is set up as one, not serving; " : "";
   if (!n) return self + "none heard";
   const last = Math.min(...r.gateways.map((g) => g.last_heard_s));
   return self + n + " heard nearby, last " + dur(last) + " ago";
@@ -1383,6 +1400,7 @@ const views = {
     const map = el("div", {});
     const drawMap = (x) => { if (x.backbone && x.backbone.map) map.replaceChildren(el("h3", {}, "Gateway map"), gatewayMap(x.backbone.map, x.gateways)); };
     drawMap(r); v.append(map);
+    if (r.backbone && me.admin) v.append(nodePlace(r.backbone));
     if (r.backbone && r.backbone.driver) v.append(invitations());
     if (r.backbone && r.backbone.driver) v.append(thisGateway(s, r));
     else if (s.gateway) v.append(el("p", { class: "muted" }, "Designated a gateway, but no backbone driver is running: add one on the ", pageLink("drivers", "Drivers page"), " to connect to other gateways. Node key ", el("code", {}, s.node_key), "."));

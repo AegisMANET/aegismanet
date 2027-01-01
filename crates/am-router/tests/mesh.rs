@@ -887,6 +887,90 @@ async fn a_serving_gateway_says_its_own_area_by_radio() {
     n.shutdown();
 }
 
+/// A node with nothing set about gateways.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_with_radio_internet_and_a_place_becomes_a_gateway_by_itself() {
+    let m = unique("auto-gw");
+    let radio = DriverConfig {
+        name: "lora".into(),
+        kind: "sim".into(),
+        enabled: true.into(),
+        config: toml::from_str(&format!("medium = '{m}'\ncarrier = 'licence-free'")).unwrap(),
+    };
+    let n = node(&[], "").await;
+    n.add_driver(radio.clone()).unwrap();
+    let a = node(&[], "").await;
+    let off = node(&[], "gateway = false\nposition = [39.47, -0.38]").await;
+    off.add_driver(radio.clone()).unwrap();
+    // The driver's part: connected to another node.
+    let online = |n: &Node, on: bool| {
+        let d = n.gateway();
+        let mut g = d.lock().unwrap();
+        (g.driver, g.uplink, g.serving) = (true, on, on);
+    };
+    online(&a, true);
+    online(&off, true);
+    let settled = || tokio::time::sleep(Duration::from_millis(1500));
+    settled().await;
+    assert!(!a.is_gateway(), "no radio and no place");
+    a.add_driver(radio).unwrap();
+    settled().await;
+    assert!(!a.is_gateway(), "no place");
+    assert!(a.set_position(Some([95.0, 0.0])).is_err());
+    a.set_position(Some([39.47, -0.38])).unwrap();
+    assert!(a
+        .config()
+        .components
+        .forwarder
+        .config
+        .contains_key("position"));
+    until("neighbour hears a gateway", || {
+        let g = status(&n)["gateways"][0].clone();
+        (g["peer"] == a.node_id() && g["serving"] == true).then_some(())
+    })
+    .await;
+    assert!(a.is_gateway() && !off.is_gateway());
+    // It hears messages for any gateway.
+    n.submit(
+        &Principal::user("alice"),
+        msg(
+            Destination::Role {
+                role: "gateway".into(),
+                area: None,
+            },
+            "to any gateway",
+        ),
+        None,
+    )
+    .unwrap();
+    until("message for any gateway", || {
+        inbox(&a)
+            .iter()
+            .any(|r| r.message.body == "to any gateway")
+            .then_some(())
+    })
+    .await;
+    // The internet goes: still a gateway, out of service.
+    online(&a, false);
+    until("out of service", || {
+        (status(&n)["gateways"][0]["serving"] == false).then_some(())
+    })
+    .await;
+    assert!(a.is_gateway());
+    // Its place is taken away: no gateway any more.
+    a.set_position(None).unwrap();
+    until("no gateway", || (!a.is_gateway()).then_some(())).await;
+    assert!(!a
+        .config()
+        .components
+        .forwarder
+        .config
+        .contains_key("position"));
+    for x in [n, a, off] {
+        x.shutdown();
+    }
+}
+
 /// A gateway that starts serving between its opening hello and the neighbour's answer
 /// tells the neighbour when the answer is in, not at the next refresh.
 #[tokio::test(flavor = "multi_thread")]

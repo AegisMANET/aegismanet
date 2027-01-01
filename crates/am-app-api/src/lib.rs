@@ -204,6 +204,7 @@ pub fn router(st: AppState) -> Router {
         .route("/frequencies", get(h::frequencies))
         .route("/frequencies/{profile}", put(h::set_frequencies))
         .route("/node/name", put(h::set_name))
+        .route("/node/position", put(h::set_position))
         .route("/invitation", get(h::invitation).post(h::join))
         .route(
             "/amateur",

@@ -96,6 +96,10 @@ fanout_copies = 32          # copy budget of channel and role messages among non
 radio_receivers = 4         # most neighbours one radio frame serves at once, 1 to 4
 channels = []               # open channels this node receives, such as ["village"]
 roles = []                  # roles this node receives for, such as ["medical"]
+# Where this node is (latitude, longitude). With a radio and internet, a node with a place
+# serves its area as an internet gateway, and the mesh sees the place to about 17 km.
+# position = [39.47, -0.38]
+gateway = "auto"            # false: never a gateway
 persist = true              # keep carried messages on disk across restarts
 # Lifetime caps in seconds, per class, never longer than the class default.
 # lifetime_s = { chat = 43200 }             # unicast
