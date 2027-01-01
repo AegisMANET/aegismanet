@@ -54,7 +54,8 @@ update all your nodes. 0.1.x nodes still don't work with either.
 - **A node with internet joins the mesh by itself.** A new node has the driver `backbone`
   set to **Auto**. It finds other nodes on the DHT and connects to them. The node need not
   be a gateway. It asks the home router to open UDP port 7400; `port_mapping = false` for
-  `backbone` stops that.
+  `backbone` stops that. For nodes to find each other this way, at least one node with
+  0.3.0 must be reachable at a public IPv4 address, or you list a peer in the settings.
 - **Messages go straight to nodes far away.** When a message waits for a node that is not
   near, this node finds that node's current address and connects to it, if both have
   internet.
@@ -92,8 +93,10 @@ update all your nodes. 0.1.x nodes still don't work with either.
 ### Good to know
 
 - Messages are signed but not encrypted. Every node that carries or holds one can read it.
-- Joining over the internet was tested with simulated networks and home routers, not yet
-  with real routers or the public DHT. Ad-hoc Wi-Fi was not tested on real Wi-Fi hardware.
+- Joining over the internet and holding mail were tested on one Linux computer, with
+  simulated networks and home routers. They were not yet tested with real routers, the
+  public DHT, IPv6 between places, macOS or Windows. Ad-hoc Wi-Fi was not tested on real
+  Wi-Fi hardware.
 
 ## 0.2.0
 
