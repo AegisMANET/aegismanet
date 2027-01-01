@@ -522,6 +522,8 @@ struct LinkInfo {
     /// Peers heard on this link, with when.
     peers: BTreeMap<NodeId, u64>,
     last_ident_ms: u64,
+    /// The last ident came when the link was not allowed to transmit.
+    ident_lost: bool,
     /// When this router last sent any frame here.
     last_tx_ms: u64,
     /// On radio channels: the ident interval from the airtime budget; `None` on links
@@ -2246,6 +2248,7 @@ impl Router {
             may_transmit,
             peers: BTreeMap::new(),
             last_ident_ms: 0,
+            ident_lost: false,
             last_tx_ms: 0,
             ident_every_ms,
             reasm: crate::wire::Reassembly::default(),
@@ -2295,6 +2298,11 @@ impl Router {
         info.interface = l.caps.interface;
         info.mtu = l.caps.mtu;
         info.bitrate_bps = bitrate(&l.caps);
+        // The ident at link-up was lost if the link could not transmit then, and on a radio
+        // channel the next may be 15 minutes away: say that we are here once it may.
+        if may_transmit && info.ident_lost {
+            info.ident_due_ms = Some(self.now_ms);
+        }
         info.may_transmit = may_transmit;
         info.ident_every_ms = ident_every_ms;
         let first = info.hello_every_ms.is_none();
@@ -2536,6 +2544,7 @@ impl Router {
             info.last_ident_ms = now;
             info.ident_wait_ms = 0;
             info.ident_due_ms = None;
+            info.ident_lost = !info.may_transmit;
             if info.leaf {
                 return;
             }
