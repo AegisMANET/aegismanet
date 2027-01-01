@@ -19,6 +19,15 @@ pub fn init() {
     subscriber(from_env, std::io::stdout).init();
 }
 
+/// Start logging to `out` instead.
+#[cfg(windows)]
+pub fn init_to<W>(out: W)
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    subscriber(EnvFilter::try_from_default_env().ok(), out).init();
+}
+
 /// With a filter from the operator, exactly what it asks for is logged.
 fn subscriber<W>(from_env: Option<EnvFilter>, out: W) -> impl Subscriber + Send + Sync
 where

@@ -107,9 +107,11 @@
   <button class="act" id="save-now">Save to file</button>
 </div>
 <main>
+  <section id="setup" class="hidden"></section>
   <section id="login">
     <fieldset>
       <legend>Sign in</legend>
+      <p id="setup-note" class="warn hidden" role="status">This node is new and has no owner yet. On the computer it runs on, open <strong>AegisMANET</strong> from the applications, or run <code>sudo am-node open</code> in a terminal. That brings up the page to set it up.</p>
       <p id="login-note" class="warn hidden" role="status">Your session has ended. Sign in again.</p>
       <p class="muted">With your name (such as <code>jane.smith-123456</code>, or <code>admin</code> for this node's admin) and password. <code>am-node token</code> shows the admin's.</p>
       <p class="muted">Have a boarding pass? Scan it into the name field with a barcode scanner, or with the camera button, then type the pass's password.</p>

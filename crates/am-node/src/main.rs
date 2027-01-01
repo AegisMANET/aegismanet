@@ -1,23 +1,26 @@
 //! `am-node`: the AegisMANET host daemon for macOS, Linux and Windows.
 //!
 //! One headless process: the node runtime, the REST API and web management UI, and the
-//! SMTP and IMAP adapters. Run it as a user service (launchd, systemd, Task Scheduler);
-//! see `packaging/`.
+//! SMTP and IMAP adapters. The installers run it as a system service; see `packaging/`.
 
 #![forbid(unsafe_code)]
 
 mod logs;
+mod open;
+#[cfg(windows)]
+mod service;
 
 use std::path::PathBuf;
 
-use am_host::config::{default_state_dir, NodeConfig};
+use am_host::config::{default_state_dir, service_state_dir, NodeConfig};
 use am_host::{Node, Registry};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(name = "am-node", version, about = "AegisMANET host daemon")]
 struct Cli {
-    /// Configuration file (default: am-node.toml in the state folder).
+    /// Configuration file. Default: am-node.toml in your own state folder if there is
+    /// one, otherwise that of the node installed on this computer.
     #[arg(long, short, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -27,7 +30,22 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the daemon (the default).
-    Run,
+    Run {
+        /// Run as the system service that the installers set up: use its state folder,
+        /// and make a new node there if it has none.
+        #[arg(long)]
+        service: bool,
+    },
+    /// Open the node's web page in the browser. For a new node that is the page to set it
+    /// up, and the computer asks for an administrator's password.
+    Open {
+        /// Show the address instead.
+        #[arg(long)]
+        print: bool,
+    },
+    /// Let whoever has the code with this hash set the new node up (`open` runs it).
+    #[command(hide = true)]
+    AllowSetup { hash: String },
     /// Write a starting configuration file for a node with this name. The environment
     /// variable `AM_NODE_TEMPLATE` names a file to start from instead of the built-in
     /// one; the container image sets it.
@@ -60,21 +78,54 @@ fn registry() -> Registry {
     r
 }
 
+const CONFIG: &str = "am-node.toml";
+
 fn config_path(cli: &Cli) -> PathBuf {
-    cli.config
-        .clone()
-        .unwrap_or_else(|| default_state_dir().join("am-node.toml"))
+    if let Some(p) = &cli.config {
+        return p.clone();
+    }
+    let own = default_state_dir().join(CONFIG);
+    let service = service_state_dir();
+    let installed = service.join(CONFIG);
+    match cli.cmd {
+        Some(Cmd::Run { service: true }) => installed,
+        // The page and the code are about the installed node, if there is one.
+        Some(Cmd::Open { .. } | Cmd::AllowSetup { .. }) if service.is_dir() => installed,
+        Some(Cmd::Init { .. }) => own,
+        // Only its folder can be seen without an administrator's rights.
+        _ if !own.exists() && service.is_dir() => installed,
+        _ => own,
+    }
 }
 
 fn load(path: &std::path::Path) -> Result<NodeConfig, String> {
-    if path.exists() {
-        NodeConfig::load(path).map_err(|e| e.to_string())
-    } else {
-        Err(format!(
+    match path.try_exists() {
+        Ok(true) => NodeConfig::load(path).map_err(|e| e.to_string()),
+        Ok(false) => Err(format!(
             "{} does not exist; run `am-node init` first",
             path.display()
-        ))
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(format!(
+            "{}: only an administrator may read the settings of the installed node. {}",
+            path.display(),
+            open::AS_ADMIN
+        )),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
+}
+
+/// Make a new node in the service's empty state folder, named after the computer. Its
+/// owner names it when they set it up.
+fn first_start(path: &std::path::Path) -> Result<(), String> {
+    if path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let dir = path.parent().ok_or("no state folder")?;
+    let text =
+        NodeConfig::template_named(&am_host::config::default_name()).map_err(|e| e.to_string())?;
+    // The mark first: with the configuration alone, the node would count as set up.
+    am_host::setup::begin(dir).map_err(|e| e.to_string())?;
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// How long the process waits, once `run` is done, for blocking calls still under way (a
@@ -82,8 +133,12 @@ fn load(path: &std::path::Path) -> Result<NodeConfig, String> {
 const LEFTOVERS: std::time::Duration = std::time::Duration::from_millis(500);
 
 fn main() -> std::process::ExitCode {
-    logs::init();
     let cli = Cli::parse();
+    #[cfg(windows)]
+    if matches!(cli.cmd, Some(Cmd::Run { service: true })) {
+        return service::run();
+    }
+    logs::init();
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(r) => r,
         Err(e) => {
@@ -105,7 +160,7 @@ fn main() -> std::process::ExitCode {
 
 async fn run(cli: &Cli) -> Result<(), String> {
     let path = config_path(cli);
-    match cli.cmd.as_ref().unwrap_or(&Cmd::Run) {
+    match cli.cmd.as_ref().unwrap_or(&Cmd::Run { service: false }) {
         Cmd::Init { name, force } => {
             let text = match std::env::var_os("AM_NODE_TEMPLATE") {
                 Some(t) => {
@@ -169,7 +224,22 @@ async fn run(cli: &Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::PeerInfo => peer_info(&load(&path)?),
-        Cmd::Run => daemon(path).await,
+        Cmd::Open { print } => {
+            let listen =
+                load(&path).map_or_else(|_| NodeConfig::default().api.listen, |c| c.api.listen);
+            let dir = path.parent().unwrap_or(std::path::Path::new("."));
+            open::open(listen, dir, cli.config.as_deref(), *print).await
+        }
+        Cmd::AllowSetup { hash } => {
+            let dir = path.parent().unwrap_or(std::path::Path::new("."));
+            am_host::setup::allow(dir, hash).map_err(|e| e.to_string())
+        }
+        Cmd::Run { service } => {
+            if *service {
+                first_start(&path)?;
+            }
+            daemon(path, stop_signal).await
+        }
     }
 }
 
@@ -248,7 +318,13 @@ fn peer_info(cfg: &NodeConfig) -> Result<(), String> {
     Ok(())
 }
 
-async fn daemon(path: PathBuf) -> Result<(), String> {
+/// Runs the node until `stop` resolves. A second `stop`, while it is shutting down, skips
+/// the wait for connections and drivers.
+async fn daemon<S, F>(path: PathBuf, stop: S) -> Result<(), String>
+where
+    S: Fn() -> F,
+    F: std::future::Future<Output = ()>,
+{
     let cfg = load(&path)?;
     // Every node has an admin person from the start; `am-node token` shows how they
     // sign in.
@@ -292,7 +368,7 @@ async fn daemon(path: PathBuf) -> Result<(), String> {
     tasks.spawn(watch_config(node.clone(), path.clone()));
     tracing::info!("management UI: http://{}/", api.listen);
     let result = tokio::select! {
-        () = stop_signal() => Ok(()),
+        () = stop() => Ok(()),
         Some(r) = tasks.join_next() => r.map_err(|e| e.to_string()).and_then(|r| r),
     };
     tracing::info!("shutting down");
@@ -321,7 +397,7 @@ async fn daemon(path: PathBuf) -> Result<(), String> {
                 tracing::warn!("drivers still stopping after 3 s; not waiting for them");
             }
         }
-        () = stop_signal() => {}
+        () = stop() => {}
     }
     tasks.shutdown().await;
     result

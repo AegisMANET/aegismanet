@@ -122,7 +122,9 @@ impl Default for NodeSection {
     }
 }
 
-fn default_name() -> String {
+/// The name of a node that nobody has named: the computer's, or a fixed one.
+#[must_use]
+pub fn default_name() -> String {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
         host_name()
@@ -206,6 +208,22 @@ pub fn default_state_dir() -> PathBuf {
         std::env::var_os("XDG_STATE_HOME")
             .map_or_else(|| home().join(".local/state"), PathBuf::from)
             .join("aegismanet")
+    }
+}
+
+/// Where the node that the installers set up keeps its state. It runs as a system service
+/// from when the computer starts, under an account of its own, so this is not in anyone's
+/// home folder.
+#[must_use]
+pub fn service_state_dir() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from("/Library/Application Support/AegisMANET")
+    } else if cfg!(windows) {
+        std::env::var_os("ProgramData")
+            .map_or_else(|| PathBuf::from("C:\\ProgramData"), PathBuf::from)
+            .join("AegisMANET")
+    } else {
+        PathBuf::from("/var/lib/aegismanet")
     }
 }
 
@@ -567,8 +585,14 @@ impl NodeConfig {
     pub fn load(path: &Path) -> Result<Self, HostError> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| HostError::Config(format!("{}: {e}", path.display())))?;
-        let cfg: Self = toml::from_str(&text)
+        let mut cfg: Self = toml::from_str(&text)
             .map_err(|e| HostError::Config(format!("{}: {e}", path.display())))?;
+        // The service's state is always beside its configuration, whoever reads this (the
+        // service, or an administrator's `am-node token`) and wherever the file came from.
+        let service = service_state_dir();
+        if path.parent() == Some(service.as_path()) {
+            cfg.node.state_dir = service;
+        }
         cfg.validate()?;
         Ok(cfg)
     }

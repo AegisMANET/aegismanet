@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the am-node .deb package.
+# Build the am-node .deb package, which also holds am-pass.
 #
 # Usage: build-deb.sh [--target <triple>] [extra cargo-deb args]
 #
@@ -13,5 +13,13 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../../../.." && pwd)"
 cd "$root"
 mkdir -p target/packages
-cargo deb -p am-node --output target/packages "$@"
+# cargo-deb builds only the package's own program, so build both first.
+target=()
+previous=""
+for arg in "$@"; do
+  [[ "$previous" == --target ]] && target=(--target "$arg")
+  previous="$arg"
+done
+cargo build --release -p am-node -p am-pass "${target[@]}"
+cargo deb --no-build -p am-node --output target/packages "$@"
 ls -1 target/packages/*.deb

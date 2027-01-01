@@ -1,0 +1,12 @@
+// Lets the node switch Wi-Fi networks for its ad-hoc Wi-Fi driver, which is off until an
+// operator turns it on. A system service gets this only by a rule.
+polkit.addRule(function (action, subject) {
+  if (subject.user === "aegismanet" &&
+      (action.id === "org.freedesktop.NetworkManager.network-control" ||
+       action.id === "org.freedesktop.NetworkManager.wifi.scan" ||
+       action.id === "org.freedesktop.NetworkManager.wifi.share.open" ||
+       action.id === "org.freedesktop.NetworkManager.wifi.share.protected" ||
+       action.id === "org.freedesktop.NetworkManager.settings.modify.system")) {
+    return polkit.Result.YES;
+  }
+});

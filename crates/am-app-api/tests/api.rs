@@ -1732,3 +1732,78 @@ async fn mail_to_a_person_is_theirs_alone() {
     assert_eq!(get(jane, one).await.0, 200);
     t.node.shutdown();
 }
+
+#[tokio::test]
+async fn the_owner_sets_a_new_node_up_once_with_a_code() {
+    let t = start().await;
+    let (p, h) = (t.port, format!("127.0.0.1:{}", t.port));
+    let setup = "/api/v1/setup";
+    let (_, r) = req(p, "GET", setup, &h, None, None).await;
+    assert!(r.contains(r#""pending":false"#), "{r}");
+
+    let dir = t.node.state_dir().to_path_buf();
+    am_host::setup::begin(&dir).unwrap();
+    let (code, hash) = am_host::setup::new_code();
+    am_host::setup::allow(&dir, &hash).unwrap();
+    let (_, r) = req(p, "GET", setup, &h, None, None).await;
+    assert!(r.contains(r#""pending":true"#), "{r}");
+    let body = |code: &str, password: &str| {
+        serde_json::json!({
+            "code": code, "node_name": "Clinic north", "full_name": "Ana García",
+            "name": "ana.garcia", "password": password, "list_in_directory": false,
+        })
+        .to_string()
+    };
+    let (c, _) = req(
+        p,
+        "POST",
+        setup,
+        &h,
+        None,
+        Some(&body("nope", "long enough")),
+    )
+    .await;
+    assert_eq!(c, 401);
+    // A refused form leaves the code usable.
+    let (c, _) = req(p, "POST", setup, &h, None, Some(&body(&code, "short"))).await;
+    assert_eq!(c, 422);
+    let (c, r) = req(
+        p,
+        "POST",
+        setup,
+        &h,
+        None,
+        Some(&body(&code, "long enough")),
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    let v: serde_json::Value = serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert!(v["recovery_code"].is_string() && v["archive"].is_string());
+    assert!(!dir.join("first-run").exists());
+    let (c, _) = req(
+        p,
+        "POST",
+        setup,
+        &h,
+        None,
+        Some(&body(&code, "long enough")),
+    )
+    .await;
+    assert_eq!(c, 409);
+
+    // Signed in as the owner, an admin, with what a mail client needs.
+    let token = v["token"].as_str();
+    let (_, r) = req(p, "GET", "/api/v1/whoami", &h, token, None).await;
+    assert!(
+        r.contains(r#""admin":true"#) && r.contains("ana.garcia-"),
+        "{r}"
+    );
+    let (_, r) = req(p, "GET", "/api/v1/mail", &h, token, None).await;
+    assert!(
+        r.contains(r#""port":1143"#) && r.contains("ana.garcia-"),
+        "{r}"
+    );
+    assert_eq!(req(p, "GET", "/api/v1/mail", &h, None, None).await.0, 401);
+    let (_, r) = req(p, "GET", "/api/v1/status", &h, token, None).await;
+    assert!(r.contains("Clinic north"), "{r}");
+}

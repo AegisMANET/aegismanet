@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AegisMANET
+Comment=Messages and settings of this AegisMANET node
+Exec=/usr/bin/am-node open
+Icon=aegismanet
+Terminal=false
+Categories=Network;

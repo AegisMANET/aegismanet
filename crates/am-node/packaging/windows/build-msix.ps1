@@ -3,8 +3,8 @@
   Build the am-node MSIX package.
 
 .DESCRIPTION
-  Builds am-node in release mode, stages it with AppxManifest.xml and the logo
-  assets and packs it with makeappx.exe. The tools come with the Windows 10/11 SDK.
+  Builds am-node and am-pass in release mode, stages them with AppxManifest.xml and the logo
+  assets and packs them with makeappx.exe. The tools come with the Windows 10/11 SDK.
   The package lands in target\packages\.
 
   Windows only installs signed MSIX packages, and the certificate subject must equal
@@ -52,7 +52,7 @@ $semver = ($meta.packages | Where-Object name -eq "am-node").version
 $version = (($semver -split "[-+]")[0]) + ".0"
 
 rustup target add $Target | Out-Null
-cargo build --release -p am-node --target $Target
+cargo build --release -p am-node -p am-pass --target $Target
 if ($LASTEXITCODE) { throw "cargo build failed" }
 
 $out = Join-Path $root "target\packages"
@@ -60,7 +60,7 @@ $stage = Join-Path $out "msix-stage"
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force (Join-Path $stage "Assets") | Out-Null
 
-Copy-Item "target\$Target\release\am-node.exe" $stage
+Copy-Item "target\$Target\release\am-node.exe", "target\$Target\release\am-pass.exe" $stage
 Copy-Item (Join-Path $here "Assets\*.png") (Join-Path $stage "Assets")
 Copy-Item "crates\am-host\am-node.example.toml" $stage
 (Get-Content (Join-Path $here "AppxManifest.xml") -Raw) `
