@@ -7,6 +7,7 @@
 //! - macOS: CoreBluetooth ([`Peripheral`] from the `mac` module).
 //! - Linux: BlueZ over D-Bus (the `bluez` module), with an extra LE Coded PHY
 //!   advertisement where the controller supports it.
+//! - Any Unix, used on macOS: another process (the [`remote`] module).
 //!
 //! This crate only moves bytes. The leaf protocol, fragmentation and links live in
 //! `am-leaf` and `am-host-iface::ble`. It is a crate of its own because talking to
@@ -21,11 +22,27 @@
 //! needs Bluetooth permission (an `NSBluetoothAlwaysUsageDescription` in its embedded
 //! Info.plist and the user's consent), or the adapter reports `Unauthorized`.
 
+use serde::{Deserialize, Serialize};
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use tokio::sync::mpsc::UnboundedSender;
 
+#[cfg(unix)]
+pub mod remote;
+
+/// A GATT peripheral that runs, in this process or another. Dropping it stops it.
+pub trait Gatt: Send {
+    /// Notify one fragment to a central that subscribed.
+    fn notify(&self, central: &str, fragment: Vec<u8>);
+}
+
+impl Gatt for Peripheral {
+    fn notify(&self, central: &str, fragment: Vec<u8>) {
+        Self::notify(self, central, fragment);
+    }
+}
+
 /// The adapter's state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdapterState {
     /// Not known yet.
     Unknown,
@@ -37,12 +54,14 @@ pub enum AdapterState {
     Unauthorized,
     /// Bluetooth is off.
     PoweredOff,
+    /// Nobody is logged in whose session could run Bluetooth (see [`remote`]).
+    NoSession,
     /// Ready.
     PoweredOn,
 }
 
 /// Events from the backend.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BleEvent {
     /// The adapter changed state. Anything but `PoweredOn` drops every central.
     State(AdapterState),
@@ -70,14 +89,14 @@ pub enum BleEvent {
 }
 
 /// What is being advertised.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Advertising {
     /// An LE Coded PHY (long range) advertisement runs beside the 1M one.
     pub coded: bool,
 }
 
 /// What to advertise.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeripheralConfig {
     /// Service UUID.
     pub service: String,

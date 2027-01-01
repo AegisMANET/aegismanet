@@ -18,7 +18,7 @@ Download the file for your computer from the
 
 | Computer | Use |
 | --- | --- |
-| Mac, Apple silicon or Intel | the file ending in `-macos-universal.dmg` |
+| Mac, Apple silicon or Intel | the file ending in `-macos-universal.pkg` |
 | Windows 10 (version 2004 or later) or 11, Intel or AMD | the file ending in `-windows-x64.msix` |
 | Windows on Arm | the file ending in `-windows-arm64.msix` |
 | Debian 12 or later, Ubuntu 24.04 or later, Intel or AMD | the file ending in `_amd64.deb` |
@@ -30,12 +30,13 @@ For another system, or to change the code, [build it from source](building.md).
 
 ### Mac
 
-Open the disk image and double-click `install.command`. It asks for your Mac password and
-for a name for this node, then starts the node in the background. At the end it prints
-how to sign in: keep the password.
+Double-click the file and follow the steps. macOS asks for your password, because the node
+runs as a service: it starts with the Mac, before anyone logs in. At the end your browser
+opens the page to [set up the node](#set-up-the-node). You can also open it later with
+**AegisMANET** in **Applications**.
 
-If macOS refuses to open `install.command`, open **System Settings**, **Privacy &
-Security**, and choose **Open Anyway**.
+Allow Bluetooth and the local network if macOS asks: nodes nearby find each other that way.
+Bluetooth works only while someone is logged in to the Mac.
 
 ### Windows
 
@@ -286,12 +287,10 @@ your network.
 
 First start a node on **each** computer:
 
-**Mac.** The installer has already started it. `am-node token` shows the password again.
-
-**Windows, Debian, Ubuntu and Raspberry Pi OS.** The installer has started it too.
-[Set it up](#set-up-the-node) if you haven't yet, with a different name on each computer.
-`sudo journalctl -u am-node` shows the log on Linux. On Windows it is the file
-`am-node.log` in the folder below.
+The installer has started it already. [Set it up](#set-up-the-node) if you haven't yet, with
+a different name on each computer.
+`sudo journalctl -u am-node` shows the log on Linux. On a Mac it is
+`/Library/Logs/AegisMANET/am-node.log`, and on Windows `am-node.log` in the folder below.
 
 Then, on each computer:
 
@@ -328,13 +327,13 @@ passes it on.
 The driver also asks your home router to open UDP port 7400, so that other nodes can
 connect to this one. `port_mapping = false` stops that.
 
-The configuration file is `am-node.toml` in this folder. On Linux and Windows only an
-administrator can open it.
+The configuration file is `am-node.toml` in this folder. Only an administrator
+can open it.
 
 | System | Folder |
 | --- | --- |
 | Linux | `/var/lib/aegismanet` |
-| Mac | `~/Library/Application Support/AegisMANET` |
+| Mac | `/Library/Application Support/AegisMANET/node` |
 | Windows | `C:\ProgramData\AegisMANET` |
 
 **Apply and Save** rewrites this file without its comments. The commented original is
@@ -476,7 +475,8 @@ the change too. **Adjust the gain automatically** changes it a little at a time,
 seconds, while something is heard. It makes up for a volume knob that is somewhat off, not
 for a radio that overloads the input at the lowest gain.
 
-- **Mac:** allow the microphone when macOS asks. macOS counts every sound input as one.
+- **Mac:** the installed node can't show the volume, because macOS keeps sound inputs from
+  programs that run before anyone logs in. Use the numbers that Direwolf prints.
 - **Windows:** the volume is shown, but the gain can only be set in the Windows sound
   settings.
 - **Linux:** needs the package `alsa-utils`. A sound card opened in the usual way serves one
@@ -502,8 +502,13 @@ that are far apart. See the
 
 ## Remove it
 
-- **Mac:** double-click `uninstall.command` in the disk image. Your data stays in the
-  folder listed in step 4.
+- **Mac:** run this in Terminal. Your data stays in the folder listed in step 4. Add
+  `--purge` to delete it too.
+
+  ```sh
+  sudo /Applications/AegisMANET.app/Contents/Resources/uninstall.sh
+  ```
+
 - **Windows:** uninstall **AegisMANET Node** in **Settings**, **Apps**. Your data stays in
   the folder listed in step 4.
 - **Debian, Ubuntu and Raspberry Pi OS:** `sudo apt remove am-node`. Your data stays in the

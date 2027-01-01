@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The node. It starts with the Mac, before anyone logs in, under an account of its own. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.aegismanet.node</string>
+	<key>AssociatedBundleIdentifiers</key>
+	<string>org.aegismanet.node</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Applications/AegisMANET.app/Contents/MacOS/am-node</string>
+		<string>run</string>
+		<string>--service</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>UserName</key>
+	<string>_aegismanet</string>
+	<key>GroupName</key>
+	<string>_aegismanet</string>
+	<key>StandardOutPath</key>
+	<string>/Library/Logs/AegisMANET/am-node.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Library/Logs/AegisMANET/am-node.log</string>
+</dict>
+</plist>

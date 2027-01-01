@@ -1,6 +1,6 @@
 name: Packages
 
-# Optional: builds the am-node installers (.deb, .dmg, .msix) and the container image.
+# Optional: builds the am-node installers (.deb, .pkg, .msix) and the container image.
 # Not part of normal CI. On v* tags it also attaches the installers to a draft GitHub
 # Release and pushes the image to Docker Hub; nothing is published otherwise.
 # Pull requests that touch the packaging build the Linux .deb and the image only. macOS and Windows
@@ -155,7 +155,7 @@ jobs:
       - if: failure()
         run: sudo journalctl -u am-node --no-pager | tail -100
 
-  dmg:
+  pkg:
     if: github.event_name != 'pull_request'
     runs-on: macos-latest
     # Apple's notary service usually answers within minutes, but the build script gives
@@ -174,7 +174,7 @@ jobs:
         with:
           toolchain: stable
       - name: Compile
-        run: crates/am-node/packaging/macos/build-dmg.sh --compile-only
+        run: crates/am-node/packaging/macos/build-pkg.sh --compile-only
       # Runs after compiling, so that no dependency's build script can reach the key.
       # The identity comes from the certificate itself: replacing the secrets is enough
       # to sign as someone else.
@@ -204,7 +204,7 @@ jobs:
           security set-keychain-settings -lut 7200 "$keychain"
           security unlock-keychain -p "$keychain_password" "$keychain"
           base64 --decode <<< "$MACOS_P12_BASE64" > "$p12"
-          security import "$p12" -f pkcs12 -k "$keychain" -P "$MACOS_P12_PASSWORD" -T /usr/bin/codesign
+          security import "$p12" -f pkcs12 -k "$keychain" -P "$MACOS_P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productbuild
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" login.keychain-db
           identity="$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application: / && !seen[$2]++ { print $2 }')"
@@ -213,27 +213,74 @@ jobs:
             security find-identity -p codesigning "$keychain"
             exit 1
           fi
+          # The package itself needs a certificate of its own kind.
+          installer="$(security find-identity -v "$keychain" | awk '/"Developer ID Installer: / && !seen[$2]++ { print $2 }')"
+          if [ "$(grep -c . <<< "$installer")" != 1 ]; then
+            installer=""
+            message="MACOS_P12_BASE64 holds no Developer ID Installer certificate with its private key, so the package is not signed and macOS blocks it on other Macs."
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "::error::$message"; exit 1; fi
+            echo "::warning::$message"
+          fi
           printf '%s\n' "$MACOS_NOTARY_KEY" > "$p8"
           xcrun notarytool store-credentials am-notary --keychain "$keychain" \
             --key "$p8" --key-id "$MACOS_NOTARY_KEY_ID" --issuer "$MACOS_NOTARY_ISSUER_ID"
           {
             echo "AM_CODESIGN_IDENTITY=$identity"
+            echo "AM_INSTALLER_IDENTITY=$installer"
             echo "AM_NOTARY_PROFILE=am-notary"
             echo "AM_NOTARY_KEYCHAIN=$keychain"
           } >> "$GITHUB_ENV"
-      - name: Build the disk image (signed and notarized if configured)
+      - name: Build the package (signed and notarized if configured)
         run: |
           if [ "$HAS_SIGNING" != true ]; then
-            echo "::warning::The MACOS_ signing secrets are not set. macOS will block this disk image on other Macs."
+            echo "::warning::The MACOS_ signing secrets are not set. macOS will block this package on other Macs."
           fi
-          crates/am-node/packaging/macos/build-dmg.sh
+          crates/am-node/packaging/macos/build-pkg.sh
       - name: Remove the signing key
         if: always() && env.HAS_SIGNING == 'true'
         run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: am-node-dmg
-          path: target/packages/*.dmg
+          name: am-node-pkg
+          path: target/packages/*.pkg
+      - name: Install, and set up as the owner
+        run: |
+          sudo installer -pkg target/packages/*.pkg -target /
+          sudo launchctl print system/org.aegismanet.node | grep -E 'state =|username ='
+          am-node --version
+          am-pass --version
+          crates/am-node/packaging/test-first-run.sh sudo am-node
+          ps -axo user,command | grep '[a]m-node run --service' | grep ^_aegismanet
+          if ls "/Library/Application Support/AegisMANET/node"; then exit 1; fi
+      - name: The Bluetooth helper runs in the session of the user
+        run: |
+          pgrep -lf 'am-node bluetooth-helper'
+          ls -l "/Library/Application Support/AegisMANET/run"
+      - name: Install over it, then uninstall
+        run: |
+          sudo installer -pkg target/packages/*.pkg -target /
+          if sudo am-node open --print | grep setup=; then exit 1; fi
+          sudo /Applications/AegisMANET.app/Contents/Resources/uninstall.sh --purge
+          test ! -e /Applications/AegisMANET.app
+          test ! -e "/Library/Application Support/AegisMANET"
+          test ! -L /usr/local/bin/am-node
+      - name: Move a user's node into the service
+        run: |
+          old="$HOME/Library/Application Support/AegisMANET"
+          bin=(target/*-apple-darwin/release/am-node)
+          "${bin[0]}" --version || bin=("${bin[1]}")
+          "${bin[0]}" init "Old node"
+          "${bin[0]}" token | grep ^address > before
+          mkdir -p "$HOME/Library/LaunchAgents"
+          cp crates/am-node/packaging/launchd/org.aegismanet.node.plist "$HOME/Library/LaunchAgents/"
+          sudo installer -pkg target/packages/*.pkg -target /
+          sudo am-node token | grep ^address | diff before -
+          test ! -e "$old"
+          if sudo am-node open --print | grep setup=; then exit 1; fi
+      - if: failure()
+        run: |
+          tail -50 /var/log/install.log
+          sudo tail -100 /Library/Logs/AegisMANET/am-node.log
 
   # Builds the Windows packages. The signing job below holds the right to sign, so no
   # dependency's build script can reach it. Only main and version tags are signed with
@@ -439,7 +486,7 @@ jobs:
   # replaces the files.
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [deb, deb-service, dmg, msix-sign]
+    needs: [deb, deb-service, pkg, msix-sign]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -472,7 +519,7 @@ jobs:
   # DOCKERHUB_IMAGE overrides the image name.
   publish-image:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [deb, deb-service, dmg, msix-sign, image]
+    needs: [deb, deb-service, pkg, msix-sign, image]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:

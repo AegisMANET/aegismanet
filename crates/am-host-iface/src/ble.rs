@@ -376,14 +376,46 @@ impl Driver for BleDriver {
             adapter: self.cfg.adapter.clone(),
         };
         let (etx, erx) = tokio::sync::mpsc::unbounded_channel();
-        let per = am_ble::Peripheral::start(pcfg, etx).map_err(HostError::Unsupported)?;
+        let per = peripheral(pcfg, etx, &ctx.state_dir).map_err(HostError::Unsupported)?;
         tokio::spawn(run_peripheral(per, erx, ctx, local_name));
         Ok(())
     }
 }
 
+/// The GATT peripheral: in this process, or, for the installed node on macOS, in the
+/// helper that runs in the session of whoever is logged in.
+fn peripheral(
+    cfg: am_ble::PeripheralConfig,
+    events: tokio::sync::mpsc::UnboundedSender<am_ble::BleEvent>,
+    state_dir: &std::path::Path,
+) -> Result<Box<dyn am_ble::Gatt>, String> {
+    #[cfg(target_os = "macos")]
+    if state_dir == am_host::config::service_state_dir() {
+        return am_ble::remote::Remote::start(cfg, events, &helper_socket())
+            .map(|r| Box::new(r) as Box<dyn am_ble::Gatt>);
+    }
+    let _ = state_dir;
+    am_ble::Peripheral::start(cfg, events).map(|p| Box::new(p) as Box<dyn am_ble::Gatt>)
+}
+
+/// Where the installed node on macOS waits for the Bluetooth helper: beside its state
+/// folder, which other users cannot enter.
 #[cfg(target_os = "macos")]
-const NO_PERMISSION: &str = "no Bluetooth permission: allow am-node (or the terminal running it) in System Settings, Privacy & Security, Bluetooth";
+#[must_use]
+pub fn helper_socket() -> std::path::PathBuf {
+    am_host::config::service_state_dir()
+        .with_file_name("run")
+        .join("bluetooth.sock")
+}
+
+/// The Bluetooth helper (`am-node bluetooth-helper`). Never returns.
+#[cfg(target_os = "macos")]
+pub async fn run_helper() {
+    am_ble::remote::help(&helper_socket(), am_ble::Peripheral::start).await;
+}
+
+#[cfg(target_os = "macos")]
+const NO_PERMISSION: &str = "no Bluetooth permission: allow AegisMANET (am-node, or the terminal running it) in System Settings, Privacy & Security, Bluetooth";
 #[cfg(not(target_os = "macos"))]
 const NO_PERMISSION: &str = "BlueZ refused access: add the user running am-node to the bluetooth group, or allow it in the D-Bus policy";
 #[cfg(target_os = "macos")]
@@ -393,7 +425,7 @@ const NO_PERIPHERAL: &str =
     "BlueZ or the adapter is missing, or has no GATT server or LE advertising";
 
 async fn run_peripheral(
-    per: am_ble::Peripheral,
+    per: Box<dyn am_ble::Gatt>,
     mut events: tokio::sync::mpsc::UnboundedReceiver<am_ble::BleEvent>,
     ctx: DriverContext,
     local_name: String,
@@ -420,6 +452,7 @@ async fn run_peripheral(
                         AdapterState::PoweredOff => (DriverState::Starting, "Bluetooth is off".to_string()),
                         AdapterState::Unauthorized => (DriverState::Failed, NO_PERMISSION.to_string()),
                         AdapterState::Unsupported => (DriverState::Unsupported, NO_PERIPHERAL.to_string()),
+                        AdapterState::NoSession => (DriverState::Starting, "waiting for someone to log in to this Mac: macOS allows Bluetooth only then".to_string()),
                         AdapterState::Resetting | AdapterState::Unknown => (DriverState::Starting, "waiting for Bluetooth".to_string()),
                     };
                     ctx.sink.status(state, detail).await;

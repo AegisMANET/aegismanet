@@ -211,7 +211,7 @@ as Direwolf and the node are both running.
 1. Check the radio, and set its volume again if it was off.
 2. Load the [network block](#3-keep-the-network-off-the-modem-port) again.
 3. [Start Direwolf](#4-start-direwolf).
-4. Start the node, if it isn't running: the Mac installer starts it when you log in. If you
+4. Start the node, if it isn't running: an installed node starts with the computer. If you
    start it yourself, the command is `am-node`.
 
 Direwolf prints `Attached to KISS TCP client application` when the node connects.

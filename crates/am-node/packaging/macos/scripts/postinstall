@@ -1,0 +1,74 @@
+#!/bin/bash
+# Sets up the service: its account, its folders, a node of 0.3 or earlier, and the start.
+# Then opens the page where the owner sets the node up.
+set -euo pipefail
+account=_aegismanet
+support="/Library/Application Support/AegisMANET"
+state="$support/node"
+app=/Applications/AegisMANET.app/Contents/MacOS
+
+user="$(stat -f %Su /dev/console)"
+uid="$(id -u "$user")"
+# At the log-in window the console belongs to root, or to an account of the system.
+if [[ "$uid" -lt 500 ]]; then user=""; fi
+
+make_account() {
+  dscl . -read "/Users/$account" > /dev/null 2>&1 && return
+  local id taken
+  taken="$(dscl . -list /Users UniqueID; dscl . -list /Groups PrimaryGroupID)"
+  for id in $(seq 399 -1 300); do
+    grep -qE "[[:space:]]$id\$" <<< "$taken" || break
+  done
+  dscl . -create "/Groups/$account"
+  dscl . -create "/Groups/$account" PrimaryGroupID "$id"
+  dscl . -create "/Users/$account"
+  dscl . -create "/Users/$account" UniqueID "$id"
+  dscl . -create "/Users/$account" PrimaryGroupID "$id"
+  dscl . -create "/Users/$account" RealName "AegisMANET node"
+  dscl . -create "/Users/$account" UserShell /usr/bin/false
+  dscl . -create "/Users/$account" NFSHomeDirectory "$state"
+  dscl . -create "/Users/$account" IsHidden 1
+}
+
+# Up to 0.3 the node ran in a user's session, started at log-in. Move it into the service,
+# so that it keeps its key, people and messages. A node that was only ever run by hand
+# stays where it is.
+adopt() {
+  [[ -n "$user" ]] || return 0
+  local home old agent copy
+  home="$(dscl . -read "/Users/$user" NFSHomeDirectory | cut -d' ' -f2-)"
+  old="$home/Library/Application Support/AegisMANET"
+  agent="$home/Library/LaunchAgents/org.aegismanet.node.plist"
+  [[ -f "$agent" ]] || return 0
+  launchctl bootout "gui/$uid/org.aegismanet.node" 2>/dev/null || true
+  rm -f "$agent"
+  [[ -f "$old/am-node.toml" && ! -e "$state/am-node.toml" ]] || return 0
+  echo "moving the node of $user to $state"
+  # Each side reads and writes with its own rights only.
+  copy="$(mktemp)"
+  sudo -u "$user" tar -C "$old" -cf - . > "$copy"
+  sudo -u "$account" tar -C "$state" -xf - < "$copy"
+  rm -f "$copy"
+  # Two running copies of one node would confuse the mesh, so the old one gets out of the way.
+  sudo -u "$user" mv "$old" "$old.moved"
+}
+
+make_account
+install -d -m 755 -o root -g wheel "$support"
+install -d -m 700 -o "$account" -g "$account" "$state"
+install -d -m 755 -o "$account" -g "$account" "$support/run"
+install -d -m 750 -o "$account" -g admin /Library/Logs/AegisMANET
+adopt
+mkdir -p /usr/local/bin
+ln -sf "$app/am-node" "$app/am-pass" /usr/local/bin/
+
+launchctl enable system/org.aegismanet.node
+launchctl bootstrap system /Library/LaunchDaemons/org.aegismanet.node.plist
+if [[ -n "$user" ]]; then
+  launchctl bootstrap "gui/$uid" /Library/LaunchAgents/org.aegismanet.bluetooth.plist || true
+  url="$("$app/am-node" open --print | grep -o 'http://[^ ]*' | head -1)" || true
+  if [[ "$url" == *"#setup="* ]]; then
+    launchctl asuser "$uid" sudo -u "$user" /usr/bin/open "$url" || true
+  fi
+fi
+exit 0

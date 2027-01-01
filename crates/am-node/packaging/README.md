@@ -50,7 +50,8 @@ permission. The binary embeds an Info.plist with `NSBluetoothAlwaysUsageDescript
 *responsible* process: under launchd that is `am-node` itself, but when started from a
 terminal or another app it is that app, and if that app has no Bluetooth usage
 description macOS kills `am-node` (SIGABRT, a TCC crash report) as soon as the `ble`
-driver starts. Terminal.app and iTerm2 are fine; run it as the launchd agent otherwise. On
+driver starts. Terminal.app and iTerm2 are fine; run it as the launchd agent otherwise.
+The installed node gets Bluetooth from a helper, see [below](#installer-packages). On
 Linux add your user to `dialout` (serial; the package does this for its own user); the `ble` driver talks to BlueZ over the system D-Bus, which current BlueZ allows for any local user (older policies want the `bluetooth` group), and the adapter must be powered (`bluetoothctl power on`); on Windows no extra
 setup is expected.
 
@@ -68,7 +69,7 @@ leaves its package in `target/packages/`.
 | Package | Build on | Command | Installs |
 | --- | --- | --- | --- |
 | `.deb` | Debian or Ubuntu, with `cargo install cargo-deb --locked` | `crates/am-node/packaging/linux/build-deb.sh` | `am-node` and `am-pass` in `/usr/bin`, the system service, its user and a menu entry. A node that one user ran with 0.3 or earlier moves into the service |
-| `.dmg` | macOS with Xcode command-line tools | `crates/am-node/packaging/macos/build-dmg.sh` (`--native` for this Mac's architecture only) | A disk image with a universal binary and `install.command`, which copies it to `/usr/local/bin` and loads the launchd agent |
+| `.pkg` | macOS with Xcode command-line tools | `crates/am-node/packaging/macos/build-pkg.sh` (`--native` for this Mac's architecture only) | `AegisMANET.app` with `am-node` and `am-pass`, links to both in `/usr/local/bin`, the system service, its user `_aegismanet` and the Bluetooth helper. A node that the installer of 0.3 or earlier set up moves into the service |
 | `.msix` | Windows with the Windows SDK | `crates\am-node\packaging\windows\build-msix.ps1` (`-Target aarch64-pc-windows-msvc` for Arm) | `am-node.exe` and `am-pass.exe` on PATH (app execution aliases), the service, a Start menu entry, and a firewall rule for UDP 4717 on private networks |
 | Container image | Any Docker host (amd64 or arm64), from the repository root | `docker build -f crates/am-node/packaging/docker/Dockerfile -t am-node .` | `am-node` for a gateway in the cloud, running as an unprivileged user with its state in the volume `/var/lib/aegismanet`; start it with `docker/compose.yaml` |
 
@@ -82,8 +83,8 @@ The `Packages` GitHub workflow builds all of them. It runs when started by hand,
 amd64, arm64 and armhf in a Debian 12 (bookworm) container, so the packages install on
 Raspberry Pi OS (Bookworm, 64-bit and 32-bit) and on newer Debian and Ubuntu. The armhf
 build targets ARMv7: Pi 2 and later and the Zero 2 W, not the Pi 1 or the original Zero.
-It installs each `.deb` and the x64 `.msix` on the runner and runs them (the armhf
-binary under qemu). On amd64, arm64 and Windows x64 it also checks that the service runs and
+It installs each `.deb`, the `.pkg` and the x64 `.msix` on the runner and runs them (the
+armhf binary under qemu). On amd64, arm64, macOS and Windows x64 it also checks that the service runs and
 sets the node up as its owner would. On a `v*` tag it puts every package and a `SHA256SUMS` file on a
 draft GitHub Release, which a maintainer publishes by hand.
 
@@ -95,23 +96,23 @@ Unlike the draft release, a pushed image is public at once.
 
 Signing:
 
-- **macOS.** Set `AM_CODESIGN_IDENTITY` to a Developer ID Application identity, and
-  optionally `AM_NOTARY_PROFILE` to a `notarytool` keychain profile. Without them the
-  binary is only ad-hoc signed, and Gatekeeper blocks it on other Macs. In CI, set these
-  five secrets, all or none; without them CI builds the unsigned image and warns:
+- **macOS.** Set `AM_CODESIGN_IDENTITY` to a Developer ID Application identity,
+  `AM_INSTALLER_IDENTITY` to a Developer ID Installer identity, and optionally
+  `AM_NOTARY_PROFILE` to a `notarytool` keychain profile. Without them the app is only
+  ad-hoc signed, and Gatekeeper blocks the package on other Macs. In CI, set these
+  five secrets, all or none; without them CI builds an unsigned package and warns:
 
   | Secret | Value |
   | --- | --- |
-  | `MACOS_P12_BASE64` | The Developer ID Application certificate with its private key, exported as a `.p12` file, in base64 (`base64 -i certificate.p12`) |
+  | `MACOS_P12_BASE64` | The Developer ID Application and Developer ID Installer certificates with their private keys, exported together as one `.p12` file, in base64 (`base64 -i certificate.p12`) |
   | `MACOS_P12_PASSWORD` | The password chosen for that export |
   | `MACOS_NOTARY_KEY` | The text of the `.p8` file of an App Store Connect API team key, including the `BEGIN` and `END` lines |
   | `MACOS_NOTARY_KEY_ID` | The key ID of that key |
   | `MACOS_NOTARY_ISSUER_ID` | The issuer ID shown above the list of team keys |
 
-  The certificate and the key must belong to the same Apple developer team. The name on
+  The certificates and the key must belong to the same Apple developer team. The name on
   the certificate is public: it is in the signature, and macOS can show it for the
-  background item. `install.command` is a script, which Apple can't notarize, so
-  macOS may still ask for "Open Anyway" when it is double-clicked.
+  background item.
 - **Windows.** Windows installs only signed MSIX packages. For a local test, build with
   `-DevCert`, which signs with a self-signed certificate. Publicly trusted signing keys
   must be kept in hardware or a cloud service, so a new certificate does not come as a
@@ -151,6 +152,14 @@ Packaged behaviour to know about:
   start the service.
 - **Windows.** The service writes its log to `am-node.log` in the state folder, anew at each
   start.
+- **macOS.** The service's state is in `/Library/Application Support/AegisMANET/node`, and
+  its log in `/Library/Logs/AegisMANET`. macOS allows Bluetooth and the microphone only in
+  the session of someone who is logged in. So `am-node bluetooth-helper` runs there as a
+  launchd agent, and passes Bluetooth events to the service over a Unix socket. The node
+  starts without it, and uses Bluetooth once someone logs in. The service can't show the
+  receive volume of a radio or start Direwolf: start Direwolf yourself.
+- **macOS.** `sudo /Applications/AegisMANET.app/Contents/Resources/uninstall.sh` removes
+  everything but the data, and with `--purge` the data too.
 - **Linux.** A rule for polkit (`linux/60-aegismanet.rules`) lets the service change Wi-Fi
   networks, for the ad-hoc Wi-Fi driver.
 - **Logos.** The MSIX logos in `windows/Assets` are placeholders.

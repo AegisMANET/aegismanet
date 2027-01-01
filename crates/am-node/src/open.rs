@@ -171,3 +171,22 @@ fn browse(url: &str) -> bool {
     };
     cmd.status().is_ok_and(|s| s.success())
 }
+
+/// Whether the user opened the app on macOS, which starts the program in it with no
+/// arguments. The command `am-node` is a link to that program, so it has another path.
+pub fn from_app_icon() -> bool {
+    cfg!(target_os = "macos")
+        && std::env::args_os().len() == 1
+        && std::env::current_exe()
+            .is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
+}
+
+/// Show why opening the app failed: an app has no terminal to print to.
+pub fn alert(why: &str) {
+    let _ = Command::new("/usr/bin/osascript")
+        .args(["-e", "on run argv", "-e"])
+        .arg("display alert \"AegisMANET\" message (item 1 of argv) as warning")
+        .args(["-e", "end run"])
+        .arg(why)
+        .status();
+}

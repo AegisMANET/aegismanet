@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Bluetooth for the node. macOS allows it only in the session of a user who is logged in. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.aegismanet.bluetooth</string>
+	<key>AssociatedBundleIdentifiers</key>
+	<string>org.aegismanet.node</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Applications/AegisMANET.app/Contents/MacOS/am-node</string>
+		<string>bluetooth-helper</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+</dict>
+</plist>

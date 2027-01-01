@@ -46,6 +46,10 @@ enum Cmd {
     /// Let whoever has the code with this hash set the new node up (`open` runs it).
     #[command(hide = true)]
     AllowSetup { hash: String },
+    /// Run Bluetooth for the installed node, in the session of the user who is logged in.
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    BluetoothHelper,
     /// Write a starting configuration file for a node with this name. The environment
     /// variable `AM_NODE_TEMPLATE` names a file to start from instead of the built-in
     /// one; the container image sets it.
@@ -89,6 +93,7 @@ fn config_path(cli: &Cli) -> PathBuf {
     let installed = service.join(CONFIG);
     match cli.cmd {
         Some(Cmd::Run { service: true }) => installed,
+        None if open::from_app_icon() => installed,
         // The page and the code are about the installed node, if there is one.
         Some(Cmd::Open { .. } | Cmd::AllowSetup { .. }) if service.is_dir() => installed,
         Some(Cmd::Init { .. }) => own,
@@ -160,7 +165,12 @@ fn main() -> std::process::ExitCode {
 
 async fn run(cli: &Cli) -> Result<(), String> {
     let path = config_path(cli);
-    match cli.cmd.as_ref().unwrap_or(&Cmd::Run { service: false }) {
+    let default = if open::from_app_icon() {
+        Cmd::Open { print: false }
+    } else {
+        Cmd::Run { service: false }
+    };
+    match cli.cmd.as_ref().unwrap_or(&default) {
         Cmd::Init { name, force } => {
             let text = match std::env::var_os("AM_NODE_TEMPLATE") {
                 Some(t) => {
@@ -228,11 +238,20 @@ async fn run(cli: &Cli) -> Result<(), String> {
             let listen =
                 load(&path).map_or_else(|_| NodeConfig::default().api.listen, |c| c.api.listen);
             let dir = path.parent().unwrap_or(std::path::Path::new("."));
-            open::open(listen, dir, cli.config.as_deref(), *print).await
+            let opened = open::open(listen, dir, cli.config.as_deref(), *print).await;
+            if let (Err(e), true) = (&opened, open::from_app_icon()) {
+                open::alert(e);
+            }
+            opened
         }
         Cmd::AllowSetup { hash } => {
             let dir = path.parent().unwrap_or(std::path::Path::new("."));
             am_host::setup::allow(dir, hash).map_err(|e| e.to_string())
+        }
+        #[cfg(target_os = "macos")]
+        Cmd::BluetoothHelper => {
+            am_host_iface::ble::run_helper().await;
+            Ok(())
         }
         Cmd::Run { service } => {
             if *service {
