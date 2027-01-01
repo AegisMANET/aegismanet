@@ -112,6 +112,9 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
 
 ### Fixed
 
+- **A radio that is allowed to transmit says so at once.** After you turned amateur mode or
+  attended operation on, a packet radio could stay silent for about 15 minutes before its
+  first transmission, so that no other station knew it was there.
 - **Local network links that work one way only:** if a firewall lets a node hear another
   but not answer it, the two now use another link, or IPv4 instead of IPv6. Before, they
   kept going back to the broken link and messages waited. The log names a neighbour that
