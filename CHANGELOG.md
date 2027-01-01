@@ -95,6 +95,11 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
   networks, one of them known for at least a week if there is one. The sender leaves the
   message with all three. A node that knows nobody yet reads the signed list of first nodes
   at once, not after two minutes.
+- **No single way in.** A new node needs neither DNS nor the DHT if it has a neighbour on
+  its local network, Bluetooth or radio that is in the mesh: it asks that one for
+  addresses. It can also join with an **invitation**, a line of text or QR code that any node
+  makes (**Gateways** page, or `am-node invite` and `am-node join`). A node that was off for
+  months remembers the 32 nodes that it has known for longest.
 
 ### Drivers
 

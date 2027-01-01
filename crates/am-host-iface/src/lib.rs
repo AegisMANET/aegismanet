@@ -28,6 +28,8 @@ pub mod election;
 #[cfg(feature = "backbone")]
 pub mod gwticket;
 #[cfg(feature = "backbone")]
+pub mod invite;
+#[cfg(feature = "backbone")]
 mod keepers;
 pub mod lan;
 #[cfg(feature = "backbone")]

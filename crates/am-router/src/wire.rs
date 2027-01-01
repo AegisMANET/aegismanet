@@ -16,6 +16,7 @@
 //! | `Name` | public key (32), name length (1), name (UTF-8), Ed25519 signature (64): the sender's display name |
 //! | `Beacon` | a gateway's signed backbone beacon (`am_catalog::beacon`), opaque |
 //! | `Gateway` | one gateway's signed catalog record (`am_catalog::Record`), opaque: for the gateway map, on local links only |
+//! | `Ways` | signed tickets of nodes on the internet, each after its length (2); empty: asks the recipient for some |
 //! | `Receipts` | count (1), then delivery receipts (see below) |
 //! | `Qsy` | slot (1), flags (1, bit 0: accepted, bit 1: table follows), slot table hash (4, if flagged): move to a working slot with the recipient, or (slot 0) back to the calling channel |
 //!
@@ -134,6 +135,7 @@ const K_QSY: u8 = 9;
 const K_BATCH: u8 = 10;
 const K_RECEIPTS: u8 = 11;
 const K_SHARED: u8 = 12;
+const K_WAYS: u8 = 13;
 /// Most delivery receipts in one frame.
 pub const RECEIPTS_MAX: usize = dtn_core::RECEIPTS;
 /// Most bundles read from one batch.
@@ -141,6 +143,8 @@ pub const BATCH_MAX: usize = 16;
 /// Longest gateway record carried, in bytes (a record with a full credential chain is
 /// under 3 KB).
 pub const GATEWAY_MAX_BYTES: usize = 4096;
+/// Longest list of tickets in one frame, in bytes.
+pub const WAYS_MAX_BYTES: usize = 2048;
 /// Longest backbone beacon carried, in bytes.
 pub const BEACON_MAX_BYTES: usize = 320;
 
@@ -267,6 +271,10 @@ pub enum Body {
     /// One gateway's signed catalog record (`am_catalog::Record`), handed on over local
     /// links for the gateway map. Opaque here; the router verifies it.
     Gateway(Vec<u8>),
+    /// Tickets of nodes on the internet, for a neighbour that has internet but knows
+    /// nobody there. Empty: the sender is such a one, and asks. Opaque here; the
+    /// backbone driver checks them.
+    Ways(Vec<u8>),
     /// Calling channel and working slots (issue 36): sent on the calling channel, a
     /// proposal (`ok` false) to move the exchange with the recipient to `slot`, or the
     /// recipient's answer (`ok` true: both move). `slot` 0 says "not now" to a
@@ -1310,6 +1318,7 @@ impl Frame {
             Body::Name(_) => K_NAME,
             Body::Beacon(_) => K_BEACON,
             Body::Gateway(_) => K_GATEWAY,
+            Body::Ways(_) => K_WAYS,
             Body::Qsy { .. } => K_QSY,
             Body::Receipts(_) => K_RECEIPTS,
             Body::Shared { .. } => K_SHARED,
@@ -1459,6 +1468,7 @@ impl Frame {
             }
             Body::Beacon(b) => w.extend_from_slice(&b[..b.len().min(BEACON_MAX_BYTES)]),
             Body::Gateway(b) => w.extend_from_slice(&b[..b.len().min(GATEWAY_MAX_BYTES)]),
+            Body::Ways(b) => w.extend_from_slice(&b[..b.len().min(WAYS_MAX_BYTES)]),
             Body::Qsy { slot, ok, table } => {
                 w.push(*slot);
                 w.push(u8::from(*ok) | if table.is_some() { 2 } else { 0 });
@@ -1759,6 +1769,14 @@ impl Frame {
                 r.0 = &[];
                 Body::Gateway(b)
             }
+            K_WAYS => {
+                if r.0.len() > WAYS_MAX_BYTES {
+                    return None;
+                }
+                let b = r.0.to_vec();
+                r.0 = &[];
+                Body::Ways(b)
+            }
             K_QSY => {
                 let slot = r.u8()?;
                 let flags = r.u8()?;
@@ -1954,6 +1972,14 @@ impl Frame {
                 r.0 = &[];
                 Body::Gateway(b)
             }
+            K_WAYS => {
+                if r.0.len() > WAYS_MAX_BYTES {
+                    return None;
+                }
+                let b = r.0.to_vec();
+                r.0 = &[];
+                Body::Ways(b)
+            }
             K_QSY => {
                 let slot = r.u8()?;
                 let flags = r.u8()?;
@@ -1990,6 +2016,7 @@ impl Frame {
             Body::Name(_) => K_NAME,
             Body::Beacon(_) => K_BEACON,
             Body::Gateway(_) => K_GATEWAY,
+            Body::Ways(_) => K_WAYS,
             Body::Qsy { .. } => K_QSY,
             // Version 3 only.
             Body::Batch { .. } | Body::Shared { .. } | Body::Receipts(_) | Body::NeedKey { .. } => {
@@ -2063,6 +2090,7 @@ impl Frame {
             }
             Body::Beacon(b) => w.extend_from_slice(&b[..b.len().min(BEACON_MAX_BYTES)]),
             Body::Gateway(b) => w.extend_from_slice(&b[..b.len().min(GATEWAY_MAX_BYTES)]),
+            Body::Ways(b) => w.extend_from_slice(&b[..b.len().min(WAYS_MAX_BYTES)]),
             Body::Qsy { slot, ok, table } => {
                 w.push(*slot);
                 w.push(u8::from(*ok) | if table.is_some() { 2 } else { 0 });
@@ -2379,6 +2407,18 @@ mod tests {
         .encode();
         ident.push(1);
         assert_eq!(Frame::decode(&ident), None);
+    }
+
+    #[test]
+    fn ways_round_trip_and_may_be_empty() {
+        for b in [Vec::new(), vec![9; 400]] {
+            let f = Frame {
+                from: [1; 16],
+                to: [2; 16],
+                body: Body::Ways(b),
+            };
+            assert_eq!(Frame::decode(&f.encode()), Some(f));
+        }
     }
 
     #[test]

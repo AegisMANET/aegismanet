@@ -261,6 +261,14 @@
 //! home cell of its record, in its hellos: 8 bytes. A neighbour shows it on its map as
 //! what the gateway says, with no record behind it, and does not pass it on.
 //!
+//! ## Ways in
+//!
+//! A node with internet that is connected to nobody there asks its neighbours on other
+//! links for a way in ([`Body::Ways`]). A neighbour whose backbone driver knows nodes
+//! answers with signed tickets of up to three of them, or of one by radio. So a new
+//! node needs neither DNS nor the DHT if it has such a neighbour. Nothing is sent unless
+//! a node asks.
+//!
 //! ## Backbone beacons
 //!
 //! The radio mesh carries news of backbone splits across cuts in the internet (see
@@ -425,6 +433,13 @@ const SOUGHT_EVERY_MS: u64 = 2_000;
 const SOUGHT_MAX: usize = 128;
 /// Neighbours that it is told of, at most.
 const NEAR_MAX: usize = 256;
+/// How often a neighbour is asked for a way in, on a local link and by radio.
+const WAYS_LOCAL_MS: u64 = 60_000;
+const WAYS_RADIO_MS: u64 = 2 * 3_600_000;
+/// Tickets given to a neighbour that asks, at most.
+const WAYS_GIVEN: usize = 3;
+/// Tickets waiting for this node's backbone driver, at most.
+const WAYS_FOR_DRIVER: usize = 12;
 /// Beacons waiting for this node's backbone driver, at most.
 const BEACONS_FOR_DRIVER: usize = 64;
 /// A partial frame is dropped once no piece of it has come for this long, or for 16
@@ -1167,6 +1182,15 @@ pub struct Router {
     beacon_sent: HashMap<(NodeId, [u8; 16]), u64>,
     /// Beacons received, for this node's backbone driver.
     beacons_for_driver: Vec<Vec<u8>>,
+    /// Tickets to give to neighbours that ask for a way in, from the backbone driver.
+    ways: Vec<Vec<u8>>,
+    /// Ask the neighbours for some, and when each was asked last.
+    ways_wanted: bool,
+    ways_asked: HashMap<(NodeId, LinkId), u64>,
+    /// When each neighbour was last given some.
+    ways_given: HashMap<NodeId, u64>,
+    /// Tickets received, for this node's backbone driver.
+    ways_for_driver: Vec<Vec<u8>>,
     /// The view tags each neighbour's last hello listed.
     peer_views: HashMap<NodeId, Vec<ViewTag>>,
     /// Gateway records for the gateway map, by gateway key.
@@ -1580,6 +1604,11 @@ impl Router {
             own_beacon: Vec::new(),
             beacon_sent: HashMap::new(),
             beacons_for_driver: Vec::new(),
+            ways: Vec::new(),
+            ways_wanted: false,
+            ways_asked: HashMap::new(),
+            ways_given: HashMap::new(),
+            ways_for_driver: Vec::new(),
             peer_views: HashMap::new(),
             map: BTreeMap::new(),
             map_from_driver: Vec::new(),
@@ -2137,6 +2166,12 @@ impl Router {
                 g.beacons_in.extend(self.beacons_for_driver.drain(..n));
             }
             self.beacons_for_driver.clear();
+            self.ways_wanted = g.driver && g.ways_wanted;
+            self.ways = if g.driver { g.ways.clone() } else { Vec::new() };
+            if g.ways_in.is_empty() {
+                g.ways_in.append(&mut self.ways_for_driver);
+            }
+            self.ways_for_driver.clear();
             if g.driver != self.map_is_catalog {
                 self.map_is_catalog = g.driver;
                 self.map.clear();
@@ -3582,6 +3617,7 @@ impl Router {
             Body::Name(n) => self.on_name(peer, &n, now),
             Body::Beacon(b) => self.on_beacon(peer, &b, now, out),
             Body::Gateway(b) => self.on_gateway_record(peer, b, now, out),
+            Body::Ways(b) => self.on_ways(peer, link, &b, now, out),
             // Handled above.
             Body::Qsy { .. } | Body::Receipts(_) => {}
             Body::NeedKey { seq } => {
@@ -5095,6 +5131,7 @@ impl Router {
         self.send_turn_acks(now, out);
         self.send_due_hellos(now, out);
         self.hand_due_beacons(now, out);
+        self.ask_ways(now, out);
         let keys: Vec<_> = self.contacts.keys().copied().collect();
         for key in keys {
             let silent_here = silent_on(
@@ -5367,6 +5404,101 @@ impl Router {
             for (peer, link) in open {
                 self.hand_beacons(peer, &link, now, out);
             }
+        }
+    }
+
+    /// While this node has internet but knows nobody there: ask each neighbour in contact
+    /// for a way in, now and then.
+    fn ask_ways(&mut self, now: u64, out: &mut Vec<Action>) {
+        if !self.ways_wanted {
+            self.ways_asked.clear();
+            return;
+        }
+        let due: Vec<(NodeId, LinkId)> = self
+            .contacts
+            .iter()
+            .filter(|(_, c)| c.hello_rcvd_ms.is_some())
+            .map(|((peer, _), c)| (*peer, c.link.clone()))
+            .filter(|(peer, link)| {
+                let Some(l) = self.links.get(link) else {
+                    return false;
+                };
+                let every = if l.names {
+                    WAYS_LOCAL_MS
+                } else {
+                    WAYS_RADIO_MS
+                };
+                !l.leaf
+                    && l.interface != InterfaceKind::Backbone
+                    && self
+                        .ways_asked
+                        .get(&(*peer, link.clone()))
+                        .is_none_or(|t| now.saturating_sub(*t) >= every)
+            })
+            .collect();
+        for (peer, link) in due {
+            if self.send(&link, peer.0, Body::Ways(Vec::new()), None, out) {
+                self.ways_asked.insert((peer, link), now);
+            }
+        }
+    }
+
+    /// A neighbour asks for a way in, or answers this node's question. Answers that
+    /// nobody asked for are dropped.
+    fn on_ways(&mut self, peer: NodeId, link: &LinkId, b: &[u8], now: u64, out: &mut Vec<Action>) {
+        if !b.is_empty() {
+            if self.ways_wanted && self.ways_asked.keys().any(|(p, _)| *p == peer) {
+                let mut rest = b;
+                while let Some((n, r)) = rest.split_first_chunk::<2>() {
+                    let n = usize::from(u16::from_be_bytes(*n));
+                    let Some((t, r)) = r.split_at_checked(n) else {
+                        break;
+                    };
+                    if self.ways_for_driver.len() < WAYS_FOR_DRIVER {
+                        self.ways_for_driver.push(t.to_vec());
+                    }
+                    rest = r;
+                }
+            }
+            return;
+        }
+        let Some(l) = self.links.get(link) else {
+            return;
+        };
+        // One over radio, to save airtime.
+        let (most, every) = if l.names {
+            (WAYS_GIVEN, WAYS_LOCAL_MS / 2)
+        } else {
+            (1, WAYS_RADIO_MS / 2)
+        };
+        if l.leaf
+            || l.interface == InterfaceKind::Backbone
+            || self
+                .ways_given
+                .get(&peer)
+                .is_some_and(|t| now.saturating_sub(*t) < every)
+        {
+            return;
+        }
+        let mut list = Vec::new();
+        for t in self
+            .ways
+            .iter()
+            .filter(|t| t.get(1..17) != Some(&peer.0[..]))
+            .take(most)
+        {
+            let Ok(n) = u16::try_from(t.len()) else {
+                continue;
+            };
+            if list.len() + 2 + t.len() <= crate::wire::WAYS_MAX_BYTES {
+                list.extend_from_slice(&n.to_be_bytes());
+                list.extend_from_slice(t);
+            }
+        }
+        if !list.is_empty() && self.send(link, peer.0, Body::Ways(list), None, out) {
+            self.ways_given
+                .retain(|_, t| now.saturating_sub(*t) < WAYS_RADIO_MS);
+            self.ways_given.insert(peer, now);
         }
     }
 
@@ -6784,6 +6916,7 @@ impl Forwarder for Router {
                 "port": g.port,
                 "endpoints": g.endpoints,
                 "ticket": (!g.ticket.is_empty()).then_some(&g.ticket),
+                "invitation": (!g.invitation.is_empty()).then_some(&g.invitation),
                 "predictability": self.engine.policy().predictability(),
                 "catalog": g.catalog,
                 "exits": self.exits.iter().map(|e| json!({
@@ -6886,7 +7019,7 @@ fn tx_class_key(to: [u8; 16], body: &Body) -> (TxClass, Option<u64>) {
         Body::Name(_) | Body::Qsy { .. } | Body::NeedKey { .. } | Body::Frag { .. } => {
             (TxClass::Control, None)
         }
-        Body::Beacon(_) | Body::Gateway(_) => (TxClass::Bulk, None),
+        Body::Beacon(_) | Body::Gateway(_) | Body::Ways(_) => (TxClass::Bulk, None),
     }
 }
 
@@ -6977,6 +7110,7 @@ const fn body_kind(b: &Body) -> &'static str {
         Body::Name(_) => "name",
         Body::Beacon(_) => "beacon",
         Body::Gateway(_) => "gateway",
+        Body::Ways(_) => "ways",
         Body::Qsy { .. } => "qsy",
         Body::Receipts(_) => "receipts",
         Body::NeedKey { .. } => "bundle",

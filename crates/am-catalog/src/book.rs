@@ -25,6 +25,8 @@ use am_geo::Cell;
 
 /// Days an unpinned entry is kept after it was last seen.
 pub const RETAIN_DAYS: u32 = 14;
+/// Entries kept for good: those known for longest.
+pub const KEPT_FOR_GOOD: usize = 32;
 /// First retry after a failed dial (minutes).
 pub const BACKOFF_MIN: Minutes = 1;
 /// Longest pause between retries (minutes).
@@ -247,12 +249,25 @@ impl AddressBook {
         due
     }
 
-    /// Drop unpinned entries not seen for [`RETAIN_DAYS`]. Returns how many.
+    /// Drop unpinned entries not seen for [`RETAIN_DAYS`], except the [`KEPT_FOR_GOOD`]
+    /// known for longest: a node that was off for months has those to start from.
+    /// Returns how many.
     pub fn expire(&mut self, now: Minutes) -> usize {
         let keep = RETAIN_DAYS * 24 * 60;
         let before = self.entries.len();
+        let old = |e: &BookEntry| !e.pinned && now.saturating_sub(e.seen) >= keep;
+        if !self.entries.values().any(old) {
+            return 0;
+        }
+        let mut known: Vec<(Minutes, PublicKey)> = self
+            .entries
+            .iter()
+            .filter_map(|(k, e)| Some((e.reached?.saturating_sub(e.since?), *k)))
+            .collect();
+        known.sort_unstable_by(|a, b| b.cmp(a));
+        known.truncate(KEPT_FOR_GOOD);
         self.entries
-            .retain(|_, e| e.pinned || now.saturating_sub(e.seen) < keep);
+            .retain(|k, e| !old(e) || known.iter().any(|(_, x)| x == k));
         before - self.entries.len()
     }
 
@@ -342,6 +357,21 @@ mod tests {
         assert!(b.get(&k(1)).is_none());
         assert_eq!(b.expire(1000 * day), 0);
         assert!(b.get(&k(2)).is_some());
+    }
+
+    #[test]
+    fn the_longest_known_are_kept_for_good() {
+        let mut b = AddressBook::new(200);
+        for n in 1..=100 {
+            b.learn(k(n), ep("a"), 0);
+            b.reached(&k(n), 0);
+            b.reached(&k(n), u32::from(n));
+        }
+        b.learn(k(200), ep("a"), 0);
+        let year = 365 * 24 * 60;
+        assert_eq!(b.expire(year), 101 - KEPT_FOR_GOOD);
+        assert!(b.get(&k(100)).is_some() && b.get(&k(69)).is_some());
+        assert!(b.get(&k(68)).is_none() && b.get(&k(200)).is_none());
     }
 
     #[test]
