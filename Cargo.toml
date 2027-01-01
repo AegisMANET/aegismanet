@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["apps/uniffi-bindgen"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.0-dev"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -47,29 +47,29 @@ futures-util = { version = "0.3", default-features = false }
 qrcodegen = "1.8"
 
 # Internal crates
-am-types = { path = "crates/am-types", version = "0.3.0" }
-am-wire = { path = "crates/am-wire", version = "0.3.0" }
-am-crypto = { path = "crates/am-crypto", version = "0.3.0", default-features = false }
-am-identity = { path = "crates/am-identity", version = "0.3.0" }
-am-forms = { path = "crates/am-forms", version = "0.3.0" }
-am-geo = { path = "crates/am-geo", version = "0.3.0" }
-am-trust = { path = "crates/am-trust", version = "0.3.0" }
-am-catalog = { path = "crates/am-catalog", version = "0.3.0" }
-am-backbone = { path = "crates/am-backbone", version = "0.3.0" }
-am-platform = { path = "crates/am-platform", version = "0.3.0" }
-dtn-core = { path = "crates/dtn-core", version = "0.3.0" }
-am-transport-udp = { path = "crates/am-transport-udp", version = "0.3.0" }
-am-host = { path = "crates/am-host", version = "0.3.0" }
-am-app-api = { path = "crates/am-app-api", version = "0.3.0" }
-am-mail = { path = "crates/am-mail", version = "0.3.0" }
-am-host-iface = { path = "crates/am-host-iface", version = "0.3.0" }
-am-ble = { path = "crates/am-ble", version = "0.3.0" }
-am-leaf = { path = "crates/am-leaf", version = "0.3.0" }
-am-transport-kiss = { path = "crates/am-transport-kiss", version = "0.3.0" }
-am-router = { path = "crates/am-router", version = "0.3.0" }
-am-audio = { path = "crates/am-audio", version = "0.3.0" }
-am-rig = { path = "crates/am-rig", version = "0.3.0" }
-disaster-sim = { path = "crates/disaster-sim", version = "0.3.0", default-features = false }
+am-types = { path = "crates/am-types", version = "0.3.0-dev" }
+am-wire = { path = "crates/am-wire", version = "0.3.0-dev" }
+am-crypto = { path = "crates/am-crypto", version = "0.3.0-dev", default-features = false }
+am-identity = { path = "crates/am-identity", version = "0.3.0-dev" }
+am-forms = { path = "crates/am-forms", version = "0.3.0-dev" }
+am-geo = { path = "crates/am-geo", version = "0.3.0-dev" }
+am-trust = { path = "crates/am-trust", version = "0.3.0-dev" }
+am-catalog = { path = "crates/am-catalog", version = "0.3.0-dev" }
+am-backbone = { path = "crates/am-backbone", version = "0.3.0-dev" }
+am-platform = { path = "crates/am-platform", version = "0.3.0-dev" }
+dtn-core = { path = "crates/dtn-core", version = "0.3.0-dev" }
+am-transport-udp = { path = "crates/am-transport-udp", version = "0.3.0-dev" }
+am-host = { path = "crates/am-host", version = "0.3.0-dev" }
+am-app-api = { path = "crates/am-app-api", version = "0.3.0-dev" }
+am-mail = { path = "crates/am-mail", version = "0.3.0-dev" }
+am-host-iface = { path = "crates/am-host-iface", version = "0.3.0-dev" }
+am-ble = { path = "crates/am-ble", version = "0.3.0-dev" }
+am-leaf = { path = "crates/am-leaf", version = "0.3.0-dev" }
+am-transport-kiss = { path = "crates/am-transport-kiss", version = "0.3.0-dev" }
+am-router = { path = "crates/am-router", version = "0.3.0-dev" }
+am-audio = { path = "crates/am-audio", version = "0.3.0-dev" }
+am-rig = { path = "crates/am-rig", version = "0.3.0-dev" }
+disaster-sim = { path = "crates/disaster-sim", version = "0.3.0-dev", default-features = false }
 
 # Argon2id at the archive's default 256 MiB takes many seconds unoptimised; build it
 # optimised in dev and test builds too, so signing in from a debug build stays usable.

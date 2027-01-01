@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "am-app-api"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-forms",
  "am-geo",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "am-audio"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-host",
  "cpal",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "am-backbone"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-backbone",
  "am-catalog",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "am-ble"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "dispatch2",
  "objc2",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "am-catalog"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-geo",
  "am-trust",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "am-cli"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-catalog",
  "am-geo",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "am-conformance"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-platform",
  "am-types",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "am-crypto"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-types",
  "blake3",
@@ -179,21 +179,21 @@ dependencies = [
 
 [[package]]
 name = "am-forms"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "minicbor",
 ]
 
 [[package]]
 name = "am-geo"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "h3o",
 ]
 
 [[package]]
 name = "am-host"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-crypto",
  "am-forms",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "am-host-iface"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-backbone",
  "am-ble",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "am-identity"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-types",
  "argon2",
@@ -260,14 +260,14 @@ dependencies = [
 
 [[package]]
 name = "am-leaf"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "minicbor",
 ]
 
 [[package]]
 name = "am-mail"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-geo",
  "am-host",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "am-node"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-app-api",
  "am-audio",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "am-pass"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-identity",
  "clap",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "am-phone"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-crypto",
  "am-host",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "am-platform"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-crypto",
  "am-types",
@@ -351,11 +351,11 @@ dependencies = [
 
 [[package]]
 name = "am-rig"
-version = "0.3.0"
+version = "0.3.0-dev"
 
 [[package]]
 name = "am-router"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-catalog",
  "am-crypto",
@@ -377,14 +377,14 @@ dependencies = [
 
 [[package]]
 name = "am-scenarios"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "disaster-sim",
 ]
 
 [[package]]
 name = "am-storage-flash"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-platform",
  "defmt",
@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "am-transport-kiss"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-host",
  "am-rig",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "am-transport-serial"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-platform",
  "defmt",
@@ -422,14 +422,14 @@ dependencies = [
 
 [[package]]
 name = "am-transport-udp"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-platform",
 ]
 
 [[package]]
 name = "am-trust"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-geo",
  "am-identity",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "am-types"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "defmt",
  "log",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "am-wire"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-types",
  "defmt",
@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "disaster-sim"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-catalog",
  "am-geo",
@@ -1661,7 +1661,7 @@ dependencies = [
 
 [[package]]
 name = "dtn-core"
-version = "0.3.0"
+version = "0.3.0-dev"
 dependencies = [
  "am-geo",
  "am-platform",
