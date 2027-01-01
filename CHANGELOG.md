@@ -1,58 +1,99 @@
 # Changelog
 
-## Not released yet
+## 0.3.0
+
+Mail now works much like ordinary email: Reply all, several recipients, and mail that waits
+for someone whose node is off. Nodes with internet find each other without any setup.
+
+Nodes with 0.2.0 and 0.3.0 work together, but several changes need 0.3.0 on both sides, so
+update all your nodes. 0.1.x nodes still don't work with either.
+
+### Before you update
+
+- **Nodes that you already have keep their drivers as they were.** To get the new
+  automatic behaviour, change the settings file (`am-node init` prints its path):
+  - Local network: set `kind = "lan-udp"` and `enabled = "auto"` for `lan`, and remove
+    `interface` from its settings if it is there.
+  - Internet: if there is no `backbone` driver, add one:
+
+    ```toml
+    [[drivers]]
+    name = "backbone"
+    kind = "backbone"
+    enabled = "auto"
+    ```
+
+- **If you already use `backbone`,** two things start by themselves when others can reach
+  your node from outside. It holds mail for other nodes, and, if it has a public IPv4
+  address, it is listed on the public BitTorrent lookup network (the DHT), where anyone can
+  see that address. To stop them, set `hold_mail = false` and `dht_announce = false` for
+  `backbone`.
+- **If you use `wifi-adhoc`,** update all nodes that use it together, and allow UDP port
+  4718 in the firewall. It no longer shares port 4717 with `lan`.
+- **Subjects that start with a message kind** now set it. Mail from a mail client with the
+  subject `[sos] ...` sends a real emergency message.
+
+### Mail
+
+- **Mail waits for a node that is off.** A node that others can reach from outside holds
+  mail for nodes that are switched off or behind a home router. Each node picks up to three
+  such nodes and collects its mail there when it connects. This also carries messages
+  between two nodes behind home routers that can't connect to each other. At least one node
+  in the mesh must be reachable from outside.
+- **Reply all works:** mail to several recipients shows everyone in To and Cc. A node with
+  0.2.0 shows these lists as part of the subject.
+- Mail to several recipients goes to all of them, or to nobody if one is refused. Before,
+  the rest could be dropped while the mail client said it was sent.
+- **Message kinds from a mail client:** start the subject with one, such as
+  `[status] Water at noon`. The mail client also shows them on received messages.
+- The [quick start](docs/quick-start.md#use-a-mail-client) explains how to set up a mail
+  client, and the addresses for people, nodes, channels, roles and nodes nearby.
+
+### Joining the mesh
 
 - **A node with internet joins the mesh by itself.** A new node has the driver `backbone`
-  set to **Auto**. It finds other nodes on the public BitTorrent lookup network (the DHT)
-  and connects to them. There is nothing to set up, and the node need not be a gateway.
+  set to **Auto**. It finds other nodes on the DHT and connects to them. The node need not
+  be a gateway. It asks the home router to open UDP port 7400; `port_mapping = false` for
+  `backbone` stops that.
 - **Messages go straight to nodes far away.** When a message waits for a node that is not
   near, this node finds that node's current address and connects to it, if both have
   internet.
-- **Mail waits for a node that is off.** A node that others can reach from outside holds
-  mail for nodes that are switched off, or that are behind a home router. Each node picks up
-  to three such nodes and collects its mail there when it connects. This happens by itself,
-  and it also carries messages between two nodes behind home routers that can't connect to
-  each other. At least one node in the mesh must be reachable from outside. To hold no
-  mail for others, set `hold_mail = false` for `backbone`. Update all your nodes to get this.
-- A node can have 512 connections at a time. Before, it was 64.
-- **Nodes that others can reach are listed.** A node with a public IPv4 address that others
-  can reach announces itself on the DHT, so anyone can see that address. A node behind a
-  home router is not listed. To turn this off, set `dht_announce = false` for `backbone`.
-  Before, it was off unless you turned it on.
+- Two nodes connected over the internet that are not both gateways now deliver messages
+  addressed to each other over that connection.
 - A node that moves to another network updates its address on the DHT within about a minute
   or two, not after half an hour.
+- A node can have 512 connections at a time. Before, it was 64.
+
+### Drivers
+
 - **Drivers can choose for themselves.** Each driver on the Drivers page is now set to
-  **Auto**, **On** or **Off**. In a new node all are on Auto: the local network and
-  Bluetooth run by themselves, and a radio with a TNC stays off until you switch it on.
-  Your own choice always wins. A node that you already have keeps its settings, so choose
-  Auto there yourself.
+  **Auto**, **On** or **Off**. In a new node all are on Auto: the local network, Bluetooth
+  and the internet run by themselves, and a radio with a TNC stays off until you switch it
+  on. Your own choice always wins.
 - **The local network driver uses every network.** `lan-udp` with no interface named finds
   other nodes on wired, Wi-Fi and other interfaces at the same time, and follows them as
-  they come and go. In a new node, `lan` works this way. Before, it used one wired
-  interface. To change a node that you already have, set `kind = "lan-udp"` and
-  `enabled = "auto"` for `lan`.
+  they come and go. Before, a new node used one wired interface.
 - **Ad-hoc Wi-Fi leaves your other networks alone.** If you switch the `wifi-adhoc` driver
   on, it waits until a Wi-Fi interface has been off every network for a minute, and gives
-  way when the interface joins another network. Before, it took the interface at once. To
-  use ad-hoc Wi-Fi now, disconnect that interface from its network. The driver also has
-  its own UDP port, 4718, so that it and `lan` no longer get each other's messages: update
-  all nodes that use it, and allow that port in a firewall.
+  way when the interface joins another network. Before, it took the interface at once.
 - On Linux, the Bluetooth driver finds an adapter that is plugged in or switched on later.
-- **Message kinds from a mail client:** start the subject with one, such as
-  `[status] Water at noon`. The mail client also shows them on received messages.
-- Mail to several recipients goes to all of them, or to nobody if one is refused. Before,
-  the rest could be dropped while the mail client said it was sent.
-- **Reply all works:** mail to several recipients shows everyone in To and Cc.
+
+### Fixed
+
 - **Local network links that work one way only:** if a firewall lets a node hear another
   but not answer it, the two now use another link, or IPv4 instead of IPv6. Before, they
   kept going back to the broken link and messages waited. The log names a neighbour that
-  does not hear this node. Update both nodes to get this.
+  does not hear this node. Both nodes need 0.3.0.
 - A message that gets no answer on a local network or internet link no longer holds up the
   others to that node for up to 10 minutes.
-- Two nodes connected over the internet that are not both gateways now deliver messages
-  addressed to each other over that connection.
-- The [quick start](docs/quick-start.md#use-a-mail-client) explains how to set up a mail
-  client, and the addresses for people, nodes, channels, roles and nodes nearby.
+- Security: `zbus` is updated for RUSTSEC-2026-0740 and RUSTSEC-2026-0752. They concern
+  Bluetooth on Linux.
+
+### Good to know
+
+- Messages are signed but not encrypted. Every node that carries or holds one can read it.
+- Joining over the internet was tested with simulated networks and home routers, not yet
+  with real routers or the public DHT. Ad-hoc Wi-Fi was not tested on real Wi-Fi hardware.
 
 ## 0.2.0
 
