@@ -1275,7 +1275,7 @@ impl Node {
             return (found, false);
         }
         let now = util::now_ms();
-        let qid = {
+        let (qid, again) = {
             let mut asked = self.inner.asked.lock().expect("lock");
             asked.retain(|_, a| now.saturating_sub(a.at_ms) < ANSWER_WAIT_MS);
             // Asked before the internet connection was there, it may have reached nobody.
@@ -1291,6 +1291,7 @@ impl Node {
             }) {
                 return (found, false);
             }
+            let again = asked.values().any(|a| a.from.is_none() && a.q == q);
             let qid: [u8; 8] = util::random_bytes();
             let a = Asked {
                 q: q.clone(),
@@ -1299,9 +1300,9 @@ impl Node {
                 from: None,
             };
             asked.insert(qid, a);
-            qid
+            (qid, again && found.is_empty())
         };
-        let msg = crate::dirmsg::DirMessage::Query { qid, q };
+        let msg = crate::dirmsg::DirMessage::Query { qid, q, again };
         let sent = if keepers.is_empty() {
             self.send_directory(
                 &msg,
@@ -1545,7 +1546,7 @@ impl Node {
         }
         let now = util::now_ms();
         match msg {
-            DirMessage::Query { qid, q } => {
+            DirMessage::Query { qid, q, .. } => {
                 let mut asked = self.inner.asked.lock().expect("lock");
                 asked.retain(|_, a| now.saturating_sub(a.at_ms) < ANSWER_WAIT_MS);
                 if asked.len() >= PASSED_MAX || asked.contains_key(qid) {
@@ -1742,12 +1743,25 @@ impl Node {
                     self.inner.directory.set_route(&id, &route);
                 }
             }
-            DirMessage::Query { qid, q } if self.list_keepers().0 => {
+            DirMessage::Query { qid, q, again } => {
+                // Without internet there may be no node that keeps the list: then the node
+                // where the person is answers for them.
+                let keeps = self.list_keepers().0;
+                let here: std::collections::HashSet<String> = if keeps {
+                    std::collections::HashSet::new()
+                } else {
+                    let local = self.inner.directory.local().into_iter();
+                    local
+                        .filter(|e| e.via.is_empty() && (again || e.route.is_empty()))
+                        .map(|e| e.identity_id)
+                        .collect()
+                };
                 let found: Vec<Found> = self
                     .inner
                     .directory
                     .lookup(&q)
                     .into_iter()
+                    .filter(|e| keeps || here.contains(&e.identity_id))
                     .filter_map(|e| {
                         Some(Found {
                             identity: util::unhex(&e.identity_id)?,

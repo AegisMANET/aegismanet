@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use am_host::auth::Principal;
 use am_host::config::{ComponentRef, DriverConfig, NodeConfig};
+use am_host::directory::DirectoryEntry;
 use am_host::identity::NodeKey;
+use am_host::listing::Route;
 use am_host::message::{Destination, MessageClass, Protection};
 use am_host::{NewPerson, Node, Registry, Submission};
 
@@ -243,4 +245,48 @@ async fn another_node_takes_over_when_the_one_that_took_the_mail_is_gone() {
     for n in [hub_b, at_dora, at_ed] {
         n.shutdown();
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn people_are_found_with_no_internet_at_all() {
+    let air = format!(
+        "bbp-{}",
+        am_host::util::hex(&am_host::util::random_bytes::<4>())
+    );
+    let at_flo = node(None, Some(&air)).await;
+    let at_gil = node(None, Some(&air)).await;
+    let flo = person(&at_flo, "flo").await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    find(&at_gil, "flo").await;
+    mail(&at_gil, &flo, &at_flo, "from Gil to Flo").await;
+
+    // Once a node that keeps the list has taken someone, it answers for them. Her own node
+    // does so only when a lookup is repeated, as nobody answered it.
+    let hal = person(&at_flo, "hal").await;
+    let dir = at_flo.directory();
+    let e = dir.lookup("hal").remove(0);
+    let said = dir
+        .local()
+        .iter()
+        .find(|x| x.address == hal)
+        .and_then(DirectoryEntry::said)
+        .unwrap();
+    let gone = Route::sign(
+        &NodeKey::from_seed(&[1; 32]),
+        &said,
+        said.seq,
+        vec![[7; 32]],
+        None,
+    );
+    dir.set_route(&e.identity_id, &gone);
+    let seen = at_flo.forwarder_status()["counters"]["stored_for_others"].clone();
+    assert!(at_gil.lookup("hal").1);
+    until("the lookup is heard", || {
+        at_flo.forwarder_status()["counters"]["stored_for_others"] != seen
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(at_gil.directory().lookup("hal").is_empty());
+    at_flo.shutdown();
+    at_gil.shutdown();
 }

@@ -81,10 +81,11 @@ node. Each has the whole list. They compare their lists when they connect and ev
 
 Signing in sends word of it to up to three of these nodes, signed by the person. A node
 without internet sends it over the radio or local network to any gateway or any node with
-internet, which passes it on. Lookups go the same way. An entry says whether the person is
-listed, and which nodes take their mail; only those know the node where the person is. Nobody
-else can make or change an entry: the person signs what they chose, and their node signs the
-way there. So:
+internet, which passes it on. Lookups go the same way. Without any such node near, as when
+there is no internet, the node where a listed person is answers for them. An entry says
+whether the person is listed, and which nodes take their mail; only those know the node
+where the person is. Nobody else can make or change an entry: the person signs what they
+chose, and their node signs the way there. So:
 
 - A node that takes a person's mail sends it on to that person's node.
 - A node that the person left sends on the mail it holds for them, as soon as such word
