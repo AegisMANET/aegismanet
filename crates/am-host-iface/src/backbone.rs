@@ -106,6 +106,12 @@
 //! The router leaves a copy with up to two of them. The node collects its mail when it
 //! connects. This also serves two nodes behind routers that let neither reach the other.
 //!
+//! **Mail for neighbours without internet.** The router says which nodes it is in contact
+//! with on other links. Those with no ticket of their own in use have no internet, so this
+//! node names them to the nodes that hold its own mail ([`crate::neighbours`]). These hold
+//! mail for them too, say so when a sender asks, and leave it with this node, which
+//! delivers it over the local link.
+//!
 //! **Regional peers.** The catalog answers how to get between radio and the backbone;
 //! discovery answers which gateways nearby get a bundle closer to a radio gateway.
 //! Relays without a radio exit publish no record, so they are found this way only. A
@@ -129,6 +135,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::keepers::Keepers;
+use crate::neighbours::Neighbours;
 use am_backbone::{reach, Backbone, Config, Frame, Key, RendezvousRequest};
 use am_catalog::book::RETAIN_DAYS;
 use am_catalog::diversity::{Candidate, CrossCheck, Summary};
@@ -467,6 +474,21 @@ const ENOUGH_TO_FIND_KEEPERS: usize = 24;
 const KEEPERS_FILE: &str = "backbone-keepers.json";
 /// The tickets of the nodes this node holds mail for, in the state directory.
 const HELD_FILE: &str = "backbone-held.json";
+/// Node ids of the sender's neighbours that have no internet (16 bytes each), all of
+/// them: the receiver holds mail for them too.
+const SYNC_NEAR: u8 = 9;
+/// Of the nodes that [`SYNC_WHO`] asked for, those the sender holds mail for because a
+/// node near them said so: they have no ticket that would say it.
+const SYNC_HELD: u8 = 10;
+/// How long a [`SYNC_HELD`] answer counts; senders ask again every [`SOUGHT_EVERY`].
+const HELD_FOR: Duration = Duration::from_secs(10 * 60);
+/// A neighbour that had a ticket this recently has internet itself: nodes pass theirs on
+/// every [`EXCHANGE_EVERY`].
+const TICKET_IN_USE: Minutes = 30;
+/// How long a node is a neighbour before it is named, so that its ticket can come first.
+const NEAR_AFTER: Duration = Duration::from_secs(15);
+/// The neighbours of others that this node holds mail for, in the state directory.
+const NEAR_FILE: &str = "backbone-near.json";
 /// Nodes this node holds mail for, at most.
 const HELD_MAX: usize = 1024;
 /// How often the same node is asked for, of connected nodes and on the DHT, while
@@ -631,6 +653,16 @@ struct State {
     tell_ticket: bool,
     /// Nodes that messages here wait for and that no connected node holds mail for.
     unplaced: Vec<[u8; 16]>,
+    /// Neighbours of other nodes that this node holds mail for.
+    neighbours: Neighbours,
+    near_path: std::path::PathBuf,
+    /// This node's own neighbours on other links: since when.
+    near_since: HashMap<[u8; 16], tokio::time::Instant>,
+    /// Those of them without internet, as last named to others.
+    near: Vec<[u8; 16]>,
+    /// Nodes sought that connected nodes hold mail for without a ticket, and when they
+    /// said so.
+    held_by: HashMap<[u8; 16], HashMap<Key, tokio::time::Instant>>,
 }
 
 impl State {
@@ -870,6 +902,8 @@ impl State {
             .retain(|_, t| now.saturating_sub(t.issued) < keep);
         let held: Vec<String> = self.held().map(|t| hex(&t.encode())).collect();
         crate::keepers::save_json(&self.held_path, &held);
+        self.neighbours.expire(now);
+        self.neighbours.save(&self.near_path);
     }
 
     /// The peer exchange for `to`: our own ticket, then others', those nearest `to`'s
@@ -1037,6 +1071,11 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         held_path: ctx.state_dir.join(HELD_FILE),
         tell_ticket: false,
         unplaced: Vec::new(),
+        neighbours: Neighbours::load(&ctx.state_dir.join(NEAR_FILE), now_min()),
+        near_path: ctx.state_dir.join(NEAR_FILE),
+        near_since: HashMap::new(),
+        near: Vec::new(),
+        held_by: HashMap::new(),
     };
     st.load_held(now_min());
     let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -1247,6 +1286,36 @@ async fn sync_in(st: &mut State, ctx: &DriverContext, from: Key, b: &[u8]) {
                 }
                 let _ = st.bb.send(&from, &[], &Frame::Sync(f)).await;
             }
+            let mut f = vec![SYNC_HELD];
+            for id in body.chunks_exact(16).take(EXCHANGE_TICKETS) {
+                if st.neighbours.contains(id) {
+                    f.extend_from_slice(id);
+                }
+            }
+            if f.len() > 1 && st.holds_for(&from) != 0 {
+                let _ = st.bb.send(&from, &[], &Frame::Sync(f)).await;
+            }
+        }
+        SYNC_NEAR if st.holds_for(&from) != 0 => {
+            let ids: Vec<[u8; 16]> = body
+                .chunks_exact(16)
+                .filter_map(|id| id.try_into().ok())
+                .collect();
+            st.neighbours.said(from, &ids, now_min());
+        }
+        SYNC_HELD => {
+            for id in body.chunks_exact(16).take(EXCHANGE_TICKETS) {
+                let Ok(id) = <[u8; 16]>::try_from(id) else {
+                    continue;
+                };
+                // Only what was asked.
+                if st.asked.contains_key(&id) {
+                    st.held_by
+                        .entry(id)
+                        .or_default()
+                        .insert(from, tokio::time::Instant::now());
+                }
+            }
         }
         SYNC_HOLDS => {
             if let Some(how) = body.first() {
@@ -1444,6 +1513,9 @@ async fn sync_with(st: &mut State, ctx: &DriverContext, key: Key) {
     f.extend_from_slice(&st.summary().encode());
     let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
     tell_holds(st, key).await;
+    if st.keepers.named().any(|k| k == key) {
+        tell_near(st, key).await;
+    }
     if st
         .exchanged_at
         .get(&key)
@@ -1464,6 +1536,55 @@ async fn tell_holds(st: &mut State, key: Key) {
         .bb
         .send(&key, &[], &Frame::Sync(vec![SYNC_HOLDS, how]))
         .await;
+}
+
+/// Name this node's neighbours without internet to `key`, which holds its mail.
+async fn tell_near(st: &State, key: Key) {
+    let mut f = vec![SYNC_NEAR];
+    f.extend(st.near.iter().flatten());
+    let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
+}
+
+/// Work out which neighbours have no internet, and tell the nodes that hold this node's
+/// mail if that changed. Returns the neighbours whose tickets to ask for.
+async fn look_near(st: &mut State, near: Vec<[u8; 16]>) -> Vec<[u8; 16]> {
+    let now = now_min();
+    st.near_since.retain(|n, _| near.contains(n));
+    let mut without = Vec::new();
+    for n in near {
+        let since = *st
+            .near_since
+            .entry(n)
+            .or_insert_with(tokio::time::Instant::now);
+        let has_internet = st
+            .links
+            .keys()
+            .any(|k| node_id(k) == n && st.bb.connected(k))
+            || st
+                .tickets
+                .values()
+                .any(|t| node_id(&t.key) == n && now.saturating_sub(t.issued) < TICKET_IN_USE);
+        if !has_internet {
+            without.push((n, since));
+        }
+    }
+    let named: Vec<[u8; 16]> = without
+        .iter()
+        .filter(|(_, since)| since.elapsed() >= NEAR_AFTER)
+        .map(|(n, _)| *n)
+        .collect();
+    if named != st.near {
+        st.near = named;
+        let keepers: Vec<Key> = st.keepers.named().filter(|k| st.bb.connected(k)).collect();
+        for k in keepers {
+            tell_near(st, k).await;
+        }
+    }
+    // This node may be one that holds mail itself.
+    if st.holds_for(&st.me) != 0 {
+        st.neighbours.said(st.me, &st.near, now);
+    }
+    without.into_iter().map(|(n, _)| n).collect()
 }
 
 /// Dial `key` for a while unless that was done just now. Returns whether a new attempt
@@ -1504,7 +1625,15 @@ fn start_rendezvous(st: &mut State, key: Key, now: bool) -> bool {
 /// known, the current addresses, and the nodes that hold its mail. Connect to those too,
 /// and tell the router which of them are.
 async fn seek(st: &mut State, ctx: &DriverContext) {
-    let sought = ctx.gateway.lock().expect("lock").sought.clone();
+    let (sought, near) = {
+        let g = ctx.gateway.lock().expect("lock");
+        (g.sought.clone(), g.near.clone())
+    };
+    let near = look_near(st, near).await;
+    st.held_by.retain(|_, by| {
+        by.retain(|_, t| t.elapsed() < HELD_FOR);
+        !by.is_empty()
+    });
     st.sought.clear();
     st.unplaced.clear();
     let mut keeps: HashMap<Key, Vec<[u8; 16]>> = HashMap::new();
@@ -1512,6 +1641,23 @@ async fn seek(st: &mut State, ctx: &DriverContext) {
     st.asked.retain(|_, t| t.elapsed() < SOUGHT_EVERY);
     let any = st.links.keys().any(|k| st.bb.connected(k));
     for s in sought {
+        // Nodes near it that have internet pass its mail on.
+        let via = st.neighbours.via(&s.node).into_iter();
+        for p in via.filter(|p| st.bb.connected(p)).take(COPIES_LEFT) {
+            keeps.entry(p).or_default().push(s.node);
+        }
+        let held_by: Vec<Key> = st
+            .held_by
+            .get(&s.node)
+            .into_iter()
+            .flat_map(HashMap::keys)
+            .filter(|p| st.is_holder(p))
+            .take(COPIES_LEFT)
+            .copied()
+            .collect();
+        for p in &held_by {
+            keeps.entry(*p).or_default().push(s.node);
+        }
         let key = s
             .key
             .or_else(|| st.tickets.keys().find(|k| node_id(k) == s.node).copied())
@@ -1540,14 +1686,14 @@ async fn seek(st: &mut State, ctx: &DriverContext) {
                 .take(COPIES_LEFT)
                 .copied()
                 .collect();
-            for p in &ready {
+            for p in ready.iter().filter(|p| !held_by.contains(p)) {
                 keeps.entry(*p).or_default().push(s.node);
             }
             let mut dial = vec![k];
             if ready.len() < COPIES_LEFT {
                 dial.extend(named.into_iter().filter(|p| !st.bb.connected(p)));
             }
-            if ready.is_empty() {
+            if ready.is_empty() && held_by.is_empty() {
                 st.unplaced.push(s.node);
             }
             for k in dial {
@@ -1559,12 +1705,18 @@ async fn seek(st: &mut State, ctx: &DriverContext) {
                     st.sought.push(k);
                 }
             }
-        } else {
+        } else if held_by.is_empty() {
             st.unplaced.push(s.node);
         }
         if any && ask.len() <= 16 * (EXCHANGE_TICKETS - 1) && !st.asked.contains_key(&s.node) {
             st.asked.insert(s.node, tokio::time::Instant::now());
             ask.extend_from_slice(&s.node);
+        }
+    }
+    for n in near {
+        if any && ask.len() <= 16 * (EXCHANGE_TICKETS - 1) && !st.asked.contains_key(&n) {
+            st.asked.insert(n, tokio::time::Instant::now());
+            ask.extend_from_slice(&n);
         }
     }
     ctx.gateway.lock().expect("lock").keeps =
@@ -1608,6 +1760,7 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
                 // It may have restarted by the time it is back.
                 st.told.remove(key);
                 st.holders.remove(key);
+                st.neighbours.gone(key);
                 if let Some(id) = st.links.remove(key) {
                     let reason = st.bb.lost_because(key).map_or_else(
                         || "the internet connection was lost".to_string(),
@@ -1725,6 +1878,7 @@ fn discover(st: &mut State, now: Minutes) {
     #[cfg(feature = "dht")]
     let announce_for: Vec<[u8; 16]> = std::iter::once(node_id(&st.me))
         .chain(st.held().map(|t| node_id(&t.key)))
+        .chain(st.neighbours.ids())
         .collect();
     #[cfg(feature = "dht")]
     if let Some(dht) = st.dht.as_mut() {
@@ -2695,7 +2849,12 @@ async fn report(st: &mut State, ctx: &DriverContext) {
         st.keepers.named().count()
     );
     if st.hold.unwrap_or_else(|| holds(st.checked.as_ref()) != 0) {
-        let _ = write!(detail, "; holds mail for {} node(s)", st.held().count());
+        let _ = write!(
+            detail,
+            "; holds mail for {} node(s) and {} without internet",
+            st.held().count(),
+            st.neighbours.ids().count()
+        );
     }
     if st.splits_seen > 0 {
         let _ = write!(

@@ -21,7 +21,7 @@ pub(crate) const KEEPERS: usize = am_catalog::ticket::MAX_TICKET_PEERS;
 /// Minutes that one may be away before another takes its place.
 const AWAY: Minutes = 3;
 /// How long to go on dialing one that was replaced: messages live a week at most.
-const FORMER: Minutes = 8 * 24 * 60;
+pub(crate) const FORMER: Minutes = 8 * 24 * 60;
 /// Most of those.
 const FORMER_MAX: usize = 8;
 

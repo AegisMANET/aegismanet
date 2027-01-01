@@ -30,6 +30,8 @@ pub mod gwticket;
 #[cfg(feature = "backbone")]
 mod keepers;
 pub mod lan;
+#[cfg(feature = "backbone")]
+mod neighbours;
 pub mod netif;
 pub mod wifi;
 pub mod wifi_adhoc;

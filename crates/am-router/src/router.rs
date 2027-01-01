@@ -423,6 +423,8 @@ const GATEWAY_MAP_SKEW_MIN: u32 = 10;
 const SOUGHT_EVERY_MS: u64 = 2_000;
 /// Nodes with messages waiting that it is told of, at most.
 const SOUGHT_MAX: usize = 128;
+/// Neighbours that it is told of, at most.
+const NEAR_MAX: usize = 256;
 /// Beacons waiting for this node's backbone driver, at most.
 const BEACONS_FOR_DRIVER: usize = 64;
 /// A partial frame is dropped once no piece of it has come for this long, or for 16
@@ -2078,6 +2080,24 @@ impl Router {
             .collect()
     }
 
+    /// The nodes in contact on a link other than the internet.
+    fn near(&self) -> Vec<[u8; 16]> {
+        self.contacts
+            .iter()
+            .filter(|(_, c)| {
+                c.hello_rcvd_ms.is_some()
+                    && self
+                        .links
+                        .get(&c.link)
+                        .is_some_and(|l| l.interface != InterfaceKind::Backbone && l.may_transmit)
+            })
+            .map(|((n, _), _)| n.0)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .take(NEAR_MAX)
+            .collect()
+    }
+
     /// Tell the backbone driver what the router knows about this node's gateway role,
     /// and take what the driver knows: whether it serves, and the exits per region.
     /// True if this node started or stopped serving.
@@ -2093,9 +2113,11 @@ impl Router {
                 if now.saturating_sub(self.sought_ms) >= SOUGHT_EVERY_MS {
                     self.sought_ms = now;
                     g.sought = self.sought();
+                    g.near = self.near();
                 }
             } else {
                 g.sought.clear();
+                g.near.clear();
                 self.sought_ms = 0;
             }
             self.keeps = g

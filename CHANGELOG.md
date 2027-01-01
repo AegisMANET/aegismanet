@@ -51,6 +51,62 @@ update all your nodes. 0.1.x nodes still don't work with either.
 
 ### Joining the mesh
 
+- **Mail reaches nodes without internet.** A node that has no internet, or has `backbone`
+  off, gets mail from far away through a neighbour on its local network or radio that has
+  internet. Nothing needs to be set up. The sender, the neighbour and the node that holds
+  the mail need this version.
+
+## 0.3.0
+
+Mail now works much like ordinary email: Reply all, several recipients, and mail that waits
+for someone whose node is off. Nodes with internet find each other without any setup.
+
+Nodes with 0.2.0 and 0.3.0 work together, but several changes need 0.3.0 on both sides, so
+update all your nodes. 0.1.x nodes still don't work with either.
+
+### Before you update
+
+- **Nodes that you already have keep their drivers as they were.** To get the new
+  automatic behaviour, change the settings file (`am-node init` prints its path):
+  - Local network: set `kind = "lan-udp"` and `enabled = "auto"` for `lan`, and remove
+    `interface` from its settings if it is there.
+  - Internet: if there is no `backbone` driver, add one:
+
+    ```toml
+    [[drivers]]
+    name = "backbone"
+    kind = "backbone"
+    enabled = "auto"
+    ```
+
+- **If you already use `backbone`,** two things start by themselves when others can reach
+  your node from outside. It holds mail for other nodes, and, if it has a public IPv4
+  address, it is listed on the public BitTorrent lookup network (the DHT), where anyone can
+  see that address. To stop them, set `hold_mail = false` and `dht_announce = false` for
+  `backbone`.
+- **If you use `wifi-adhoc`,** update all nodes that use it together, and allow UDP port
+  4718 in the firewall. It no longer shares port 4717 with `lan`.
+- **Subjects that start with a message kind** now set it. Mail from a mail client with the
+  subject `[sos] ...` sends a real emergency message.
+
+### Mail
+
+- **Mail waits for a node that is off.** A node that others can reach from outside holds
+  mail for nodes that are switched off or behind a home router. Each node picks up to three
+  such nodes and collects its mail there when it connects. This also carries messages
+  between two nodes behind home routers that can't connect to each other. At least one node
+  in the mesh must be reachable from outside.
+- **Reply all works:** mail to several recipients shows everyone in To and Cc. A node with
+  0.2.0 shows these lists as part of the subject.
+- Mail to several recipients goes to all of them, or to nobody if one is refused. Before,
+  the rest could be dropped while the mail client said it was sent.
+- **Message kinds from a mail client:** start the subject with one, such as
+  `[status] Water at noon`. The mail client also shows them on received messages.
+- The [quick start](docs/quick-start.md#use-a-mail-client) explains how to set up a mail
+  client, and the addresses for people, nodes, channels, roles and nodes nearby.
+
+### Joining the mesh
+
 - **A node with internet joins the mesh by itself.** A new node has the driver `backbone`
   set to **Auto**. It finds other nodes on the DHT and connects to them. The node need not
   be a gateway. It asks the home router to open UDP port 7400; `port_mapping = false` for

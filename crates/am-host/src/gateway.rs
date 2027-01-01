@@ -109,8 +109,13 @@ pub struct GatewayState {
     /// have internet too; most urgent first.
     #[serde(skip)]
     pub sought: Vec<Sought>,
-    /// Backbone driver: connected nodes that hold mail for others, by node id, each with
-    /// the nodes sought that it holds mail for. The router leaves copies there.
+    /// Router: nodes in contact on a link other than the internet, for the driver to
+    /// collect mail for if they have no internet themselves.
+    #[serde(skip)]
+    pub near: Vec<[u8; 16]>,
+    /// Backbone driver: connected nodes that hold mail for others or are near them, by
+    /// node id, each with the nodes sought that it does so for. The router leaves copies
+    /// there.
     #[serde(skip)]
     pub keeps: Vec<([u8; 16], Vec<[u8; 16]>)>,
     /// Driver: gateways in the catalog.
