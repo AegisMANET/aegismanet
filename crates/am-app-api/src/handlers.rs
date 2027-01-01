@@ -601,6 +601,35 @@ pub async fn set_name(State(st): State<AppState>, h: HeaderMap, Json(b): Json<Na
     Ok(Json(json!({ "name": name })))
 }
 
+#[derive(Deserialize)]
+pub struct PositionBody {
+    /// Latitude and longitude in degrees, or a Maidenhead locator; empty: none.
+    place: String,
+}
+
+/// Say where this node is (admin). Returns the position taken.
+pub async fn set_position(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<PositionBody>,
+) -> R {
+    admin(&st, &h)?;
+    let text = b.place.trim();
+    let position = if text.is_empty() {
+        None
+    } else {
+        Some(am_geo::parse_place(text).map_err(|_| {
+            ApiError::bad(
+                "write latitude and longitude, such as 39.47, -0.38, or a locator, such as IM99tl",
+            )
+        })?)
+    };
+    // About 10 m: a locator's middle has no end of digits.
+    let position = position.map(|(a, o)| [a, o].map(|x| (x * 1e4).round() / 1e4));
+    st.node.set_position(position)?;
+    Ok(Json(json!({ "position": position })))
+}
+
 /// An invitation into the mesh, to give to someone who sets up a node. It names this
 /// node's addresses, so it is for the admin.
 pub async fn invitation(State(st): State<AppState>, h: HeaderMap) -> R {

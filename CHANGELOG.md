@@ -109,6 +109,12 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
   addresses. It can also join with an **invitation**, a line of text or QR code that any node
   makes (**Gateways** page, or `am-node invite` and `am-node join`). A node that was off for
   months remembers the 32 nodes that it has known for longest.
+- **Nodes with a radio become internet gateways by themselves.** A node with a long-range
+  radio, internet and a known place passes messages between its area and the rest of the
+  mesh. Enter the place on the **Gateways** page. Everyone in the mesh can then see it, to
+  about 17 km. A node that already has `position` in its settings file starts by itself after
+  the update; `gateway = false` stops that. `gateway = true` is no longer needed.
+- A gateway reaches all regions of the mesh. Before, it was the first 64.
 
 ### Drivers
 

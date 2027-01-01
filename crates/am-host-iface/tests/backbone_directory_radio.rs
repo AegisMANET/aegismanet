@@ -40,7 +40,7 @@ async fn gateway(
     cfg.components.forwarder = ComponentRef {
         kind: "dtn".into(),
         config: toml::from_str(&format!(
-            "persist = false\nhello_refresh_s = 5\nposition = [{lat}, {lng}]\ngateway = true"
+            "persist = false\nhello_refresh_s = 5\nposition = [{lat}, {lng}]"
         ))
         .unwrap(),
     };

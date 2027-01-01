@@ -1,7 +1,7 @@
 //! What the backbone driver and the router share about this node's gateway role (see
 //! `docs/design/backbone-super-nodes.md` and `backbone-transport.md` in aegis-docs).
 //!
-//! The router owns the node's routing facts (whether the operator designated it a
+//! The router owns the node's routing facts (whether it is a
 //! gateway, where it is, which radio egress it has) and the driver owns the backbone
 //! (whether the uplink works and the record is published, the catalog, the exits it
 //! chose per region). Each writes its part; the other reads it on its next tick.
@@ -73,16 +73,29 @@ pub struct Sought {
     pub key: Option<[u8; 32]>,
 }
 
+/// Regions nearest this node that the driver chooses exits for in advance, besides those
+/// that messages wait for.
+pub const NEAREST_REGIONS: usize = 64;
+
 /// The shared state.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct GatewayState {
-    /// Router: the operator designated this node a gateway.
+    /// Router: this node is a gateway, by the operator's choice or by itself.
     pub designated: bool,
     /// Router: the site's position (latitude, longitude), if configured.
     pub position: Option<[f64; 2]>,
     /// Router: radio egress (`am_catalog::Egress` bits: 1 licence-free, 2 amateur,
     /// 4 Mode 2 bridge).
     pub egress: u8,
+    /// A position someone entered (`Some(None)`: taken away), for the router to take.
+    #[serde(skip)]
+    pub place: Option<Option<[f64; 2]>>,
+    /// Router: regions that messages here are for, most urgent first, for the driver to
+    /// choose exits for.
+    #[serde(skip)]
+    pub regions_sought: Vec<u64>,
+    /// Driver: connected to another node or a relay over the internet.
+    pub uplink: bool,
     /// Driver: a backbone driver is running.
     pub driver: bool,
     /// Driver: the uplink works and this node's record is published and current.

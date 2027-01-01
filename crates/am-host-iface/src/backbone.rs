@@ -2,7 +2,7 @@
 //! ([`am_backbone`]), and the gateway catalog that says who the gateways are.
 //!
 //! **Every node may use it.** A node joins by connecting to any other. Only those with a
-//! radio, a position and `gateway = true` serve as gateways and are in the catalog; the
+//! radio and a position serve as gateways and are in the catalog; the
 //! text below calls every node on the backbone a gateway.
 //!
 //! **Direct delivery.** The router names the nodes that messages here wait for
@@ -48,7 +48,7 @@
 //! page and from `am-node peer-info`. Each connected gateway that is a seed or in the catalog is one link.
 //!
 //! **Catalog.** The driver holds a replica of the gateway catalog (`am_catalog`). When
-//! the router says the operator designated this node a gateway and gives its position,
+//! the router says this node is a gateway and gives its position,
 //! and the uplink works (another gateway or a relay is connected), the driver signs and
 //! publishes this node's record every 10 minutes (valid 30), with the endpoints and
 //! reach byte from its own check. It reconciles the catalog with every connected
@@ -156,7 +156,7 @@ use am_host::driver::{
     parse_config, DriverContext, DriverState, DriverStatus, PeerState, PeerStatus,
 };
 use am_host::error::HostError;
-use am_host::gateway::{EndpointView, ExitView, GatewayView};
+use am_host::gateway::{EndpointView, ExitView, GatewayView, NEAREST_REGIONS};
 use am_host::util::hex;
 use am_host::{Driver, LinkId};
 use am_types::Protection;
@@ -1178,6 +1178,7 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         let mut g = ctx.gateway.lock().expect("lock");
         g.driver = false;
         g.serving = false;
+        g.uplink = false;
         g.exits.clear();
         g.keeps.clear();
         g.endpoints.clear();
@@ -1830,7 +1831,8 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
     st.catalog.expire(now);
     st.book.expire(now);
     ctx.directory.expire_shared(now);
-    let exits = choose_exits(st, now);
+    let sought = ctx.gateway.lock().expect("lock").regions_sought.clone();
+    let exits = choose_exits(&st.catalog, &st.me, st.region, &sought, now);
     seek(st, ctx).await;
     let wanted = st.wanted(&exits);
     // Links follow connections to known gateways.
@@ -2843,22 +2845,31 @@ fn check_reach(st: &mut State) {
     }));
 }
 
-/// Publish this node's record when it is a designated gateway with a working uplink.
+/// Publish this node's record when it is a gateway with a working uplink.
 /// Returns whether it is serving, with the reason when not.
 fn publish(st: &mut State, ctx: &DriverContext, now: Minutes) -> Result<(), String> {
+    let uplink = st.links.keys().any(|k| st.bb.connected(k)) || st.bb.relay_connected();
     let (designated, position, egress) = {
-        let g = ctx.gateway.lock().expect("lock");
+        let mut g = ctx.gateway.lock().expect("lock");
+        g.uplink = uplink;
         (g.designated, g.position, g.egress)
     };
     if !designated {
-        return Err("not designated a gateway (router `gateway = false`)".into());
+        return Err(if egress == 0 {
+            "no radio".into()
+        } else if position.is_none() {
+            "this node does not know where it is (Gateways page)".into()
+        } else if uplink {
+            "switched off (router `gateway = false`)".into()
+        } else {
+            "no other node or relay reachable".into()
+        });
     }
     let Some([lat, lng]) = position else {
-        return Err("no position configured (router `position`)".into());
+        return Err("this node does not know where it is (Gateways page)".into());
     };
-    let uplink = st.links.keys().any(|k| st.bb.connected(k)) || st.bb.relay_connected();
     if !uplink {
-        return Err("no other gateway or relay reachable".into());
+        return Err("no other node or relay reachable".into());
     }
     if egress == 0 {
         return Err("no radio to carry bundles from the backbone".into());
@@ -2983,22 +2994,48 @@ pub fn local_endpoints(cfg: &BackboneConfig) -> Vec<String> {
         .collect()
 }
 
-fn choose_exits(st: &State, now: Minutes) -> Vec<ExitView> {
-    let regions: BTreeSet<u64> = st
-        .catalog
+/// Exits for the regions in `sought` that a gateway serves, and for the nearest others. Choosing
+/// takes a pass over the catalog per region, and every exit is kept connected, so not for
+/// all regions of a big mesh.
+fn choose_exits(
+    catalog: &Catalog,
+    me: &Key,
+    here: Option<Cell>,
+    sought: &[u64],
+    now: Minutes,
+) -> Vec<ExitView> {
+    let served: BTreeSet<u64> = catalog
         .iter()
-        .filter(|e| e.record.key != st.me)
+        .filter(|e| e.record.key != *me)
         .flat_map(|e| e.record.regions.iter().map(|c| c.to_u64()))
         .collect();
     let pick = |region: Cell, p: Protection| -> [Option<[u8; 16]>; 2] {
-        let ex = st.catalog.exits(region, p, false, 2, &st.me, now);
+        let ex = catalog.exits(region, p, false, 2, me, now);
         [
             ex.first().map(|e| node_id(&e.record.key)),
             ex.get(1).map(|e| node_id(&e.record.key)),
         ]
     };
-    regions
+    // A message for a region that no gateway serves waits until one does.
+    let (wanted, mut near): (BTreeSet<u64>, Vec<u64>) = {
+        let wanted: BTreeSet<u64> = sought
+            .iter()
+            .copied()
+            .filter(|r| served.contains(r))
+            .collect();
+        let near = served.difference(&wanted).copied().collect();
+        (wanted, near)
+    };
+    if near.len() > NEAREST_REGIONS {
+        near.sort_by_cached_key(|r| {
+            let d = here.and_then(|h| h.distance(Cell::from_u64(*r).ok()?));
+            (d.unwrap_or(u32::MAX), *r)
+        });
+        near.truncate(NEAREST_REGIONS);
+    }
+    wanted
         .into_iter()
+        .chain(near)
         .filter_map(|r| Cell::from_u64(r).ok())
         .map(|c| ExitView {
             region: c.to_u64(),
@@ -3199,6 +3236,67 @@ async fn report(st: &mut State, ctx: &DriverContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A catalog of `n` gateways, each in a region of its own, and those regions.
+    fn spread_out(n: u32) -> (Catalog, Vec<Cell>) {
+        let now = now_min();
+        let mut catalog = Catalog::new(am_catalog::Policy::default());
+        let mut regions = Vec::new();
+        for i in 0..n {
+            let mut seed = [7; 32];
+            seed[..4].copy_from_slice(&i.to_be_bytes());
+            let sk = SigningKey::from_bytes(&seed);
+            let (lat, lng) = (
+                -60.0 + 3.0 * f64::from(i / 90),
+                -178.0 + 3.9 * f64::from(i % 90),
+            );
+            let home = Cell::from_lat_lng(lat, lng, Cell::AREA_RES).unwrap();
+            let region = home.parent(Cell::REGION_RES).unwrap();
+            let rec = RecordBody {
+                key: sk.verifying_key().to_bytes(),
+                seq: 1,
+                issued: now,
+                expires: now + 30,
+                home,
+                regions: vec![region],
+                egress: Egress::LICENCE_FREE,
+                reach: am_catalog::Reach::default(),
+                endpoints: vec![b"[2001:db8::7]:7400".to_vec()],
+                credential: Vec::new(),
+            }
+            .sign(|m| sk.sign(m).to_bytes())
+            .unwrap();
+            catalog.insert(rec, now).unwrap();
+            regions.push(region);
+        }
+        (catalog, regions)
+    }
+
+    #[test]
+    fn a_big_mesh_has_exits_for_every_region_that_mail_waits_for() {
+        let (catalog, regions) = spread_out(400);
+        let now = now_min();
+        let here = regions[0];
+        let far = *regions.last().unwrap();
+        let unserved = Cell::from_lat_lng(80.0, 0.0, Cell::REGION_RES).unwrap();
+        let exits = |sought: &[u64]| choose_exits(&catalog, &[0; 32], Some(here), sought, now);
+        let has = |v: &[ExitView], c: Cell| {
+            v.iter()
+                .any(|e| e.region == c.to_u64() && e.sealed[0].is_some())
+        };
+        // Without mail: the nearest ones only.
+        let v = exits(&[]);
+        assert_eq!(v.len(), NEAREST_REGIONS);
+        assert!(has(&v, here) && has(&v, regions[1]) && !has(&v, far));
+        // With mail for a far region, that one too; a region without a gateway has none.
+        let v = exits(&[far.to_u64(), unserved.to_u64()]);
+        assert_eq!(v.len(), NEAREST_REGIONS + 1);
+        assert!(has(&v, far) && !has(&v, unserved));
+        // More regions than the router could hold before.
+        let all: Vec<u64> = regions.iter().map(|c| c.to_u64()).collect();
+        let v = exits(&all);
+        assert!(regions.iter().all(|r| has(&v, *r)));
+    }
 
     #[test]
     fn a_refusal_names_the_clock_difference() {

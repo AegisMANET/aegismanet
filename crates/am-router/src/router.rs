@@ -303,6 +303,7 @@ use std::path::{Path, PathBuf};
 use am_crypto::{NodeKey, RECEIPT_CHECK_LEN};
 use am_host::am_identity::Handle;
 use am_host::caps::{CarrierClass as HostCarrier, InterfaceKind};
+use am_host::config::Enabled;
 use am_host::driver::FrameMeta;
 use am_host::forwarder::{
     Action, Forwarder, ForwarderCtx, ForwarderInput, LinkView, Notice, OperatorCommand,
@@ -449,8 +450,13 @@ const FRAG_TTL_MS: u64 = 60_000;
 /// this long, plus three pieces' airtime on a radio link (the last may be the one lost).
 const FRAG_IDLE_MS: u64 = 2_000;
 const UNKNOWN_TOMBSTONE_MS: u64 = 7 * 24 * 3_600_000;
-/// Most regions with exits (from the backbone driver's catalog).
-const EXITS: usize = 64;
+/// Most regions with exits at a time. The backbone driver chooses exits for the regions
+/// that messages here are for, and for the nearest others, so this does not limit how many
+/// regions the mesh has.
+const EXITS: usize = 512;
+/// Most regions that the backbone driver is asked to choose exits for; the rest of
+/// [`EXITS`] is for the nearest ones.
+const REGIONS_SOUGHT: usize = EXITS - am_host::gateway::NEAREST_REGIONS;
 /// Most nodes whose last region is remembered (for replies over the backbone).
 const REGIONS_KEPT: usize = 4096;
 
@@ -1161,6 +1167,8 @@ pub struct Router {
     gateways: BTreeMap<NodeId, HeardGateway>,
     /// This node's region (H3 resolution 3), from the configured position.
     region: Option<u64>,
+    /// This node is an internet gateway (see [`Router::settle_role`]).
+    gateway_role: bool,
     /// The backbone driver says the uplink works and the record is published.
     serving: bool,
     /// Exits last handed to the policy.
@@ -1345,7 +1353,16 @@ pub fn channel_id(name: &str) -> u32 {
     }
 }
 
-/// The role every designated gateway holds.
+/// The region (H3 resolution 3) of a position.
+fn region_of(position: Option<[f64; 2]>) -> Option<u64> {
+    position.and_then(|[lat, lng]| {
+        am_geo::Cell::from_lat_lng(lat, lng, am_geo::Cell::REGION_RES)
+            .ok()
+            .map(am_geo::Cell::to_u64)
+    })
+}
+
+/// The role every gateway holds.
 pub use am_host::dirmsg::GATEWAY_ROLE;
 
 fn role_channel(role: &str) -> u32 {
@@ -1547,11 +1564,7 @@ impl Router {
                 }
             }
         };
-        let region = cfg.position.and_then(|[lat, lng]| {
-            am_geo::Cell::from_lat_lng(lat, lng, am_geo::Cell::REGION_RES)
-                .ok()
-                .map(am_geo::Cell::to_u64)
-        });
+        let region = region_of(cfg.position);
         let mut policy = Backbone::new(policy, BackboneParams::default());
         policy.set_backbone(region, false);
         let mut engine = Box::new(Eng::new(me, RegProfile::default(), policy));
@@ -1566,17 +1579,13 @@ impl Router {
                 .iter()
                 .map(|r| (format!("role:{r}"), role_channel(r))),
         );
-        // A designated gateway takes the `gateway` role: nodes reach "any gateway" by
-        // sending to it (person directory registrations and lookups).
-        if cfg.gateway && !cfg.roles.iter().any(|r| r == GATEWAY_ROLE) {
-            channels.push((format!("role:{GATEWAY_ROLE}"), role_channel(GATEWAY_ROLE)));
-        }
         for (_, c) in &channels {
             engine
                 .join_channel(*c)
                 .map_err(|e| HostError::Config(format!("dtn: cannot join channel: {e:?}")))?;
         }
         let mut r = Self {
+            gateway_role: false,
             public: key.public(),
             key,
             me,
@@ -2066,7 +2075,11 @@ impl Router {
     /// band is up and the operator is licensed. None without a radio, so a node that
     /// only relays between gateways never claims to reach radio.
     fn radio_egress(&self, amateur: bool) -> u8 {
-        let on = |c: CarrierClass| self.links.values().any(|l| l.carrier == c && !l.leaf);
+        let on = |c: CarrierClass| {
+            self.links
+                .values()
+                .any(|l| l.carrier == c && !l.leaf && l.may_transmit)
+        };
         let mut e = 0;
         if on(CarrierClass::LicenceFree) {
             e |= 1;
@@ -2129,26 +2142,95 @@ impl Router {
             .collect()
     }
 
+    /// The regions that messages here are to cross the backbone to: most urgent first, then
+    /// the newest.
+    fn regions_sought(&self) -> Vec<u64> {
+        let mut waiting: Vec<_> = self
+            .engine
+            .store()
+            .iter()
+            .filter(|m| m.dst.node().is_some() && !m.backboned && m.region != self.region)
+            .filter_map(|m| Some(((m.tier, std::cmp::Reverse(m.created)), m.region?)))
+            .collect();
+        waiting.sort_unstable();
+        let mut seen = HashSet::new();
+        waiting
+            .into_iter()
+            .map(|(_, r)| r)
+            .filter(|r| seen.insert(*r))
+            .take(REGIONS_SOUGHT)
+            .collect()
+    }
+
+    /// Settle whether this node is an internet gateway: what the operator chose or, left to
+    /// the node, once it has a radio, a position and a connection over the internet. It
+    /// stays one while it has the first two: while the internet is away its hellos say
+    /// that it is out of service.
+    fn settle_role(&mut self, egress: u8, driver: bool, uplink: bool) {
+        let role = match self.cfg.gateway {
+            Enabled::On => true,
+            Enabled::Off => false,
+            Enabled::Auto => {
+                egress != 0
+                    && self.cfg.position.is_some()
+                    && !self.cfg.leaf
+                    && driver
+                    && (uplink || self.gateway_role)
+            }
+        };
+        if role == self.gateway_role {
+            return;
+        }
+        self.gateway_role = role;
+        // Nodes reach "any gateway" by sending to this role (person directory
+        // registrations and lookups).
+        if self.cfg.roles.iter().any(|r| r == GATEWAY_ROLE) {
+            return;
+        }
+        let c = role_channel(GATEWAY_ROLE);
+        if role {
+            if self.engine.join_channel(c).is_err() {
+                tracing::warn!("too many channels to hear messages for any gateway");
+                return;
+            }
+            self.channels.push((format!("role:{GATEWAY_ROLE}"), c));
+        } else {
+            self.engine.leave_channel(c);
+            self.channels.retain(|(_, x)| *x != c);
+        }
+    }
+
     /// Tell the backbone driver what the router knows about this node's gateway role,
     /// and take what the driver knows: whether it serves, and the exits per region.
     /// True if this node started or stopped serving.
     fn share_gateway(&mut self, dir: &GatewayDirectory, amateur: bool, now: u64) -> bool {
+        let was = self.gateway_role;
         let (serving, exits) = {
             let Ok(mut g) = dir.lock() else {
                 return false;
             };
-            g.designated = self.cfg.gateway;
-            g.position = self.cfg.position;
+            if let Some(place) = g.place.take() {
+                self.cfg.position = place;
+                self.region = region_of(place);
+                self.engine
+                    .policy_mut()
+                    .set_backbone(self.region, self.serving);
+            }
             g.egress = self.radio_egress(amateur);
+            self.settle_role(g.egress, g.driver, g.uplink);
+            g.designated = self.gateway_role;
+            g.position = self.cfg.position;
             if g.driver {
                 if now.saturating_sub(self.sought_ms) >= SOUGHT_EVERY_MS {
                     self.sought_ms = now;
                     g.sought = self.sought();
                     g.near = self.near();
+                    g.regions_sought = self.regions_sought();
                 }
             } else {
                 g.sought.clear();
                 g.near.clear();
+                g.regions_sought.clear();
                 self.sought_ms = 0;
             }
             self.keeps = g
@@ -2156,7 +2238,7 @@ impl Router {
                 .iter()
                 .map(|(peer, held)| (NodeId(*peer), held.iter().copied().map(NodeId).collect()))
                 .collect();
-            let serving = self.cfg.gateway && g.driver && g.serving;
+            let serving = self.gateway_role && g.driver && g.serving;
             self.own_beacon = if serving {
                 g.beacon.clone()
             } else {
@@ -2216,7 +2298,7 @@ impl Router {
             self.exits = exits;
         }
         if serving == self.serving {
-            return false;
+            return was != self.gateway_role;
         }
         self.serving = serving;
         tracing::info!(serving, "backbone gateway role");
@@ -2560,7 +2642,7 @@ impl Router {
     /// catalog record, and only on radio links that do not carry the gateway map.
     fn own_area(&self, link: &LinkId, serving: bool) -> Option<am_geo::Cell> {
         let l = self.links.get(link)?;
-        if !serving || !self.cfg.gateway || l.names || !crate::radiolog::is_radio(l.carrier) {
+        if !serving || !self.gateway_role || l.names || !crate::radiolog::is_radio(l.carrier) {
             return None;
         }
         let [lat, lng] = self.cfg.position?;
@@ -2582,8 +2664,8 @@ impl Router {
             amateur: h.reg.amateur_licensed,
             bridge: h.reg.bridge,
             emergency: h.reg.mode == MeshMode::Emergency,
-            gateway: self.cfg.gateway,
-            out_of_service: self.cfg.gateway && !gateway,
+            gateway: self.gateway_role,
+            out_of_service: self.gateway_role && !gateway,
             // Quantised; the cast saturates.
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             backbone_p: (p.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -5396,7 +5478,7 @@ impl Router {
         let min = minute(now);
         if self.beacons.offer(b, min) {
             self.stats.beacons_kept += 1;
-            if self.cfg.gateway && self.beacons_for_driver.len() < BEACONS_FOR_DRIVER {
+            if self.gateway_role && self.beacons_for_driver.len() < BEACONS_FOR_DRIVER {
                 self.beacons_for_driver.push(b.to_vec());
             }
             // Hand it on now to every neighbour in contact, not only at the next hello:
@@ -6917,7 +6999,10 @@ impl Forwarder for Router {
             let g = ctx.gateway.lock().map(|g| g.clone()).unwrap_or_default();
             json!({
                 "region": self.region.map(|r| format!("{r:x}")),
-                "designated": self.cfg.gateway,
+                "designated": self.gateway_role,
+                "choice": self.cfg.gateway,
+                "position": self.cfg.position,
+                "egress": g.egress,
                 "serving": self.serving,
                 "driver": g.driver,
                 "detail": g.detail,
@@ -6956,7 +7041,7 @@ impl Forwarder for Router {
             "store": { "held": store.len(), "limit": store.limit(), "by_tier": by_tier, "bundles": bundles },
             "receipts": self.receipts.len(),
             "contacts": contacts,
-            "gateway": self.cfg.gateway,
+            "gateway": self.gateway_role,
             "gateways": gateways,
             "beacons_carried": self.beacons.len(),
             "backbone": backbone,

@@ -28,6 +28,7 @@ pub mod wire;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use am_host::config::Enabled;
 use am_host::driver::parse_config;
 use am_host::message::MessageClass;
 use am_host::{Forwarder, HostError, Registry};
@@ -94,12 +95,14 @@ pub struct RouterConfig {
     /// Run as a leaf: send and receive own bundles only, carry nothing for others.
     #[serde(default)]
     pub leaf: bool,
-    /// The operator designates this node an internet gateway (a backbone "super
-    /// node"); its hellos say so. It serves as one only while the backbone driver
+    /// Whether this node is an internet gateway (a backbone "super node"). `"auto"`: it
+    /// becomes one by itself once it has a radio, a position and a connection over the
+    /// internet. `false`: never. `true`: also without a radio, to keep the shared person
+    /// directory. Its hellos say so. It serves as one only while the backbone driver
     /// reports a working uplink and a published catalog record; until then its hellos
     /// also say it is out of service, and neighbours hand it no distant bundles.
-    #[serde(default)]
-    pub gateway: bool,
+    #[serde(default = "d_gateway")]
+    pub gateway: Enabled,
     /// Where this node is, `[latitude, longitude]` in degrees. Gives its region for
     /// backbone routing (where the backbone delivers to, and the hint on replies); a
     /// gateway needs it to publish its record. Coarse is enough: the region is about
@@ -254,7 +257,10 @@ const fn d_fanout() -> u16 {
 const fn d_store() -> usize {
     router::STORE
 }
-const fn d_refresh() -> u64 {
+const fn d_gateway() -> Enabled {
+    Enabled::Auto
+}
+fn d_refresh() -> u64 {
     30
 }
 const fn d_radio_receivers() -> u8 {
@@ -297,7 +303,7 @@ impl RouterConfig {
             }
         }
         // A gateway also joins the `gateway` role.
-        let n = self.channels.len() + self.roles.len() + usize::from(self.gateway);
+        let n = self.channels.len() + self.roles.len() + usize::from(self.gateway != Enabled::Off);
         if n > dtn_core::CHANNELS - 1 {
             return Err(HostError::Config(format!(
                 "dtn: at most {} channels and roles together (one slot is the neighbourhood)",
