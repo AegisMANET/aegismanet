@@ -119,6 +119,8 @@ dependencies = [
  "objc2-core-bluetooth",
  "objc2-foundation",
  "rustix",
+ "serde",
+ "serde_json",
  "tokio",
  "zbus",
 ]

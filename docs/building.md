@@ -98,11 +98,11 @@ You only need this to change the packaging. Each command leaves its package in
 | Package | Also needed | Command |
 | --- | --- | --- |
 | `.deb` | Debian or Ubuntu, and `cargo install cargo-deb --locked` | `crates/am-node/packaging/linux/build-deb.sh` |
-| `.dmg` | macOS | `crates/am-node/packaging/macos/build-dmg.sh` |
+| `.pkg` | macOS | `crates/am-node/packaging/macos/build-pkg.sh` |
 | `.msix` | Windows, and the Windows SDK | `crates\am-node\packaging\windows\build-msix.ps1 -DevCert` |
 
 A `.deb` needs a system at least as new as the one it was built on. Without a signing
-certificate, the `.dmg` and `.msix` are only good for tests on your own computer. The
+certificate, the `.pkg` and `.msix` are only good for tests on your own computer. The
 [packaging notes](../crates/am-node/packaging/README.md) explain signing, building for
 other processors, and how releases are made.
 

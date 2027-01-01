@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- For AegisMANET.app. build-pkg.sh fills in @VERSION@. The two usage descriptions are
+     also in Info.plist, for the program outside the app. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>org.aegismanet.node</string>
+	<key>CFBundleName</key>
+	<string>AegisMANET</string>
+	<key>CFBundleExecutable</key>
+	<string>am-node</string>
+	<key>CFBundleIconFile</key>
+	<string>AegisMANET</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<!-- It only opens the browser, so it needs no place in the Dock. -->
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>AegisMANET uses Bluetooth so that phones nearby can hand messages to this node.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>AegisMANET measures how loud your radio comes in on its sound input. It does not record or send the sound.</string>
+</dict>
+</plist>

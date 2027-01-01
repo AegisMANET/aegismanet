@@ -217,7 +217,8 @@ pub fn default_state_dir() -> PathBuf {
 #[must_use]
 pub fn service_state_dir() -> PathBuf {
     if cfg!(target_os = "macos") {
-        PathBuf::from("/Library/Application Support/AegisMANET")
+        // Beside it is a folder that the Bluetooth helper of each user can enter.
+        PathBuf::from("/Library/Application Support/AegisMANET/node")
     } else if cfg!(windows) {
         std::env::var_os("ProgramData")
             .map_or_else(|| PathBuf::from("C:\\ProgramData"), PathBuf::from)

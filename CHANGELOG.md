@@ -34,6 +34,9 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
   only one user of the computer had one. Its data is then in `/var/lib/aegismanet`. An
   absolute path to a file in your home folder, such as a Direwolf configuration, may no
   longer be readable for it.
+- **Updating on a Mac:** the node that the old installer set up moves into the service. The
+  installed node can't start Direwolf or show a radio's receive volume any more: start
+  Direwolf yourself.
 - **Updating on Windows:** the service starts with a new node. To keep your old one, see the
   [packaging notes](crates/am-node/packaging/README.md#installer-packages).
 - **Subjects that start with a message kind** now set it. Mail from a mail client with the
@@ -41,13 +44,14 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
 
 ### Installing
 
-- **The node starts with the computer on Windows and Linux,** before anyone logs in, as a
-  system service with an account of its own. On Windows this needs version 2004 or later.
+- **The node starts with the computer on all systems,** before anyone logs in, as a system
+  service with an account of its own. On Windows this needs version 2004 or later. On a
+  Mac, Bluetooth starts when someone logs in.
 - **Setting up a node takes one page.** Open AegisMANET from the menu, and fill in your
   name, a password and the node's name. There is no token to copy. The page then shows what
   to type into a mail program, and **My identity** shows it again later.
-- The packages for Windows and Linux now also install `am-pass`, which prints boarding
-  passes.
+- **The Mac installer is an ordinary package** (`.pkg`) instead of a script in a disk image.
+- The packages now also install `am-pass`, which prints boarding passes.
 
 ### Mail
 

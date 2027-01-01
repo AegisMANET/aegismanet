@@ -1,0 +1,6 @@
+#!/bin/bash
+# Stops the node and its Bluetooth helper before an update replaces them.
+launchctl bootout system/org.aegismanet.node 2>/dev/null
+console="$(stat -f %u /dev/console)"
+launchctl bootout "gui/$console/org.aegismanet.bluetooth" 2>/dev/null
+exit 0
