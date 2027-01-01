@@ -33,6 +33,7 @@
 //! dht = true                                   # Mainline DHT: find gateways by key
 //! # dht_announce = false                       # default: only if others can reach it
 //! seed_domains = ["_gateways.aegismanet.org"]  # signed seed lists, when alone
+//! # seed_signers = ["<64 hex>"]                # default: the project's seed-list key
 //! ```
 //!
 //! **Adding a peer by hand.** Three forms, all always available: a ticket
@@ -263,9 +264,39 @@ pub struct BackboneConfig {
     /// Seed lists in text form (`aegisseeds1:...`), for lists passed on by hand.
     #[serde(default)]
     pub seed_lists: Vec<String>,
+    /// Keys (64 hex digits) trusted to sign seed lists, besides `[trust]` roots with
+    /// `backbone.seeds`. They are trusted for seed lists only, never for credentials.
+    /// Default: the project's seed-list key, so that a new node can use the list at
+    /// `_gateways.aegismanet.org`. Empty: only `[trust]` roots.
+    #[serde(default = "default_seed_signers")]
+    pub seed_signers: Vec<String>,
     /// Seed gateways.
     #[serde(default)]
     pub peers: Vec<PeerConfig>,
+}
+
+fn default_seed_signers() -> Vec<String> {
+    crate::discovery::PROJECT_SEED_SIGNERS
+        .iter()
+        .map(|k| (*k).to_owned())
+        .collect()
+}
+
+/// The trust that seed lists are checked against: the node's `[trust]` roots, plus
+/// `seed_signers`, each allowed to sign seed lists and nothing else. Keys that are not
+/// 64 hex digits are skipped with a warning.
+fn seed_trust(trust: &am_trust::TrustConfig, signers: &[String]) -> am_trust::TrustConfig {
+    let mut t = trust.clone();
+    for s in signers {
+        match am_host::util::unhex::<32>(s.trim()) {
+            Some(key) => t.roots.push(am_trust::Root {
+                key,
+                roles: am_trust::RoleSet::of(&[am_trust::Role::BackboneSeeds]),
+            }),
+            None => tracing::warn!(key = %s, "seed_signers: not a 64-hex-digit key; skipped"),
+        }
+    }
+    t
 }
 
 fn default_seed_domains() -> Vec<String> {
@@ -1017,7 +1048,7 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         seed_reader: crate::discovery::SeedReader::new(
             cfg.seed_domains.clone(),
             cfg.seed_lists.clone(),
-            ctx.trust.clone(),
+            seed_trust(&ctx.trust, &cfg.seed_signers),
             cfg.loopback_only,
         ),
         #[cfg(feature = "dht")]
@@ -2810,6 +2841,25 @@ async fn report(st: &mut State, ctx: &DriverContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seed_signers_may_sign_seed_lists_and_nothing_else() {
+        let root = am_trust::Root {
+            key: [1; 32],
+            roles: am_trust::RoleSet::of(&[am_trust::Role::GatewayOperate]),
+        };
+        let trust = am_trust::TrustConfig {
+            roots: vec![root.clone()],
+        };
+        let t = seed_trust(&trust, &[hex(&[2; 32]), "not a key".to_owned()]);
+        assert_eq!(t.roots.len(), 2);
+        assert_eq!(t.roots[0], root);
+        assert_eq!(t.roots[1].key, [2; 32]);
+        assert!(t.roots[1].roles.has(am_trust::Role::BackboneSeeds));
+        assert!(!t.roots[1].roles.has(am_trust::Role::GatewayOperate));
+        // The node's own trust is left as it was.
+        assert_eq!(trust.roots.len(), 1);
+    }
 
     #[test]
     fn a_refusal_names_the_clock_difference() {
