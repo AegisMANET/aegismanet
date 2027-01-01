@@ -33,7 +33,8 @@ pub use book::{AddressBook, BookEntry};
 pub use catalog::{Catalog, Entry, Policy, Refused, DEFAULT_MAX_SKEW};
 pub use endpoint::{endpoints, BadEndpoint, Endpoint, Reach};
 pub use record::{
-    Egress, Record, RecordBody, RecordError, MAX_ENDPOINTS, MAX_ENDPOINT_LEN, MAX_REGIONS,
+    Egress, Record, RecordBody, RecordError, MAX_ENDPOINTS, MAX_ENDPOINT_LEN, MAX_RECORD_LEN,
+    MAX_REGIONS,
 };
 pub use seeds::{Seed, SeedList, SeedListBody, SeedsError};
 pub use ticket::{Ticket, TicketBody, TicketError};
@@ -45,6 +46,15 @@ pub type Minutes = u32;
 pub const DEFAULT_TTL: Minutes = 30;
 /// Default interval between a gateway's records (minutes).
 pub const DEFAULT_REFRESH: Minutes = 10;
+
+/// Most bytes of fields that a later version adds to a signed ticket or seed list.
+pub const LATER_MAX: usize = 256;
+
+/// The signed bytes of an encoded record, and the signature after them.
+pub(crate) fn split_sig(b: &[u8]) -> Option<(&[u8], Signature)> {
+    b.split_last_chunk::<64>()
+        .map(|(signed, sig)| (signed, *sig))
+}
 
 #[cfg(test)]
 mod tests;

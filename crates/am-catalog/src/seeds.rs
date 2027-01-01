@@ -23,16 +23,23 @@ use am_trust::{Role, TrustConfig};
 use ed25519_dalek::{Signature as DalekSig, Verifier as _, VerifyingKey};
 
 use crate::record::MAX_ENDPOINT_LEN;
-use crate::{Minutes, PublicKey, Signature};
+use crate::{split_sig, Minutes, PublicKey, Signature, LATER_MAX};
 
 /// Most gateways one list names. Several lists (for example several TXT records)
 /// may be published side by side.
 pub const MAX_SEEDS: usize = 8;
 /// Most endpoints per listed gateway.
 pub const MAX_SEED_ENDPOINTS: usize = 2;
-/// Longest encoded list (bytes).
-pub const MAX_SEEDS_LEN: usize =
-    1 + 32 + 4 + 4 + 1 + MAX_SEEDS * (32 + 1 + MAX_SEED_ENDPOINTS * (1 + MAX_ENDPOINT_LEN)) + 64;
+/// Longest encoded list (bytes), with room for fields that a later version adds before
+/// the signature, which are kept and passed on.
+pub const MAX_SEEDS_LEN: usize = 1
+    + 32
+    + 4
+    + 4
+    + 1
+    + MAX_SEEDS * (32 + 1 + MAX_SEED_ENDPOINTS * (1 + MAX_ENDPOINT_LEN))
+    + 64
+    + LATER_MAX;
 
 const VERSION: u8 = 1;
 const LABEL: &[u8] = b"aegis-seed-list-v1";
@@ -78,6 +85,8 @@ pub struct SeedListBody {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeedList {
     body: SeedListBody,
+    /// The fields as signed, with any of a later version.
+    signed: Vec<u8>,
     sig: Signature,
 }
 
@@ -144,7 +153,13 @@ impl SeedListBody {
     /// signer's signature.
     pub fn with_signature(self, sig: Signature) -> Result<SeedList, SeedsError> {
         self.check()?;
-        let l = SeedList { body: self, sig };
+        let mut signed = Vec::with_capacity(256);
+        self.write(&mut signed);
+        let l = SeedList {
+            body: self,
+            signed,
+            sig,
+        };
         l.verify()?;
         Ok(l)
     }
@@ -161,7 +176,7 @@ impl SeedListBody {
 
 impl SeedList {
     fn verify(&self) -> Result<(), SeedsError> {
-        let msg = self.body.signed_bytes()?;
+        let msg = [LABEL, &self.signed].concat();
         let ok = VerifyingKey::from_bytes(&self.body.signer)
             .is_ok_and(|k| k.verify(&msg, &DalekSig::from_bytes(&self.sig)).is_ok());
         if ok {
@@ -196,10 +211,7 @@ impl SeedList {
     /// Encoded.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(256);
-        self.body.write(&mut v);
-        v.extend_from_slice(&self.sig);
-        v
+        [&self.signed[..], &self.sig].concat()
     }
 
     /// Decode and check the signature, but not who signed it.
@@ -210,7 +222,8 @@ impl SeedList {
         if b.len() > MAX_SEEDS_LEN {
             return Err(SeedsError::Malformed);
         }
-        let mut r = b;
+        let (signed, sig) = split_sig(b).ok_or(SeedsError::Malformed)?;
+        let mut r = signed;
         let mut take = |n: usize| -> Result<&[u8], SeedsError> {
             if r.len() < n {
                 return Err(SeedsError::Malformed);
@@ -248,18 +261,20 @@ impl SeedList {
             }
             seeds.push(Seed { key, endpoints });
         }
-        let mut sig = [0u8; 64];
-        sig.copy_from_slice(take(64)?);
-        if !r.is_empty() {
-            return Err(SeedsError::Malformed);
-        }
-        SeedListBody {
+        let body = SeedListBody {
             signer,
             issued,
             expires,
             seeds,
-        }
-        .with_signature(sig)
+        };
+        body.check()?;
+        let l = Self {
+            body,
+            signed: signed.to_vec(),
+            sig,
+        };
+        l.verify()?;
+        Ok(l)
     }
 
     /// Decode and check that a root accepted for `backbone.seeds` signed it.

@@ -159,6 +159,16 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
 - Security: `zbus` is updated for RUSTSEC-2026-0740 and RUSTSEC-2026-0752. They concern
   Bluetooth on Linux.
 
+### Ready for later versions
+
+- **A node carries messages that only a later version can read.** It passes on a message
+  with a kind, destination or field that it doesn't know, unchanged. Before, it refused the
+  message, so one older node could stand between two newer ones. A message that is for this
+  node, but that it can't deliver, is refused, and the log says that a newer version is
+  needed.
+- The same goes for what gateways publish about themselves, for radio frames and for the
+  link to phones: what a later version adds no longer makes the rest unreadable.
+
 ### Good to know
 
 - Messages are signed but not encrypted. Every node that carries or holds one can read it.

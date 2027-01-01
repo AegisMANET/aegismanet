@@ -15,9 +15,9 @@
 //! | 7 | `Ack` | cursor |
 //! | 8 | `Bye` | reason |
 //!
-//! A frame must hold exactly one array of exactly the expected length. Unknown flag
-//! bits are ignored, so later versions can add them. An unknown message type is an
-//! error. Encoding uses `minicbor` (Blue Oak Model License 1.0.0).
+//! A frame must hold exactly one array. Later versions add flag bits, and fields at the
+//! end of an array: a reader ignores those it does not know. A message of an unknown type
+//! is [`DecodeError::UnknownType`], which a session passes over. Encoding uses `minicbor` (Blue Oak Model License 1.0.0).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -307,7 +307,7 @@ fn err(e: &minicbor::decode::Error) -> DecodeError {
     }
 }
 
-/// Fields after the type, per message type.
+/// Fields after the type, per message type. A later version may add more.
 const fn fields(t: u8) -> Option<u64> {
     match t {
         1 => Some(5),
@@ -324,10 +324,11 @@ fn take(d: &mut minicbor::Decoder<'_>) -> Result<Message, minicbor::decode::Erro
         .array()?
         .ok_or_else(|| Error::message("indefinite array"))?;
     let t = d.u8()?;
-    if fields(t).is_some_and(|f| f + 1 != n) {
-        return Err(Error::message("wrong field count"));
+    let known = fields(t).map_or(0, |f| f + 1);
+    if n < known {
+        return Err(Error::message("too few fields"));
     }
-    Ok(match t {
+    let m = match t {
         1 => {
             let version = d.u8()?;
             let flags = d.u8()?;
@@ -376,7 +377,12 @@ fn take(d: &mut minicbor::Decoder<'_>) -> Result<Message, minicbor::decode::Erro
         7 => Message::Ack { cursor: d.u64()? },
         8 => Message::Bye(Bye::from_u8(d.u8()?)),
         _ => unreachable!("checked by fields()"),
-    })
+    };
+    // Every item takes a byte or more, so a large `n` ends with the frame.
+    for _ in known..n {
+        d.skip()?;
+    }
+    Ok(m)
 }
 
 impl Message {
@@ -501,6 +507,18 @@ mod tests {
     }
 
     #[test]
+    fn fields_of_a_later_version_are_skipped() {
+        for m in all() {
+            let mut b = m.encode();
+            b[0] += 2;
+            b.extend_from_slice(&[0x07, 0x82, 0x01, 0x61, b'x']);
+            assert_eq!(Message::decode(&b), Ok(m));
+            b.pop();
+            assert_eq!(Message::decode(&b), Err(DecodeError::Truncated));
+        }
+    }
+
+    #[test]
     fn rejects_bad_frames() {
         assert_eq!(Message::decode(&[]), Err(DecodeError::Empty));
         assert_eq!(
@@ -514,9 +532,9 @@ mod tests {
             "trailing bytes"
         );
         assert_eq!(
-            Message::decode(&[0x83, 0x07, 0x01, 0x00]),
+            Message::decode(&[0x82, 0x02, 0x01]),
             Err(DecodeError::Invalid),
-            "wrong field count"
+            "too few fields"
         );
         assert_eq!(
             Message::decode(&[0x84, 0x03, 0x01, 0x02, 0x40]),

@@ -97,7 +97,8 @@ pub fn verify_chain(
         .find(|r| r.key == top.issuer)
         .ok_or(TrustError::UnknownRoot)?;
     let issuable = RoleSet(root.roles.0 | RoleSet::of(&[Role::CredentialIssue]).0);
-    if !top.roles.within(issuable) {
+    // Roles of a later version grant nothing here, and do not spoil the others.
+    if !top.roles.known().within(issuable) {
         return Err(TrustError::RoleNotAllowed);
     }
 
@@ -133,7 +134,7 @@ pub fn verify_chain(
             if parent.depth == 0 || c.depth >= parent.depth {
                 return Err(TrustError::DepthExceeded);
             }
-            if !c.roles.within(parent.roles) {
+            if !c.roles.known().within(parent.roles) {
                 return Err(TrustError::RoleNotAllowed);
             }
             if c.not_before < parent.not_before || c.not_after > parent.not_after {
@@ -176,7 +177,7 @@ pub fn verify_chain(
     }
     Ok(Verified {
         subject: leaf.subject,
-        roles: leaf.roles,
+        roles: leaf.roles.known(),
         org: leaf.org,
         not_after,
         credential: leaf.reference(),

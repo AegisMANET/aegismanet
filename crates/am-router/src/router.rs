@@ -1089,6 +1089,8 @@ struct Counters {
     /// Bundles a peer refused (rejected, expired, invalid), not offered to it again
     /// during that contact.
     bundles_refused_by_peer: u64,
+    /// Messages for this node that only a later version can deliver.
+    newer_refused: u64,
     /// Hellos, acks and slot moves dropped because they were not sealed, or their
     /// seal did not check (issue 67).
     unsealed_dropped: u64,
@@ -1484,16 +1486,17 @@ fn core_dst(d: WireDst) -> dtn_core::Destination {
     }
 }
 
-/// The engine metadata a received (or reloaded) bundle stands for. `None` if a field is
-/// out of range or the payload's class disagrees with the signed one.
+/// The engine metadata a received (or reloaded) bundle stands for. `None` if the payload's
+/// class disagrees with the signed one. A class or tier from a later version counts as an
+/// ordinary civilian message here, and a protection as the one that fewest links may carry;
+/// the bundle itself goes on as it came (see [`pass_on`]).
 fn meta_of(w: &WireBundle, p: &Payload) -> Option<BundleMeta> {
-    let host_class = class_from_code(w.class)?;
-    if p.message.class != host_class {
+    if class_from_code(w.class).is_some_and(|c| c != p.message.class) {
         return None;
     }
-    let class = core_class(host_class);
-    let orig = tier_from(w.orig_tier)?;
-    let cur = tier_from(w.tier)?;
+    let class = core_class(p.message.class);
+    let orig = tier_from(w.orig_tier).unwrap_or(Priority::Civilian);
+    let cur = tier_from(w.tier).unwrap_or(Priority::Civilian);
     // A relay may lower the tier, never raise it; lower discriminant is more urgent.
     let tier = class.clamp_tier(orig.max(cur));
     Some(BundleMeta {
@@ -1504,7 +1507,7 @@ fn meta_of(w: &WireBundle, p: &Payload) -> Option<BundleMeta> {
         dst: core_dst(w.dst),
         class,
         tier,
-        protection: protection_from(w.protection)?,
+        protection: protection_from(w.protection).unwrap_or(Protection::EndToEnd),
         created: ts(w.created_ms),
         lifetime_ms: w.lifetime_ms,
         size: u32::try_from(p.message.body.len() + p.sent_on.len()).unwrap_or(u32::MAX),
@@ -1516,6 +1519,17 @@ fn meta_of(w: &WireBundle, p: &Payload) -> Option<BundleMeta> {
         backboned: w.backboned,
         label: am_host::message::effective_label(p.label, &p.message),
     })
+}
+
+/// Write what relays change into `w`, from the engine's copy of it. The tier stays as it
+/// came where this version cannot read it, or the class that bounds it.
+fn pass_on(w: &mut WireBundle, m: &BundleMeta) {
+    if class_from_code(w.class).is_some() && tier_from(w.tier).is_some() {
+        w.tier = m.tier as u8;
+    }
+    w.copies = m.copies;
+    w.hops = m.hops;
+    w.backboned = m.backboned;
 }
 
 fn record(p: &Payload, src: NodeId, flow: Flow, now: u64) -> MessageRecord {
@@ -4391,6 +4405,13 @@ impl Router {
                     self.learn_region(meta.id.src, r, meta.created.0);
                 }
                 self.learn_origin(meta.id.src, w.public);
+                if p.newer.destination && meta.dst.is(self.me) {
+                    // For someone here, in a way only a later version can tell. Showing
+                    // it to the wrong person would be worse, and a receipt false.
+                    self.stats.newer_refused += 1;
+                    tracing::warn!(from = %hex(meta.id.src), id = %short(&meta.id), "a message that needs a newer version of AegisMANET was refused");
+                    return AckStatus::Rejected;
+                }
                 let r = self.engine.receive(peer, meta, ts(now));
                 if r == Received::Delivered && meta.dst.is(self.me) {
                     self.make_receipt(meta.id, &w.public, p.receipt);
@@ -4399,10 +4420,7 @@ impl Router {
                 let keep = |s: &mut Self, p: Payload| {
                     if let Some(m) = held_now {
                         let mut w = w.clone();
-                        w.tier = m.tier as u8;
-                        w.copies = m.copies;
-                        w.hops = m.hops;
-                        w.backboned = m.backboned;
+                        pass_on(&mut w, &m);
                         s.hold(m.id, w, p, now);
                     }
                 };
@@ -4410,7 +4428,11 @@ impl Router {
                     Received::Delivered => {
                         self.stats.delivered_here += 1;
                         tracing::info!(from = %hex(meta.id.src), id = %short(&meta.id), "bundle delivered here");
-                        if p.sent_on.is_empty() {
+                        if p.newer.destination {
+                            // To a channel this node is on, in a way it cannot read: it
+                            // only carries it.
+                            self.stats.newer_refused += 1;
+                        } else if p.sent_on.is_empty() {
                             self.keep_person_mail(&w, &p);
                             out.push(Action::Deliver(Box::new(record(
                                 &p,
@@ -5033,6 +5055,7 @@ impl Router {
                 .from_person
                 .as_deref()
                 .and_then(|a| Handle::parse_address(a).ok()),
+            newer: crate::payload::Newer::default(),
         };
         let mut w = WireBundle {
             public: self.public,
@@ -6480,10 +6503,7 @@ impl Router {
             return None;
         };
         let mut w = h.wire.clone();
-        w.tier = offer.meta.tier as u8;
-        w.copies = offer.meta.copies;
-        w.hops = offer.meta.hops;
-        w.backboned = offer.meta.backboned;
+        pass_on(&mut w, &offer.meta);
         // The record's id is blank so the host leaves lifecycle to the router.
         let mut admit = record(&h.payload, id.src, Flow::Outbound, now);
         admit.id = MessageId([0; 16]);
@@ -6872,7 +6892,7 @@ impl Forwarder for Router {
                     (None, Some(c)) => h.map_or_else(
                         || format!("channel {}", self.channel_name(c)),
                         |h| match &h.payload.message.destination {
-                            Destination::Channel { name } => format!("channel {name}"),
+                            Destination::Channel { name } if !name.is_empty() => format!("channel {name}"),
                             Destination::Role { role, .. } => format!("role {role}"),
                             Destination::Neighbourhood { hops } => format!("neighbourhood, {hops} hops"),
                             _ => format!("channel {}", self.channel_name(c)),
@@ -7318,6 +7338,7 @@ mod tests {
             receipt: None,
             sent_on: Vec::new(),
             writer: None,
+            newer: crate::payload::Newer::default(),
         };
         let mut w = WireBundle {
             public: author.public(),
@@ -7363,6 +7384,76 @@ mod tests {
         r.tick(until + 1, &mut Vec::new());
         assert!(r.person_mail.is_empty());
         assert!(router().person_mail.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A relay carries a message whose class, tier, protection, content type, kind of
+    /// destination and further fields it does not know, over a restart too, as it came.
+    #[test]
+    fn a_message_of_a_later_version_is_carried_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "am-later-{}",
+            util::hex(&util::random_bytes::<8>())
+        ));
+        let author = NodeKey::from_seed(&[1; 32]);
+        let me = NodeKey::from_seed(&[2; 32]);
+        let now = util::now_ms() / 1000 * 1000;
+        let of = |dst: [u8; 16], seq| {
+            let mut e = minicbor::Encoder::new(Vec::new());
+            e.map(5).unwrap();
+            e.u8(0).unwrap().bytes(&[7; 16]).unwrap();
+            e.u8(1).unwrap().str("hello").unwrap();
+            e.u8(3).unwrap().u8(200).unwrap();
+            e.u8(4).unwrap().array(2).unwrap().u8(77).unwrap();
+            e.str("x").unwrap();
+            e.u8(99).unwrap().bool(true).unwrap();
+            let mut w = WireBundle {
+                public: author.public(),
+                seq,
+                dst: WireDst::Node(dst),
+                class: 200,
+                orig_tier: 3,
+                protection: 3,
+                created_ms: now,
+                lifetime_ms: 3_600_000,
+                hop_limit: 8,
+                payload: e.into_writer(),
+                region: None,
+                from_region: None,
+                sig: [0; 64],
+                tier: 3,
+                copies: 4,
+                hops: 0,
+                backboned: false,
+                form: Form::V3,
+            };
+            w.sign(&author);
+            w
+        };
+        let router = || {
+            let key = NodeKey::from_seed(&[2; 32]);
+            Router::new(key, RouterConfig::default(), Some(dir.clone())).unwrap()
+        };
+        let take = |r: &mut Router, w: WireBundle| {
+            let mut out = Vec::new();
+            let link: LinkId = "t".into();
+            let peer = NodeId(author.node_id());
+            let s = r.take_bundle(peer, CarrierClass::Internet, &link, w, now, &mut out);
+            (s, out.len())
+        };
+        let mut r = router();
+        let sent = of([9; 16], 1);
+        assert_eq!(take(&mut r, sent.clone()), (AckStatus::Accepted, 0));
+        for r in [r, router()] {
+            let w = &r.held.values().next().expect("held").wire;
+            assert!(w.verify());
+            assert_eq!((w.class, w.orig_tier, w.tier), (200, 3, 3));
+            assert_eq!((w.protection, &w.payload), (3, &sent.payload));
+        }
+        // For a person on this node, who it is for only a later version can tell.
+        let mut r = router();
+        let (status, _) = take(&mut r, of(me.node_id(), 2));
+        assert_eq!((status, r.stats.newer_refused), (AckStatus::Rejected, 1));
         let _ = std::fs::remove_dir_all(dir);
     }
 

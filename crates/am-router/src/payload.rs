@@ -42,6 +42,12 @@
 //! relays the bundle with its signature intact, carrying it as it always did. A label code
 //! that a reader does not know counts as no label.
 //!
+//! **From a later version.** A class, content type code, priority or kind of destination
+//! that this version does not know does not spoil the message ([`Payload::newer`]): it is
+//! carried on as it is, and shown with what can be read. So a later version can add any of
+//! these, as long as keys 0 and 1 stay what they are. Only bytes that are no such map are
+//! refused.
+//!
 //! A legacy bundle ([`Form::Legacy`]) carries the same message as JSON.
 
 use am_crypto::RECEIPT_CHECK_LEN;
@@ -75,6 +81,19 @@ pub(crate) struct Payload {
     /// Handle of the person who wrote it.
     #[serde(skip)]
     pub writer: Option<Handle>,
+    /// What a later version put in it that this one does not know.
+    #[serde(skip)]
+    pub newer: Newer,
+}
+
+/// The parts of a payload that only a later version can read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Newer {
+    /// The class: the message stands as a chat here.
+    pub class: bool,
+    /// The kind of destination: the message is for the bundle's own destination, and
+    /// whom it is for there is not known.
+    pub destination: bool,
 }
 
 const DEFAULT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
@@ -242,9 +261,8 @@ fn encode_cbor(p: &Payload, w: &WireBundle) -> Result<Vec<u8>, EncError> {
 }
 
 fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Error> {
-    let Some(class) = HostClass::ALL.get(usize::from(w.class)).copied() else {
-        return Ok(None);
-    };
+    let known_class = HostClass::ALL.get(usize::from(w.class)).copied();
+    let class = known_class.unwrap_or(HostClass::Chat);
     let mut d = minicbor::Decoder::new(&w.payload);
     let Some(n) = d.map()? else {
         return Ok(None);
@@ -271,10 +289,11 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
                 content_type = Some(if d.datatype()? == Type::String {
                     d.str()?.to_string()
                 } else {
-                    match CONTENT_TYPES.get(usize::from(d.u8()?)) {
-                        Some(c) => (*c).to_string(),
-                        None => return Ok(None),
-                    }
+                    let code = d.u8()?;
+                    CONTENT_TYPES.get(usize::from(code)).map_or_else(
+                        || format!("application/vnd.aegis.type-{code}"),
+                        |c| (*c).into(),
+                    )
                 });
             }
             P_DEST => destination = Some(destination_of(&mut d)?),
@@ -283,10 +302,7 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
                     d.null()?;
                     None
                 } else {
-                    match priority_of(d.u8()?) {
-                        Some(p) => Some(p),
-                        None => return Ok(None),
-                    }
+                    priority_of(d.u8()?).or(priority)
                 };
             }
             P_LIFETIME => {
@@ -320,16 +336,19 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
     if d.position() != w.payload.len() {
         return Ok(None);
     }
-    let destination = match (destination, w.dst) {
-        (Some(Some(Destination::Person { tag, .. })), WireDst::Node(n)) => Destination::Person {
+    let unknown_destination = matches!(destination, Some(None));
+    let destination = match (destination.flatten(), w.dst) {
+        (Some(Destination::Person { tag, .. }), WireDst::Node(n)) => Destination::Person {
             address: String::new(),
             node: node_hex(&n),
             tag,
         },
-        (Some(Some(Destination::Person { .. })), _) => return Ok(None),
-        (Some(Some(dst)), _) => dst,
-        (Some(None), _) => return Ok(None),
+        (Some(Destination::Person { .. }), _) => return Ok(None),
+        (Some(dst), _) => dst,
         (None, WireDst::Node(n)) => Destination::Node { id: node_hex(&n) },
+        (None, WireDst::Channel(_)) if unknown_destination => Destination::Channel {
+            name: String::new(),
+        },
         (None, WireDst::Channel(_)) => return Ok(None),
     };
     let (Some(mid), Some(body)) = (mid, body) else {
@@ -353,6 +372,10 @@ fn decode_cbor(w: &WireBundle) -> Result<Option<Payload>, minicbor::decode::Erro
         receipt,
         sent_on,
         writer,
+        newer: Newer {
+            class: known_class.is_none(),
+            destination: unknown_destination,
+        },
     }))
 }
 
@@ -465,6 +488,7 @@ mod tests {
             receipt: None,
             sent_on: Vec::new(),
             writer: None,
+            newer: Newer::default(),
         }
     }
 
@@ -615,22 +639,43 @@ mod tests {
             decode(&bundle(WireDst::Channel(5), e.into_writer(), 7)),
             None
         );
-        // Trailing bytes, a class that does not exist, and plain junk.
+        // Trailing bytes and plain junk.
         let mut w = bundle(WireDst::Node(n), Vec::new(), 7);
         w.payload = encode(&chat(Destination::Node { id: node_hex(&n) }), &w);
         let mut t = w.clone();
         t.payload.push(0);
         assert_eq!(decode(&t), None);
-        t = w.clone();
-        t.class = 200;
-        assert_eq!(decode(&t), None);
-        // An unknown content type code is refused.
-        let mut e = minicbor::Encoder::new(Vec::new());
-        e.map(3).unwrap();
-        e.u8(P_MID).unwrap().bytes(&[1; 16]).unwrap();
-        e.u8(P_BODY).unwrap().str("hi").unwrap();
-        e.u8(P_CONTENT_TYPE).unwrap().u8(200).unwrap();
-        assert_eq!(decode(&bundle(WireDst::Node(n), e.into_writer(), 7)), None);
         assert_eq!(decode(&bundle(WireDst::Node(n), vec![0xff, 1, 2], 7)), None);
+    }
+
+    /// A class, content type code, priority and destination of a later version.
+    #[test]
+    fn what_a_later_version_adds_does_not_spoil_the_message() {
+        let n = [0xab; 16];
+        let of = |dst, class, key: u8, put: &dyn Fn(&mut minicbor::Encoder<Vec<u8>>)| {
+            let mut e = minicbor::Encoder::new(Vec::new());
+            e.map(3).unwrap();
+            e.u8(P_MID).unwrap().bytes(&[1; 16]).unwrap();
+            e.u8(P_BODY).unwrap().str("hi").unwrap();
+            e.u8(key).unwrap();
+            put(&mut e);
+            decode(&bundle(dst, e.into_writer(), class)).unwrap()
+        };
+        let node = WireDst::Node(n);
+        let p = of(node, 200, 99, &|e| drop(e.u8(1)));
+        assert_eq!(p.message.class, HostClass::Chat);
+        assert!(p.newer.class && !p.newer.destination);
+        let p = of(node, 7, P_CONTENT_TYPE, &|e| drop(e.u8(200)));
+        assert_eq!(p.message.content_type, "application/vnd.aegis.type-200");
+        let p = of(node, 7, P_PRIORITY, &|e| drop(e.u8(9)));
+        assert_eq!(p.message.priority, Some(Priority::Civilian));
+        for dst in [node, WireDst::Channel(5)] {
+            let p = of(dst, 7, P_DEST, &|e| {
+                e.array(3).unwrap().u8(77).unwrap();
+                e.str("x").unwrap().bool(true).unwrap();
+            });
+            assert!(p.newer.destination && !p.newer.class);
+            assert_eq!(p.message.body, "hi");
+        }
     }
 }

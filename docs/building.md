@@ -73,6 +73,11 @@ cargo build --target thumbv8m.main-none-eabihf -p dtn-core -p am-wire -p am-cryp
 `cargo deny` checks the licenses of dependencies. Install it once with
 `cargo install cargo-deny --locked`.
 
+To run an older and a newer `am-node` together, over simulated radio, a local network and
+the backbone: `tools/two-versions.py OLD_AM_NODE NEW_AM_NODE`. It takes about three minutes,
+on Linux. CI does this with the latest release, because nodes of different versions have to
+understand each other.
+
 To test one crate, name it: `cargo test -p am-router`. See
 [Architecture](architecture.md#crates) for what each crate does.
 

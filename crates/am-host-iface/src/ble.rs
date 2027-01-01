@@ -265,6 +265,8 @@ impl LeafLinks {
         };
         let events = match am_leaf::Message::decode(&frame) {
             Ok(m) => leaf.session.on_message(m),
+            // From a later version: nothing we can do with it, and no reason to hang up.
+            Err(am_leaf::DecodeError::UnknownType(_)) => Vec::new(),
             Err(_) => leaf.session.bye(am_leaf::Bye::Protocol),
         };
         let mut closed = false;

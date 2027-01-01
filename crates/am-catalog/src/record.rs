@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use am_geo::Cell;
 use am_trust::{Credential, PublicKey, Signature};
 
-use crate::{Minutes, Reach};
+use crate::{split_sig, Minutes, Reach};
 
 /// Most regions one record may serve: the home region and its ring of six.
 pub const MAX_REGIONS: usize = 7;
@@ -13,6 +13,9 @@ pub const MAX_REGIONS: usize = 7;
 pub const MAX_ENDPOINTS: usize = 4;
 /// Longest endpoint, in bytes (see [`crate::Endpoint`] for the forms).
 pub const MAX_ENDPOINT_LEN: usize = 80;
+/// Longest encoded record (bytes): what fits one `Gateway` frame of a radio link. Fields
+/// that a later version adds before the signature are kept and passed on.
+pub const MAX_RECORD_LEN: usize = 4096;
 
 const LABEL: &[u8] = b"aegis-gateway-v1";
 
@@ -63,7 +66,8 @@ pub struct RecordBody {
     /// How to reach it over the backbone, in the text forms of [`crate::Endpoint`].
     /// Unknown forms are kept and skipped by readers.
     pub endpoints: Vec<Vec<u8>>,
-    /// Credential chain granting `gateway.operate` to `key`, leaf first, if any.
+    /// Credential chain granting `gateway.operate` to `key`, leaf first, if any. One that
+    /// this version cannot read counts as none; the record passes it on all the same.
     pub credential: Vec<Credential>,
 }
 
@@ -71,6 +75,8 @@ pub struct RecordBody {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     body: RecordBody,
+    /// The fields as signed, with any of a later version.
+    signed: Vec<u8>,
     sig: Signature,
 }
 
@@ -130,12 +136,6 @@ impl RecordBody {
         v.extend_from_slice(&chain);
     }
 
-    fn signed_bytes(&self) -> Vec<u8> {
-        let mut v = Vec::from(LABEL);
-        self.write(&mut v);
-        v
-    }
-
     /// Sign with the gateway's node key. `sign` signs a message with the key whose
     /// public half is `self.key`.
     ///
@@ -144,10 +144,16 @@ impl RecordBody {
     /// if `sign` does not sign with `key`.
     pub fn sign(self, sign: impl FnOnce(&[u8]) -> Signature) -> Result<Record, RecordError> {
         self.check_shape()?;
-        let msg = self.signed_bytes();
+        let mut signed = Vec::new();
+        self.write(&mut signed);
+        let msg = [LABEL, &signed].concat();
         let sig = sign(&msg);
         check_sig(&self.key, &msg, &sig)?;
-        Ok(Record { body: self, sig })
+        Ok(Record {
+            body: self,
+            signed,
+            sig,
+        })
     }
 }
 
@@ -179,16 +185,13 @@ impl Record {
     /// The bytes the signature covers.
     #[must_use]
     pub fn signed_bytes(&self) -> Vec<u8> {
-        self.body.signed_bytes()
+        [LABEL, &self.signed].concat()
     }
 
     /// Wire form: the signed fields, then the signature.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::new();
-        self.body.write(&mut v);
-        v.extend_from_slice(&self.sig);
-        v
+        [&self.signed[..], &self.sig].concat()
     }
 
     /// Decode and check the signature (not expiry or credentials; see the catalog).
@@ -196,7 +199,11 @@ impl Record {
     /// # Errors
     /// [`RecordError`].
     pub fn decode(b: &[u8]) -> Result<Self, RecordError> {
-        let mut r = Rd(b);
+        if b.len() > MAX_RECORD_LEN {
+            return Err(RecordError::Malformed);
+        }
+        let (signed, sig) = split_sig(b).ok_or(RecordError::Malformed)?;
+        let mut r = Rd(signed);
         let key = r.arr()?;
         let seq = u64::from_be_bytes(r.arr()?);
         let issued = u32::from_be_bytes(r.arr()?);
@@ -223,15 +230,11 @@ impl Record {
         }
         let len = usize::from(u16::from_be_bytes(r.arr()?));
         let chain = r.take(len)?;
-        let credential = if chain.is_empty() {
-            Vec::new()
-        } else {
-            Credential::decode_chain(chain).map_err(|_| RecordError::Malformed)?
-        };
-        let sig = r.arr()?;
-        if !r.0.is_empty() {
-            return Err(RecordError::Malformed);
-        }
+        // One we cannot read may be of a later version. The gateway is there either way.
+        let credential = Credential::decode_chain(chain)
+            .ok()
+            .filter(|c| c.len() <= am_trust::MAX_CHAIN)
+            .unwrap_or_default();
         let body = RecordBody {
             key,
             seq,
@@ -245,8 +248,12 @@ impl Record {
             credential,
         };
         body.check_shape()?;
-        check_sig(&body.key, &body.signed_bytes(), &sig)?;
-        Ok(Self { body, sig })
+        check_sig(&body.key, &[LABEL, signed].concat(), &sig)?;
+        Ok(Self {
+            body,
+            signed: signed.to_vec(),
+            sig,
+        })
     }
 }
 

@@ -12,19 +12,25 @@
 //! among gateways that carry no radio and so publish no catalog record. A ticket with a
 //! region is version 2; one without stays version 1, byte for byte as before. Gateways
 //! that know only version 1 refuse version 2 tickets.
+//!
+//! Bytes between the fields that a reader knows and the signature are fields of a later
+//! version: covered by the signature, kept, and passed on with the ticket (see
+//! [`crate::LATER_MAX`]). So a later version adds fields there, and keeps the version byte.
 
 use alloc::vec::Vec;
 
 use ed25519_dalek::{Signature as DalekSig, Verifier as _, VerifyingKey};
 
 use crate::record::{MAX_ENDPOINTS, MAX_ENDPOINT_LEN};
-use crate::{Minutes, PublicKey, Signature};
+use crate::{split_sig, Minutes, PublicKey, Signature, LATER_MAX};
 use am_geo::Cell;
 
 /// Most other gateways a ticket names.
 pub const MAX_TICKET_PEERS: usize = 3;
-/// Longest encoded ticket (bytes).
-pub const MAX_TICKET_LEN: usize =
+/// Longest encoded ticket (bytes), with room for what a later version adds.
+pub const MAX_TICKET_LEN: usize = KNOWN_LEN + LATER_MAX;
+/// Longest ticket this version makes.
+const KNOWN_LEN: usize =
     1 + 32 + 4 + 1 + MAX_ENDPOINTS * (1 + MAX_ENDPOINT_LEN) + 1 + MAX_TICKET_PEERS * 32 + 8 + 64;
 
 const VERSION: u8 = 1;
@@ -62,6 +68,8 @@ pub struct TicketBody {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ticket {
     body: TicketBody,
+    /// The fields as signed, with any of a later version.
+    signed: Vec<u8>,
     sig: Signature,
 }
 
@@ -115,12 +123,6 @@ impl TicketBody {
         }
     }
 
-    fn signed_bytes(&self) -> Vec<u8> {
-        let mut v = Vec::from(LABEL);
-        self.write(&mut v);
-        v
-    }
-
     /// Sign with the gateway's key (`sign` signs with the key named in `self.key`).
     ///
     /// # Errors
@@ -128,8 +130,14 @@ impl TicketBody {
     /// used another key.
     pub fn sign(self, sign: impl FnOnce(&[u8]) -> Signature) -> Result<Ticket, TicketError> {
         self.check()?;
-        let sig = sign(&self.signed_bytes());
-        let t = Ticket { body: self, sig };
+        let mut signed = Vec::with_capacity(160);
+        self.write(&mut signed);
+        let sig = sign(&[LABEL, &signed].concat());
+        let t = Ticket {
+            body: self,
+            signed,
+            sig,
+        };
         t.verify()?;
         Ok(t)
     }
@@ -138,8 +146,11 @@ impl TicketBody {
 impl Ticket {
     fn verify(&self) -> Result<(), TicketError> {
         let ok = VerifyingKey::from_bytes(&self.body.key).is_ok_and(|k| {
-            k.verify(&self.body.signed_bytes(), &DalekSig::from_bytes(&self.sig))
-                .is_ok()
+            k.verify(
+                &[LABEL, &self.signed].concat(),
+                &DalekSig::from_bytes(&self.sig),
+            )
+            .is_ok()
         });
         if ok {
             Ok(())
@@ -157,10 +168,7 @@ impl Ticket {
     /// Encoded.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(160);
-        self.body.write(&mut v);
-        v.extend_from_slice(&self.sig);
-        v
+        [&self.signed[..], &self.sig].concat()
     }
 
     /// Decode and check the signature.
@@ -171,7 +179,8 @@ impl Ticket {
         if b.len() > MAX_TICKET_LEN {
             return Err(TicketError::Malformed);
         }
-        let mut r = b;
+        let (signed, sig) = split_sig(b).ok_or(TicketError::Malformed)?;
+        let mut r = signed;
         let mut take = |n: usize| -> Result<&[u8], TicketError> {
             if r.len() < n {
                 return Err(TicketError::Malformed);
@@ -215,11 +224,6 @@ impl Ticket {
         } else {
             None
         };
-        let mut sig = [0u8; 64];
-        sig.copy_from_slice(take(64)?);
-        if !r.is_empty() {
-            return Err(TicketError::Malformed);
-        }
         let body = TicketBody {
             key,
             issued,
@@ -228,7 +232,11 @@ impl Ticket {
             region,
         };
         body.check()?;
-        let t = Self { body, sig };
+        let t = Self {
+            body,
+            signed: signed.to_vec(),
+            sig,
+        };
         t.verify()?;
         Ok(t)
     }
@@ -313,7 +321,7 @@ mod tests {
         }
         .sign(|m| sk.sign(m).to_bytes())
         .unwrap();
-        assert_eq!(t.encode().len(), MAX_TICKET_LEN);
+        assert_eq!(t.encode().len(), KNOWN_LEN);
         assert!(Ticket::decode(&t.encode()).is_ok());
     }
 
@@ -340,5 +348,31 @@ mod tests {
         }
         .sign(|m| sk.sign(m).to_bytes());
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn fields_of_a_later_version_are_kept_and_passed_on() {
+        let (sk, t) = ticket();
+        let known = t.encode().len() - 64;
+        let later = |n: usize| {
+            let mut b = t.encode();
+            b.truncate(known);
+            b.resize(known + n, 7);
+            let sig = sk.sign(&[LABEL, &b].concat()).to_bytes();
+            b.extend_from_slice(&sig);
+            b
+        };
+        let b = later(LATER_MAX);
+        let back = Ticket::decode(&b).unwrap();
+        assert_eq!(back.body(), t.body());
+        assert_eq!(back.encode(), b);
+        // Nobody else can add or change them.
+        let mut bad = b.clone();
+        bad[known] ^= 1;
+        assert_eq!(Ticket::decode(&bad), Err(TicketError::BadSignature));
+        assert_eq!(
+            Ticket::decode(&later(MAX_TICKET_LEN)),
+            Err(TicketError::Malformed)
+        );
     }
 }

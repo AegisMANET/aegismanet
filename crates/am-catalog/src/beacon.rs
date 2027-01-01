@@ -27,13 +27,14 @@ use ed25519_dalek::{Signature as DalekSig, Verifier as _, VerifyingKey};
 
 use crate::diversity::Summary;
 use crate::record::MAX_ENDPOINT_LEN;
-use crate::{Minutes, PublicKey, Signature};
+use crate::{split_sig, Minutes, PublicKey, Signature};
 
 /// Most endpoints a beacon carries.
 pub const MAX_BEACON_ENDPOINTS: usize = 2;
-/// Longest encoded beacon (bytes).
-pub const MAX_BEACON_LEN: usize =
-    1 + 32 + 4 + Summary::LEN + 1 + MAX_BEACON_ENDPOINTS * (1 + MAX_ENDPOINT_LEN) + 64;
+/// Longest encoded beacon (bytes). Those of this version are at most 284: the rest is
+/// room for fields that a later version adds before the signature, which are kept and
+/// passed on.
+pub const MAX_BEACON_LEN: usize = 320;
 /// A beacon older than this is dropped by carriers and ignored by gateways (minutes).
 pub const MAX_BEACON_AGE: Minutes = 6 * 60;
 /// A view whose newest beacon carried was signed longer ago than this is stale (minutes).
@@ -78,6 +79,8 @@ pub struct BeaconBody {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Beacon {
     body: BeaconBody,
+    /// The fields as signed, with any of a later version.
+    signed: Vec<u8>,
     sig: Signature,
 }
 
@@ -116,12 +119,6 @@ impl BeaconBody {
         }
     }
 
-    fn signed_bytes(&self) -> Vec<u8> {
-        let mut v = Vec::from(LABEL);
-        self.write(&mut v);
-        v
-    }
-
     /// Sign with the gateway's key (`sign` signs with the key named in `self.key`).
     /// Endpoints past [`MAX_BEACON_ENDPOINTS`] are dropped.
     ///
@@ -131,8 +128,14 @@ impl BeaconBody {
     pub fn sign(mut self, sign: impl FnOnce(&[u8]) -> Signature) -> Result<Beacon, BeaconError> {
         self.endpoints.truncate(MAX_BEACON_ENDPOINTS);
         self.check()?;
-        let sig = sign(&self.signed_bytes());
-        let b = Beacon { body: self, sig };
+        let mut signed = Vec::with_capacity(160);
+        self.write(&mut signed);
+        let sig = sign(&[LABEL, &signed].concat());
+        let b = Beacon {
+            body: self,
+            signed,
+            sig,
+        };
         b.verify()?;
         Ok(b)
     }
@@ -141,8 +144,11 @@ impl BeaconBody {
 impl Beacon {
     fn verify(&self) -> Result<(), BeaconError> {
         let ok = VerifyingKey::from_bytes(&self.body.key).is_ok_and(|k| {
-            k.verify(&self.body.signed_bytes(), &DalekSig::from_bytes(&self.sig))
-                .is_ok()
+            k.verify(
+                &[LABEL, &self.signed].concat(),
+                &DalekSig::from_bytes(&self.sig),
+            )
+            .is_ok()
         });
         if ok {
             Ok(())
@@ -160,10 +166,7 @@ impl Beacon {
     /// Encoded.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(160);
-        self.body.write(&mut v);
-        v.extend_from_slice(&self.sig);
-        v
+        [&self.signed[..], &self.sig].concat()
     }
 
     /// Decode and check the signature.
@@ -178,7 +181,8 @@ impl Beacon {
             return Err(BeaconError::Version);
         }
         let Peeked { key, issued, .. } = peek(b).ok_or(BeaconError::Malformed)?;
-        let mut r = &b[37..];
+        let (signed, sig) = split_sig(b).ok_or(BeaconError::Malformed)?;
+        let mut r = signed.get(37..).ok_or(BeaconError::Malformed)?;
         let mut take = |n: usize| -> Result<&[u8], BeaconError> {
             if r.len() < n {
                 return Err(BeaconError::Malformed);
@@ -197,11 +201,6 @@ impl Beacon {
             let len = usize::from(take(1)?[0]);
             endpoints.push(take(len)?.to_vec());
         }
-        let mut sig = [0u8; 64];
-        sig.copy_from_slice(take(64)?);
-        if !r.is_empty() {
-            return Err(BeaconError::Malformed);
-        }
         let body = BeaconBody {
             key,
             issued,
@@ -209,7 +208,11 @@ impl Beacon {
             endpoints,
         };
         body.check()?;
-        let b = Self { body, sig };
+        let b = Self {
+            body,
+            signed: signed.to_vec(),
+            sig,
+        };
         b.verify()?;
         Ok(b)
     }

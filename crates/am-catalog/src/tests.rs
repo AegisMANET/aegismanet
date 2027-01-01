@@ -116,6 +116,46 @@ fn records_round_trip_and_resist_tampering() {
 }
 
 #[test]
+fn a_record_of_a_later_version_is_read_and_passed_on_unchanged() {
+    let sealed = |mut b: Vec<u8>| {
+        let msg = [&b"aegis-gateway-v1"[..], &b].concat();
+        b.extend_from_slice(&key(1).sign(&msg).to_bytes());
+        b
+    };
+    let signed = |r: &Record| {
+        let b = r.encode();
+        b[..b.len() - 64].to_vec()
+    };
+    let plain = rec(1, VLC, 7);
+    // Fields after those we know.
+    let mut b = signed(&plain);
+    b.extend_from_slice(b"later");
+    let b = sealed(b);
+    let r = Record::decode(&b).unwrap();
+    assert_eq!(r.body(), plain.body());
+    assert_eq!(r.encode(), b);
+    let mut c = Catalog::new(policy(false));
+    assert_eq!(c.insert(r, NOW), Ok(()));
+    // A credential we cannot read: the gateway is there, without one.
+    let mut b = signed(&plain);
+    let n = b.len();
+    b[n - 2..].copy_from_slice(&3u16.to_be_bytes());
+    b.extend_from_slice(b"new");
+    let b = sealed(b);
+    let r = Record::decode(&b).unwrap();
+    assert!(r.credential.is_empty());
+    assert_eq!(r.encode(), b);
+    // Nobody but the gateway adds anything, and not without end.
+    let mut bad = signed(&plain);
+    bad.push(0);
+    bad.extend_from_slice(plain.sig());
+    assert_eq!(Record::decode(&bad), Err(RecordError::BadSignature));
+    let mut long = signed(&plain);
+    long.resize(MAX_RECORD_LEN, 0);
+    assert_eq!(Record::decode(&sealed(long)), Err(RecordError::Malformed));
+}
+
+#[test]
 fn admission_rules() {
     let mut c = Catalog::new(policy(false));
     assert_eq!(c.insert(rec(1, VLC, 2), NOW), Ok(()));
