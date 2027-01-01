@@ -499,6 +499,10 @@ const SYNC_NEAR: u8 = 9;
 /// Of the nodes that [`SYNC_WHO`] asked for, those the sender holds mail for because a
 /// node near them said so: they have no ticket that would say it.
 const SYNC_HELD: u8 = 10;
+/// Sync kind: a signed seed list the sender holds (`am_catalog::SeedList`, encoded), one
+/// a frame, sent with the peer exchange. The receiver keeps it if a root it trusts for
+/// `backbone.seeds` signed it and it is as new as any it holds.
+const SYNC_SEEDS: u8 = 11;
 /// How long a [`SYNC_HELD`] answer counts; senders ask again every [`SOUGHT_EVERY`].
 const HELD_FOR: Duration = Duration::from_secs(10 * 60);
 /// A neighbour that had a ticket this recently has internet itself: nodes pass theirs on
@@ -672,7 +676,7 @@ struct State {
     told: HashMap<Key, u8>,
     /// The nodes that hold this node's mail.
     keepers: Keepers,
-    /// Nodes named by the seed lists read in this run.
+    /// Nodes named by the newest seed lists this node holds.
     listed: BTreeSet<Key>,
     keepers_path: std::path::PathBuf,
     held_path: std::path::PathBuf,
@@ -1156,6 +1160,9 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         held_by: HashMap::new(),
     };
     st.load_held(now_min());
+    st.seed_reader
+        .keep_at(ctx.state_dir.join(crate::discovery::SEEDS_FILE), now_min());
+    st.listed = st.seed_reader.listed();
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     loop {
         tokio::select! {
@@ -1395,6 +1402,12 @@ async fn sync_in(st: &mut State, ctx: &DriverContext, from: Key, b: &[u8]) {
                 }
             }
         }
+        SYNC_SEEDS => {
+            if st.seed_reader.offer(body, now_min()) {
+                tracing::info!(from = %short(&from), "newer seed list from a peer");
+                st.listed = st.seed_reader.listed();
+            }
+        }
         SYNC_HOLDS => {
             if let Some(how) = body.first() {
                 st.holders.insert(from, *how);
@@ -1601,6 +1614,12 @@ async fn sync_with(st: &mut State, ctx: &DriverContext, key: Key) {
     {
         let f = st.exchange_for(&key);
         let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
+        let lists: Vec<Vec<u8>> = st.seed_reader.held().collect();
+        for l in lists {
+            let mut f = vec![SYNC_SEEDS];
+            f.extend_from_slice(&l);
+            let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
+        }
         st.exchanged_at.insert(key, tokio::time::Instant::now());
     }
     st.synced_at.insert(key, tokio::time::Instant::now());
@@ -1943,9 +1962,9 @@ fn discover(st: &mut State, now: Minutes) {
     let mut found: Vec<(Key, Vec<Vec<u8>>, Vec<Key>)> = Vec::new();
     #[allow(unused_mut)]
     let mut dialed: Vec<Key> = Vec::new();
-    if let Some(f) = st.seed_reader.take() {
+    if let Some(f) = st.seed_reader.take(now) {
         tracing::info!(note = %f.note, "read seed lists");
-        st.listed = f.seeds.iter().map(|(k, _)| *k).collect();
+        st.listed = st.seed_reader.listed();
         found.extend(f.seeds.into_iter().map(|(k, e)| (k, e, Vec::new())));
     }
     // Many connections in one network may all be one party's.

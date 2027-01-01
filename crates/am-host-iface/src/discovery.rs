@@ -32,6 +32,12 @@
 //! the node's `[trust]` section accepted for `backbone.seeds` signed it
 //! (`am_catalog::seeds`). The gateways named on the newest current lists go into the
 //! address book and are dialed; once one answers, the catalog sync does the rest.
+//!
+//! The newest valid list a node has seen is kept in `<state_dir>/seed-lists.txt` and
+//! read with the others at each round, so a node that once read a list can still use it
+//! when DNS gives no answer. Connected nodes also pass it on to each other (it is signed,
+//! so it does not matter who carries it), so a node that never reached DNS, or whose
+//! domains were lost, learns the newest list from any node that has it.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -98,9 +104,15 @@ async fn seed_endpoints(s: &Seed, loopback: bool) -> Vec<Vec<u8>> {
 pub struct SeedsFound {
     /// Gateways to learn and dial.
     pub seeds: Vec<(am_catalog::PublicKey, Vec<Vec<u8>>)>,
+    /// The lists they came from.
+    pub lists: Vec<SeedList>,
     /// What happened, for the operator.
     pub note: String,
 }
+
+/// File in the state directory that keeps the newest valid seed lists, one text form a
+/// line.
+pub const SEEDS_FILE: &str = "seed-lists.txt";
 
 /// Reads seed lists from DNS and configuration, in the background.
 pub struct SeedReader {
@@ -111,6 +123,10 @@ pub struct SeedReader {
     last: Option<tokio::time::Instant>,
     task: Option<tokio::task::JoinHandle<()>>,
     slot: Arc<Mutex<Option<SeedsFound>>>,
+    /// The newest valid lists seen, from any source.
+    held: Vec<SeedList>,
+    /// Where `held` is kept.
+    path: Option<std::path::PathBuf>,
     /// The last round's note.
     pub note: Option<String>,
 }
@@ -133,14 +149,78 @@ impl SeedReader {
             last: None,
             task: None,
             slot: Arc::default(),
+            held: Vec::new(),
+            path: None,
             note: None,
         }
+    }
+
+    /// Keep the newest valid lists in the file at `path`, and start from those an
+    /// earlier run kept there.
+    pub fn keep_at(&mut self, path: std::path::PathBuf, now: Minutes) {
+        let saved: Vec<SeedList> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|t| seeds_from_text(t).ok())
+            .filter(|l| l.signer_trusted(&self.trust))
+            .collect();
+        self.path = Some(path);
+        self.held = newest(Vec::new(), saved, now);
     }
 
     /// Whether there is anywhere to read lists from.
     #[must_use]
     pub fn enabled(&self) -> bool {
-        !self.domains.is_empty() || !self.inline.is_empty()
+        !self.domains.is_empty() || !self.inline.is_empty() || !self.held.is_empty()
+    }
+
+    /// The newest valid lists seen, encoded, to pass on to other nodes.
+    pub fn held(&self) -> impl Iterator<Item = Vec<u8>> + '_ {
+        self.held.iter().map(SeedList::encode)
+    }
+
+    /// The gateways the newest valid lists name.
+    #[must_use]
+    pub fn listed(&self) -> std::collections::BTreeSet<am_catalog::PublicKey> {
+        self.held
+            .iter()
+            .flat_map(|l| l.seeds.iter().map(|s| s.key))
+            .collect()
+    }
+
+    /// A list another node passed on (encoded). Returns whether it was valid, trusted and
+    /// newer than, or issued with, those held, so now held too.
+    pub fn offer(&mut self, encoded: &[u8], now: Minutes) -> bool {
+        if self.held.iter().any(|l| l.encode() == encoded) {
+            return false;
+        }
+        match SeedList::decode_trusted(encoded, &self.trust) {
+            Ok(l) => self.hold(vec![l], now),
+            Err(e) => {
+                tracing::debug!(error = ?e, "seed list from a peer refused");
+                false
+            }
+        }
+    }
+
+    /// Hold `lists` if they are as new as or newer than those held, and save the result.
+    fn hold(&mut self, lists: Vec<SeedList>, now: Minutes) -> bool {
+        let next = newest(self.held.clone(), lists, now);
+        if next == self.held {
+            return false;
+        }
+        self.held = next;
+        if let Some(path) = &self.path {
+            let text: String = self.held.iter().map(|l| seeds_to_text(l) + "\n").collect();
+            let tmp = path.with_extension("txt.tmp");
+            if std::fs::write(&tmp, text)
+                .and_then(|()| std::fs::rename(&tmp, path))
+                .is_err()
+            {
+                tracing::debug!(path = %path.display(), "could not save the seed lists");
+            }
+        }
+        true
     }
 
     /// Start a round if `isolated` and none ran in the last [`SEEDS_EVERY`].
@@ -154,7 +234,8 @@ impl SeedReader {
         }
         self.last = Some(tokio::time::Instant::now());
         let domains = self.domains.clone();
-        let inline = self.inline.clone();
+        let mut inline = self.inline.clone();
+        inline.extend(self.held.iter().map(seeds_to_text));
         let trust = self.trust.clone();
         let loopback = self.loopback;
         let slot = self.slot.clone();
@@ -164,12 +245,27 @@ impl SeedReader {
         }));
     }
 
-    /// The result of the last round, once.
-    pub fn take(&mut self) -> Option<SeedsFound> {
+    /// The result of the last round, once. Its lists are held from then on.
+    pub fn take(&mut self, now: Minutes) -> Option<SeedsFound> {
         let f = self.slot.lock().expect("lock").take()?;
         self.note = Some(f.note.clone());
+        self.hold(f.lists.clone(), now);
         Some(f)
     }
+}
+
+/// The lists to hold of `held` and `new`: those [`am_catalog::seeds::choose`] picks,
+/// each once.
+fn newest(mut held: Vec<SeedList>, new: Vec<SeedList>, now: Minutes) -> Vec<SeedList> {
+    for l in new {
+        if !held.contains(&l) {
+            held.push(l);
+        }
+    }
+    am_catalog::seeds::choose(&held, now)
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 /// Read every source and keep the gateways on the newest trusted lists.
@@ -241,7 +337,8 @@ pub async fn read_seeds(
     if !failed.is_empty() {
         note.push_str(&format!(", no answer from {}", failed.join(", ")));
     }
-    SeedsFound { seeds, note }
+    let lists = chosen.into_iter().cloned().collect();
+    SeedsFound { seeds, lists, note }
 }
 
 #[cfg(feature = "dht")]
@@ -972,6 +1069,87 @@ mod tests {
         assert!(f.note.contains("1 refused"), "{}", f.note);
         let none = read_seeds(&[], &inline, &TrustConfig::default(), true, 150).await;
         assert!(none.seeds.is_empty());
+    }
+
+    fn tempdir() -> std::path::PathBuf {
+        let n: u64 = u64::from_le_bytes(am_host::util::random_bytes::<8>());
+        let d = std::env::temp_dir().join(format!("am-seeds-{n:x}"));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn trusting(k: &SigningKey) -> TrustConfig {
+        TrustConfig {
+            roots: vec![Root {
+                key: k.verifying_key().to_bytes(),
+                roles: RoleSet::of(&[Role::BackboneSeeds]),
+            }],
+        }
+    }
+
+    #[test]
+    fn lists_passed_on_are_kept_if_trusted_and_newer() {
+        let root = SigningKey::from_bytes(&[5; 32]);
+        let other = SigningKey::from_bytes(&[6; 32]);
+        let dir = tempdir();
+        let path = dir.join(SEEDS_FILE);
+        let mut r = SeedReader::new(Vec::new(), Vec::new(), trusting(&root), true);
+        r.keep_at(path.clone(), 150);
+        assert!(!r.enabled());
+        assert!(r.offer(&list(&root, 100).encode(), 150));
+        assert!(r.enabled());
+        // The same again, an untrusted signer, an older list: nothing changes.
+        assert!(!r.offer(&list(&root, 100).encode(), 150));
+        assert!(!r.offer(&list(&other, 300).encode(), 150));
+        assert!(!r.offer(&list(&root, 50).encode(), 150));
+        assert!(!r.offer(b"junk", 150));
+        assert!(r.offer(&list(&root, 120).encode(), 150));
+        let held: Vec<Vec<u8>> = r.held().collect();
+        assert_eq!(held, vec![list(&root, 120).encode()]);
+        assert_eq!(r.listed().into_iter().collect::<Vec<_>>(), vec![[3; 32]]);
+
+        // A later run starts from the saved list, if its signer is still trusted.
+        let mut again = SeedReader::new(Vec::new(), Vec::new(), trusting(&root), true);
+        again.keep_at(path.clone(), 150);
+        assert_eq!(again.held().collect::<Vec<_>>(), held);
+        let mut distrusting = SeedReader::new(Vec::new(), Vec::new(), trusting(&other), true);
+        distrusting.keep_at(path, 150);
+        assert_eq!(distrusting.held().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_held_list_is_used_when_no_domain_answers() {
+        let root = SigningKey::from_bytes(&[5; 32]);
+        let dir = tempdir();
+        let mut r = SeedReader::new(Vec::new(), Vec::new(), trusting(&root), true);
+        r.keep_at(dir.join(SEEDS_FILE), 150);
+        assert!(r.offer(&list(&root, 100).encode(), 150));
+        r.poll(true, 150);
+        let f = loop {
+            if let Some(f) = r.take(150) {
+                break f;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(f.seeds.len(), 1);
+        assert_eq!(f.seeds[0].0, [3; 32]);
+    }
+
+    #[tokio::test]
+    async fn lists_read_in_a_round_are_kept() {
+        let root = SigningKey::from_bytes(&[5; 32]);
+        let dir = tempdir();
+        let path = dir.join(SEEDS_FILE);
+        let inline = vec![seeds_to_text(&list(&root, 100))];
+        let mut r = SeedReader::new(Vec::new(), inline, trusting(&root), true);
+        r.keep_at(path.clone(), 150);
+        r.poll(true, 150);
+        while r.take(150).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut later = SeedReader::new(Vec::new(), Vec::new(), trusting(&root), true);
+        later.keep_at(path, 150);
+        assert_eq!(later.listed().len(), 1);
     }
 }
 
