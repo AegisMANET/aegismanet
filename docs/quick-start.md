@@ -318,7 +318,8 @@ choose **Off** for `backbone`.
 If the other node is off, or both nodes are behind home routers and can't connect to each
 other, the message waits at a node that others can reach from outside. Each node picks up to
 three of these by itself and collects its mail there. A node that others can reach holds
-mail for other nodes in the same way. To stop that, set `hold_mail = false` for `backbone`.
+mail for other nodes in the same way, and keeps the list of everyone who chose to be listed,
+so that any node can look people up. To stop both, set `hold_mail = false` for `backbone`.
 
 **If a node finds nobody.** A new node asks the DHT, and the neighbours that it reaches on
 its local network, by Bluetooth or by radio. If that doesn't work, for example because the

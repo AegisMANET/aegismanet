@@ -100,6 +100,12 @@ pub struct GatewayState {
     pub driver: bool,
     /// Driver: the uplink works and this node's record is published and current.
     pub serving: bool,
+    /// Backbone driver: this node holds mail for others, so it keeps the list of people.
+    pub lists_people: bool,
+    /// Backbone driver: connected nodes that keep the list of people, by node id, best
+    /// first: those that hold this node's mail, then others.
+    #[serde(skip)]
+    pub list_keepers: Vec<[u8; 16]>,
     /// Driver: why not serving, for the operator.
     pub detail: String,
     /// Driver: reach byte from the last check.

@@ -2182,13 +2182,23 @@ impl Router {
             return;
         }
         self.gateway_role = role;
-        // Nodes reach "any gateway" by sending to this role (person directory
-        // registrations and lookups).
+    }
+
+    /// Nodes reach "any gateway" by sending to this role (registrations of people and
+    /// lookups). Gateways hear it, and so do nodes with internet, which pass what they get
+    /// to the nodes that keep the list of people.
+    fn hear_gateway_role(&mut self, driver: bool, uplink: bool) {
         if self.cfg.roles.iter().any(|r| r == GATEWAY_ROLE) {
             return;
         }
         let c = role_channel(GATEWAY_ROLE);
-        if role {
+        let hears = self.channels.iter().any(|(_, x)| *x == c);
+        // A node stays one that hears it while its internet is away.
+        let wants = self.gateway_role || (!self.cfg.leaf && driver && (uplink || hears));
+        if wants == hears {
+            return;
+        }
+        if wants {
             if self.engine.join_channel(c).is_err() {
                 tracing::warn!("too many channels to hear messages for any gateway");
                 return;
@@ -2218,6 +2228,7 @@ impl Router {
             }
             g.egress = self.radio_egress(amateur);
             self.settle_role(g.egress, g.driver, g.uplink);
+            self.hear_gateway_role(g.driver, g.uplink);
             g.designated = self.gateway_role;
             g.position = self.cfg.position;
             if g.driver {

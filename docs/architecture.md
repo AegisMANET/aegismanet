@@ -75,12 +75,20 @@ the gateway that knows them. It waits there until they come, and only they and t
 can open it in the app. On the air it names the person by a tag that changes every day, not
 by their address.
 
-Signing in at another node sends word of it towards the gateways, signed by the person. The
-gateways share who is known at which gateway; only that gateway knows the node. So:
+**The list of people** is kept by the nodes that others can reach over the internet: those
+that hold mail for others, and gateways. No server has it, and a mesh needs only one such
+node. Each has the whole list. They compare their lists when they connect and every minute.
 
-- A gateway sends the mail it gets for a person on to that person's node.
+Signing in sends word of it to up to three of these nodes, signed by the person. A node
+without internet sends it over the radio or local network to any gateway or any node with
+internet, which passes it on. Lookups go the same way. An entry says whether the person is
+listed, and which nodes take their mail; only those know the node where the person is. Nobody
+else can make or change an entry: the person signs what they chose, and their node signs the
+way there. So:
+
+- A node that takes a person's mail sends it on to that person's node.
 - A node that the person left sends on the mail it holds for them, as soon as such word
-  passes through it. If nobody comes for the mail, it asks the gateways after half an hour,
+  passes through it. If nobody comes for the mail, it asks who knows them after half an hour,
   and then every six hours.
 
 The mail goes on inside a new message, with the author's signature intact. Each node sends

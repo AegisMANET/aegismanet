@@ -38,6 +38,7 @@ pub mod forwarder;
 pub mod frequencies;
 pub mod gateway;
 pub mod identity;
+pub mod listing;
 pub mod message;
 pub mod node;
 pub mod persons;
