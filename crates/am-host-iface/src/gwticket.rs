@@ -11,7 +11,13 @@
 //! operator should compare the fingerprint the Status page shows with the other
 //! gateway's, by voice or radio. Requests must be at least as large as any answer, so
 //! the responder cannot be used to amplify traffic, and answers are rate-limited.
+//!
+//! **About another node.** A request may name a node id. A node that holds that node's
+//! mail answers with that node's ticket, whose signature proves that the answer is
+//! right. Any other answers with its own ticket, as does a version that doesn't know
+//! the question.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -67,9 +73,12 @@ pub fn ticket_port(backbone_port: u16) -> u16 {
     backbone_port.wrapping_add(1)
 }
 
-/// Answer ticket requests on `sock` with whatever `current` holds, until the socket
-/// fails.
-pub async fn serve(sock: UdpSocket, current: Arc<Mutex<Option<Vec<u8>>>>) {
+/// Tickets (encoded) of the nodes that this one holds mail for, by node id.
+pub type HeldTickets = Arc<Mutex<HashMap<[u8; 16], Vec<u8>>>>;
+
+/// Answer ticket requests on `sock` with whatever `current` holds, or the ticket in
+/// `held` of the node asked about, until the socket fails.
+pub async fn serve(sock: UdpSocket, current: Arc<Mutex<Option<Vec<u8>>>>, held: HeldTickets) {
     let mut buf = vec![0u8; REQUEST_LEN + 64];
     let mut window = tokio::time::Instant::now();
     let mut sent = 0u32;
@@ -87,7 +96,8 @@ pub async fn serve(sock: UdpSocket, current: Arc<Mutex<Option<Vec<u8>>>>) {
         if sent >= ANSWERS_PER_SEC {
             continue;
         }
-        let Some(ticket) = current.lock().expect("lock").clone() else {
+        let about = held.lock().expect("lock").get(&buf[24..40]).cloned();
+        let Some(ticket) = about.or_else(|| current.lock().expect("lock").clone()) else {
             continue;
         };
         let mut out = Vec::with_capacity(24 + ticket.len());
@@ -107,6 +117,27 @@ pub async fn serve(sock: UdpSocket, current: Arc<Mutex<Option<Vec<u8>>>>) {
 /// # Errors
 /// A message for the operator.
 pub async fn fetch(addr: SocketAddr, timeout: Duration) -> Result<Ticket, String> {
+    ask(addr, None, timeout).await
+}
+
+/// Ask the node at `addr` for the ticket of `node`, whose mail it may hold. The answer
+/// may be that node's ticket or, if it has none, its own.
+///
+/// # Errors
+/// A message for the operator.
+pub async fn fetch_about(
+    addr: SocketAddr,
+    node: &[u8; 16],
+    timeout: Duration,
+) -> Result<Ticket, String> {
+    ask(addr, Some(node), timeout).await
+}
+
+async fn ask(
+    addr: SocketAddr,
+    about: Option<&[u8; 16]>,
+    timeout: Duration,
+) -> Result<Ticket, String> {
     let to = SocketAddr::new(addr.ip(), ticket_port(addr.port()));
     let bind: SocketAddr = if to.is_ipv6() {
         "[::]:0".parse().expect("addr")
@@ -119,15 +150,23 @@ pub async fn fetch(addr: SocketAddr, timeout: Duration) -> Result<Ticket, String
     let mut req = vec![0u8; REQUEST_LEN];
     req[..8].copy_from_slice(ASK);
     req[8..24].copy_from_slice(&nonce);
+    if let Some(node) = about {
+        req[24..40].copy_from_slice(node);
+    }
     let mut buf = vec![0u8; REQUEST_LEN + 64];
     let deadline = tokio::time::Instant::now() + timeout;
     while tokio::time::Instant::now() < deadline {
         sock.send_to(&req, to).await.map_err(|e| e.to_string())?;
         let wait = Duration::from_millis(700).min(deadline - tokio::time::Instant::now());
-        if let Ok(Ok((n, from))) = tokio::time::timeout(wait, sock.recv_from(&mut buf)).await {
-            if from == to && n > 24 && &buf[..8] == ANSWER && buf[8..24] == nonce {
+        match tokio::time::timeout(wait, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, from)))
+                if from == to && n > 24 && &buf[..8] == ANSWER && buf[8..24] == nonce =>
+            {
                 return Ticket::decode(&buf[24..n]).map_err(|e| format!("bad ticket: {e:?}"));
             }
+            // Windows reports a closed port here, at once.
+            Ok(Err(_)) => tokio::time::sleep(wait).await,
+            _ => {}
         }
     }
     Err(format!("no ticket from {to}"))
@@ -191,7 +230,7 @@ mod tests {
         let port = sock.local_addr().unwrap().port();
         let t = ticket();
         let current = Arc::new(Mutex::new(Some(t.encode())));
-        tokio::spawn(serve(sock, current));
+        tokio::spawn(serve(sock, current, HeldTickets::default()));
         // The backbone port is one below the ticket port.
         let addr: SocketAddr = format!("127.0.0.1:{}", port - 1).parse().unwrap();
         let got = fetch(addr, Duration::from_secs(3)).await.unwrap();
@@ -202,7 +241,11 @@ mod tests {
     async fn short_requests_get_no_answer() {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let to = sock.local_addr().unwrap();
-        tokio::spawn(serve(sock, Arc::new(Mutex::new(Some(ticket().encode())))));
+        tokio::spawn(serve(
+            sock,
+            Arc::new(Mutex::new(Some(ticket().encode()))),
+            HeldTickets::default(),
+        ));
         let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut req = vec![0u8; 64];
         req[..8].copy_from_slice(ASK);

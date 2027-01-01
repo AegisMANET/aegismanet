@@ -212,17 +212,35 @@ impl AddressBook {
         }
     }
 
-    /// Keys due for another attempt, oldest due first, at most `n`.
+    /// Keys due for another attempt, at most `n`: ones a connection once worked with
+    /// and others in turn, each oldest due first. So many that never answer can't keep
+    /// the known ones waiting.
     #[must_use]
     pub fn due(&self, now: Minutes, n: usize) -> Vec<PublicKey> {
-        let mut v: Vec<(Minutes, PublicKey)> = self
-            .entries
-            .iter()
-            .filter(|(_, e)| e.next_try <= now && !e.endpoints.is_empty())
-            .map(|(k, e)| (e.next_try, *k))
-            .collect();
-        v.sort_unstable();
-        v.into_iter().take(n).map(|(_, k)| k).collect()
+        let (mut known, mut others) = (Vec::new(), Vec::new());
+        for (k, e) in &self.entries {
+            if e.next_try <= now && !e.endpoints.is_empty() {
+                let v = if e.reached.is_some() {
+                    &mut known
+                } else {
+                    &mut others
+                };
+                v.push((e.next_try, *k));
+            }
+        }
+        known.sort_unstable();
+        others.sort_unstable();
+        let (mut known, mut others) = (known.into_iter(), others.into_iter());
+        let mut due = Vec::new();
+        while due.len() < n {
+            let (a, b) = (known.next(), others.next());
+            if a.is_none() && b.is_none() {
+                break;
+            }
+            due.extend(a.into_iter().chain(b).map(|(_, k)| k));
+        }
+        due.truncate(n);
+        due
     }
 
     /// Drop unpinned entries not seen for [`RETAIN_DAYS`]. Returns how many.
@@ -234,20 +252,21 @@ impl AddressBook {
         before - self.entries.len()
     }
 
-    /// Over the cap: drop the unpinned entries seen longest ago.
+    /// Over the cap: drop the unpinned entries seen longest ago, first those that no
+    /// connection ever worked with. Anyone can make up any number of those.
     fn evict(&mut self) {
         let unpinned = self.entries.values().filter(|e| !e.pinned).count();
         if unpinned <= self.cap {
             return;
         }
-        let mut v: Vec<(Minutes, PublicKey)> = self
+        let mut v: Vec<(bool, Minutes, PublicKey)> = self
             .entries
             .iter()
             .filter(|(_, e)| !e.pinned)
-            .map(|(k, e)| (e.seen, *k))
+            .map(|(k, e)| (e.reached.is_some(), e.seen, *k))
             .collect();
         v.sort_unstable();
-        for (_, k) in v.into_iter().take(unpinned - self.cap) {
+        for (_, _, k) in v.into_iter().take(unpinned - self.cap) {
             self.entries.remove(&k);
         }
     }
@@ -331,6 +350,23 @@ mod tests {
         assert_eq!(b.len(), 3);
         assert!(b.get(&k(1)).is_none());
         assert!(b.get(&k(9)).is_some());
+    }
+
+    #[test]
+    fn made_up_gateways_push_out_no_known_one_and_do_not_go_first() {
+        let mut b = AddressBook::new(4);
+        b.learn(k(1), ep("a"), 10);
+        b.reached(&k(1), 10);
+        for n in 2..200 {
+            b.learn(k(n), ep("b"), 20 + u32::from(n));
+        }
+        assert_eq!(b.len(), 4);
+        assert!(b.get(&k(1)).is_some());
+        // Due last, but taken first.
+        b.failed(&k(1), 900);
+        let due = b.due(1000, 2);
+        assert_eq!(due[0], k(1));
+        assert_eq!(due.len(), 2);
     }
 
     #[test]

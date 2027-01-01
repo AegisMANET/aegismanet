@@ -408,6 +408,9 @@ const MISMATCH_GRACE: Minutes = 10;
 const CROSS_CHECK_PEERS: usize = 64;
 /// Gateways from the address book dialed per round, at most.
 const REDIAL_PER_ROUND: usize = 4;
+/// Nodes found on the DHT that are dialed at once, at most.
+#[cfg(feature = "dht")]
+const FOUND_DIALED: usize = 16;
 /// With this many nodes connected, others from the address book are dialed only every
 /// [`REDIAL_WHEN_ENOUGH`], one at a time.
 const ENOUGH_PEERS: usize = 8;
@@ -519,7 +522,7 @@ fn short(k: &Key) -> String {
     hex(&k[..8])
 }
 
-fn node_id(k: &Key) -> [u8; 16] {
+pub(crate) fn node_id(k: &Key) -> [u8; 16] {
     let mut id = [0u8; 16];
     id.copy_from_slice(&k[..16]);
     id
@@ -597,6 +600,8 @@ struct State {
     tofu_path: std::path::PathBuf,
     /// This gateway's current ticket, encoded, for the ticket responder.
     ticket_slot: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    /// The tickets of the nodes this one holds mail for, for the ticket responder.
+    held_slot: crate::gwticket::HeldTickets,
     ticket_at: Option<tokio::time::Instant>,
     book_saved_at: Option<tokio::time::Instant>,
     /// Connected gateways' catalog summaries, compared with ours.
@@ -797,12 +802,14 @@ impl State {
         {
             return false;
         }
+        let stranger = extra.is_some();
         let mut eps: Vec<Vec<u8>> = extra.into_iter().collect();
         eps.extend(t.endpoints.iter().cloned());
         eps.dedup();
         self.book.learn(t.key, eps, now);
         self.book.set_region(&t.key, t.region);
-        for p in &t.peers {
+        // A stranger's word is no reason to look for more nodes.
+        for p in t.peers.iter().filter(|_| !stranger) {
             if *p != self.me {
                 self.book.learn(*p, Vec::new(), now);
             }
@@ -818,7 +825,10 @@ impl State {
                 .tickets
                 .values()
                 .filter(|t| alike(t))
-                .min_by_key(|t| t.issued)
+                .min_by_key(|t| {
+                    let worked = self.book.get(&t.key).is_some_and(|e| e.reached.is_some());
+                    (worked, t.issued)
+                })
                 .map(|t| t.key);
             if let Some(k) = oldest {
                 self.tickets.remove(&k);
@@ -997,11 +1007,12 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         book.learn(k, Vec::new(), now_min());
     }
     let ticket_slot: Arc<std::sync::Mutex<Option<Vec<u8>>>> = Arc::default();
+    let held_slot = crate::gwticket::HeldTickets::default();
     let tport = cfg
         .ticket_port
         .unwrap_or_else(|| crate::gwticket::ticket_port(cfg.port));
     if tport != 0 {
-        serve_tickets(tport, cfg.loopback_only, &ticket_slot, &ctx);
+        serve_tickets(tport, cfg.loopback_only, &ticket_slot, &held_slot, &ctx);
     }
     let tofu_path = ctx.state_dir.join(TOFU_FILE);
     let tofu = load_tofu(&tofu_path);
@@ -1039,6 +1050,7 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         tofu,
         tofu_path,
         ticket_slot,
+        held_slot,
         ticket_at: None,
         book_saved_at: None,
         cross: CrossCheck::new(CROSS_CHECK_PEERS),
@@ -1797,6 +1809,8 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
     redial(st, &wanted, now);
     resolve_addresses(st, now);
     make_ticket(st, ctx, now);
+    let held = st.held().map(|t| (node_id(&t.key), t.encode())).collect();
+    *st.held_slot.lock().expect("lock") = held;
     if std::mem::take(&mut st.tell_ticket) {
         let own = st.ticket_slot.lock().expect("lock").clone();
         if let Some(own) = own {
@@ -1890,29 +1904,37 @@ fn discover(st: &mut State, now: Minutes) {
             let ticket = st.ticket_slot.lock().expect("lock").clone();
             dht.publish(&st.secret, ticket);
         }
-        let lost: Vec<Key> = st
+        let mut lost: Vec<(bool, Key)> = st
             .book
             .iter()
             .filter(|(k, e)| {
                 **k != st.me && !st.bb.connected(k) && (e.endpoints.is_empty() || e.fails >= 2)
             })
-            .map(|(k, _)| *k)
+            .map(|(k, e)| (e.reached.is_none(), *k))
             .collect();
+        // Those a connection once worked with first.
+        lost.sort_unstable();
         dht.keep_nodes();
         dht.lookup(sought, SOUGHT_EVERY);
         dht.announce_nodes(announce_for);
         dht.search_nodes(unplaced);
-        dht.lookup(lost, crate::discovery::LOOKUP_EVERY);
+        dht.lookup(
+            lost.into_iter().map(|(_, k)| k),
+            crate::discovery::LOOKUP_EVERY,
+        );
         // Search while few gateways are connected, none in or near our region, or none
         // that holds this node's mail.
-        dht.search(connected < 2 || none_near || no_keeper);
+        dht.search(connected < 2 || none_near || no_keeper, connected == 0);
         taken = dht.take();
     }
     #[cfg(feature = "dht")]
     for (t, at) in taken {
         let key = t.key;
         st.note_ticket(t, at.map(|a| a.to_string().into_bytes()), now);
-        dialed.push(key);
+        // The others get their turn from the address book.
+        if dialed.len() < FOUND_DIALED {
+            dialed.push(key);
+        }
     }
     for key in dialed {
         if key != st.me && !st.bb.connected(&key) {
@@ -2428,6 +2450,7 @@ fn serve_tickets(
     port: u16,
     loopback: bool,
     slot: &Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    held: &crate::gwticket::HeldTickets,
     ctx: &DriverContext,
 ) {
     let addrs: [SocketAddr; 2] = if loopback {
@@ -2458,12 +2481,12 @@ fn serve_tickets(
         .and_then(|s| tokio::net::UdpSocket::from_std(s.into()));
         match sock {
             Ok(sock) => {
-                let slot = slot.clone();
+                let (slot, held) = (slot.clone(), held.clone());
                 let cancel = ctx.cancel.clone();
                 tokio::spawn(async move {
                     tokio::select! {
                         () = cancel.cancelled() => {}
-                        () = crate::gwticket::serve(sock, slot) => {}
+                        () = crate::gwticket::serve(sock, slot, held) => {}
                     }
                 });
             }

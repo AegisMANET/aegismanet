@@ -15,14 +15,15 @@
 //!   its current addresses. No one else can write under that key.
 //! - *By topic.* A node that others can reach at a public IPv4 address announces its
 //!   backbone port under one well-known info hash (BEP 5), and a node with fewer than
-//!   two others connected asks the DHT who announced there, then asks each address for
-//!   its ticket on the ticket port. This finds nodes no one has told it about, so a new
+//!   two others connected asks the DHT who announced there, then asks addresses picked
+//!   at random, over many networks, for their ticket on the ticket port. This finds nodes no one has told it about, so a new
 //!   node needs no configuration. Announcing makes the node's address listable by
 //!   anyone. Nodes behind NAT only search. `dht_announce = false` turns announcing off,
 //!   `true` announces in any case. Anyone can also announce there, real gateway
-//!   or not, so what is found this way is dialed a few at a time and judged like any
-//!   other peer. Defences against flooding the topic (trust and reputation) are
-//!   future work.
+//!   or not, so what is found this way is judged like any other peer, and can't push out
+//!   nodes that a connection once worked with. Enough announcements can still push real
+//!   ones off the DHT. A node that knows others finds them by key, which no one can
+//!   flood.
 //!
 //! **Seed lists** (`seed_domains`, `seed_lists`). A gateway that has had no other
 //! gateway connected for two minutes reads TXT records `aegisseeds1:...` at each
@@ -269,7 +270,10 @@ mod dht {
     /// Node topics announced under, and searched, per round, at most.
     const NODES_PER_ROUND: usize = 2;
     /// Addresses from a node's topic asked for their ticket, at most.
-    const NODE_TICKETS: usize = 4;
+    const NODE_TICKETS: usize = 64;
+    /// Answers about a node that don't prove anything, kept per search, at most. A node
+    /// without internet has no ticket, so those that hold its mail can't prove it.
+    pub(crate) const NODE_UNPROVEN: usize = 4;
     /// How often a serving gateway stores its ticket and, if it announces, announces.
     pub const PUBLISH_EVERY: Duration = Duration::from_secs(30 * 60);
     /// How often one gateway's key is looked up, at most.
@@ -278,10 +282,24 @@ mod dht {
     pub const LOOKUPS_PER_ROUND: usize = 2;
     /// How often the topic is searched, at most, while few gateways are connected.
     pub const SEARCH_EVERY: Duration = Duration::from_secs(10 * 60);
-    /// Addresses from the topic asked for their ticket per search, at most.
-    pub const TOPIC_TICKETS: usize = 8;
+    /// The same while nothing is connected.
+    pub const SEARCH_ALONE_EVERY: Duration = Duration::from_secs(60);
+    /// Addresses from one topic asked for their ticket per search, at most.
+    pub const TOPIC_TICKETS: usize = 32;
+    /// The same while nothing is connected. Anyone can announce addresses that lead
+    /// nowhere, so a node that has no one yet asks many.
+    pub const TOPIC_TICKETS_ALONE: usize = 128;
+    /// Addresses asked at the same time.
+    const ASK_AT_ONCE: usize = 32;
+    /// An address asked is asked again only after this.
+    const ASK_AGAIN: Duration = Duration::from_secs(5 * 60);
     /// How long to wait for a ticket from a topic address.
-    const TICKET_WAIT: Duration = Duration::from_secs(5);
+    const TICKET_WAIT: Duration = Duration::from_secs(2);
+    /// Addresses taken from one answer of a DHT node, and from a whole search, at most.
+    const PER_ANSWER: usize = 32;
+    const GATHERED_MAX: usize = 1024;
+    /// How long one search of a topic may take.
+    const GATHER_WAIT: Duration = Duration::from_secs(20);
 
     /// A ticket found on the DHT, with the address a topic search found it at.
     type Found = (Ticket, Option<SocketAddr>);
@@ -381,19 +399,140 @@ mod dht {
         Ok(b.build()?.as_async())
     }
 
-    /// Ask each address for its ticket.
+    /// Whether an address from the DHT can be another node's.
+    fn usable(a: std::net::SocketAddrV4, loopback: bool) -> bool {
+        let ip = a.ip();
+        a.port() != 0
+            && a.port() != u16::MAX
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !ip.is_broadcast()
+            && (loopback || !(ip.is_loopback() || ip.is_private() || ip.is_link_local()))
+    }
+
+    fn shuffle<T>(v: &mut [T]) {
+        for i in (1..v.len()).rev() {
+            let r = u64::from_le_bytes(am_host::util::random_bytes::<8>());
+            #[allow(clippy::cast_possible_truncation)]
+            v.swap(i, (r % (i as u64 + 1)) as usize);
+        }
+    }
+
+    /// Who announced under `topic`. Each DHT node asked adds a few at most, so that one
+    /// that answers with a long list of its own doesn't drown out the others.
+    async fn gather(
+        dht: &mainline::async_dht::AsyncDht,
+        topic: Id,
+        loopback: bool,
+    ) -> Vec<SocketAddr> {
+        use futures_lite::StreamExt as _;
+        let mut addrs = std::collections::BTreeSet::new();
+        let mut stream = dht.get_peers(topic);
+        let _ = tokio::time::timeout(GATHER_WAIT, async {
+            while let Some(mut batch) = stream.next().await {
+                batch.retain(|a| usable(*a, loopback));
+                shuffle(&mut batch);
+                addrs.extend(batch.into_iter().take(PER_ANSWER).map(SocketAddr::V4));
+                if addrs.len() >= GATHERED_MAX {
+                    break;
+                }
+            }
+        })
+        .await;
+        addrs.into_iter().collect()
+    }
+
+    /// Up to `n` of `addrs` at random, taken in turn from the networks (/16) they are
+    /// in, so that many addresses in one network count for little.
+    pub(crate) fn pick(addrs: Vec<SocketAddr>, n: usize) -> Vec<SocketAddr> {
+        let mut nets: HashMap<[u8; 2], Vec<SocketAddr>> = HashMap::new();
+        for a in addrs {
+            let net = match a.ip() {
+                std::net::IpAddr::V4(ip) => [ip.octets()[0], ip.octets()[1]],
+                std::net::IpAddr::V6(_) => [0, 0],
+            };
+            nets.entry(net).or_default().push(a);
+        }
+        let mut nets: Vec<Vec<SocketAddr>> = nets.into_values().collect();
+        shuffle(&mut nets);
+        for v in &mut nets {
+            shuffle(v);
+        }
+        let mut picked = Vec::new();
+        while picked.len() < n && !nets.is_empty() {
+            nets.retain_mut(|v| {
+                if picked.len() < n {
+                    picked.extend(v.pop());
+                }
+                !v.is_empty()
+            });
+        }
+        picked
+    }
+
+    /// Whether this is the ticket of `node`.
+    fn is(t: &Ticket, node: &[u8; 16]) -> bool {
+        crate::backbone::node_id(&t.key) == *node
+    }
+
+    /// Ask each address for its ticket, many at once. With `about`: for the ticket of
+    /// that node. Its signature proves such an answer, so those count first, and only a
+    /// few others are kept.
     async fn fetch_tickets(
-        addrs: impl IntoIterator<Item = SocketAddr>,
+        addrs: Vec<SocketAddr>,
+        about: Option<[u8; 16]>,
         found: &Mutex<Vec<Found>>,
         count: &std::sync::atomic::AtomicU64,
     ) {
-        for a in addrs {
-            match crate::gwticket::fetch(a, TICKET_WAIT).await {
-                Ok(t) => {
-                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    found.lock().expect("lock").push((t, Some(a)));
+        let mut others = 0;
+        let keep = |t: Ticket, at: Option<SocketAddr>| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            found.lock().expect("lock").push((t, at));
+        };
+        for some in addrs.chunks(ASK_AT_ONCE) {
+            let mut asks = tokio::task::JoinSet::new();
+            for a in some.iter().copied() {
+                asks.spawn(async move {
+                    let Some(node) = about else {
+                        let t = crate::gwticket::fetch(a, TICKET_WAIT).await;
+                        return (a, t, None);
+                    };
+                    let t = crate::gwticket::fetch_about(a, &node, TICKET_WAIT).await;
+                    // It may be another node that answered: then its own ticket says
+                    // where the mail goes.
+                    let own = match &t {
+                        Ok(t) if is(t, &node) => crate::gwticket::fetch(a, TICKET_WAIT).await.ok(),
+                        _ => None,
+                    };
+                    (a, t, own)
+                });
+            }
+            while let Some(r) = asks.join_next().await {
+                let Ok((a, t, own)) = r else { continue };
+                let t = match t {
+                    Ok(t) => t,
+                    Err(e) => {
+                        tracing::debug!(%a, error = %e, "no ticket from a DHT address");
+                        continue;
+                    }
+                };
+                match about {
+                    None => keep(t, Some(a)),
+                    Some(n) if !is(&t, &n) => {
+                        if others < NODE_UNPROVEN {
+                            others += 1;
+                            keep(t, Some(a));
+                        }
+                    }
+                    Some(_) => match own {
+                        Some(own) if own.key == t.key => keep(t, Some(a)),
+                        Some(own) if t.peers.contains(&own.key) => {
+                            keep(t, None);
+                            keep(own, Some(a));
+                        }
+                        _ => keep(t, None),
+                    },
                 }
-                Err(e) => tracing::debug!(%a, error = %e, "no ticket from a DHT address"),
             }
         }
     }
@@ -437,8 +576,10 @@ mod dht {
         region: Option<Cell>,
         /// Searches made, to take the neighbouring regions in turn.
         searches: usize,
-        /// Topic addresses already asked, so each is asked once per run.
-        tried: Arc<Mutex<std::collections::HashSet<SocketAddr>>>,
+        /// Topic addresses asked lately, and when.
+        tried: Arc<Mutex<HashMap<SocketAddr, tokio::time::Instant>>>,
+        /// Accept loopback addresses (tests).
+        loopback: bool,
         /// Tickets found so far, for the status page.
         pub found_count: Arc<std::sync::atomic::AtomicU64>,
     }
@@ -491,6 +632,7 @@ mod dht {
                 region: None,
                 searches: 0,
                 tried: Arc::default(),
+                loopback,
                 found_count: Arc::default(),
             })
         }
@@ -643,9 +785,15 @@ mod dht {
 
         /// When `needed` (few gateways connected, or none from the home region): ask
         /// who announced under the home region's topic, a neighbouring region's and
-        /// the global one, in that order, and ask each new address for its ticket.
-        pub fn search(&mut self, needed: bool) {
-            if !needed || self.searched_at.is_some_and(|t| t.elapsed() < SEARCH_EVERY) {
+        /// the global one, in that order, and ask addresses picked at random from each
+        /// for their tickets. While `alone` (nothing connected), more often and more.
+        pub fn search(&mut self, needed: bool, alone: bool) {
+            let (every, most) = if alone {
+                (SEARCH_ALONE_EVERY, TOPIC_TICKETS_ALONE)
+            } else {
+                (SEARCH_EVERY, TOPIC_TICKETS)
+            };
+            if !needed || self.searched_at.is_some_and(|t| t.elapsed() < every) {
                 return;
             }
             self.searched_at = Some(tokio::time::Instant::now());
@@ -654,24 +802,21 @@ mod dht {
             let found = self.found.clone();
             let tried = self.tried.clone();
             let count = self.found_count.clone();
+            let loopback = self.loopback;
             tokio::spawn(async move {
-                use futures_lite::StreamExt as _;
-                let mut addrs: Vec<SocketAddr> = Vec::new();
-                'topics: for t in topics {
-                    let mut stream = dht.get_peers(t);
-                    while let Some(batch) = stream.next().await {
-                        for a in batch {
-                            let a = SocketAddr::V4(a);
-                            if !addrs.contains(&a) && tried.lock().expect("lock").insert(a) {
-                                addrs.push(a);
-                            }
-                        }
-                        if addrs.len() >= TOPIC_TICKETS {
-                            break 'topics;
-                        }
-                    }
+                for t in topics {
+                    let mut addrs = gather(&dht, t, loopback).await;
+                    let picked = {
+                        let mut tried = tried.lock().expect("lock");
+                        tried.retain(|_, t| t.elapsed() < ASK_AGAIN);
+                        addrs.retain(|a| !tried.contains_key(a));
+                        let picked = pick(addrs, most);
+                        let now = tokio::time::Instant::now();
+                        tried.extend(picked.iter().map(|a| (*a, now)));
+                        picked
+                    };
+                    fetch_tickets(picked, None, &found, &count).await;
                 }
-                fetch_tickets(addrs.into_iter().take(TOPIC_TICKETS), &found, &count).await;
             });
         }
 
@@ -713,21 +858,10 @@ mod dht {
                 let dht = self.handle();
                 let found = self.found.clone();
                 let count = self.found_count.clone();
+                let loopback = self.loopback;
                 tokio::spawn(async move {
-                    use futures_lite::StreamExt as _;
-                    let mut addrs: Vec<SocketAddr> = Vec::new();
-                    let mut stream = dht.get_peers(node_topic(&n));
-                    while let Some(batch) = stream.next().await {
-                        for a in batch.into_iter().map(SocketAddr::V4) {
-                            if !addrs.contains(&a) {
-                                addrs.push(a);
-                            }
-                        }
-                        if addrs.len() >= NODE_TICKETS {
-                            break;
-                        }
-                    }
-                    fetch_tickets(addrs.into_iter().take(NODE_TICKETS), &found, &count).await;
+                    let addrs = gather(&dht, node_topic(&n), loopback).await;
+                    fetch_tickets(pick(addrs, NODE_TICKETS), Some(n), &found, &count).await;
                 });
             }
         }
@@ -740,6 +874,12 @@ mod dht {
             self.nodes_searched.clear();
             self.searched_at = None;
             self.tried.lock().expect("lock").clear();
+        }
+
+        /// Let the next search start at once (the addresses asked stay known).
+        #[cfg(test)]
+        pub fn searched_again(&mut self) {
+            self.searched_at = None;
         }
 
         /// Tickets found since the last call, with the address a topic search found
@@ -809,7 +949,7 @@ mod tests {
 #[cfg(all(test, feature = "dht"))]
 mod dht_tests {
     use super::*;
-    use am_catalog::TicketBody;
+    use am_catalog::{Ticket, TicketBody};
     use ed25519_dalek::{Signer as _, SigningKey};
 
     #[tokio::test(flavor = "multi_thread")]
@@ -861,7 +1001,11 @@ mod dht_tests {
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = sock.local_addr().unwrap().port() - 1;
         let slot = Arc::new(Mutex::new(Some(ticket.encode())));
-        tokio::spawn(crate::gwticket::serve(sock, slot));
+        tokio::spawn(crate::gwticket::serve(
+            sock,
+            slot,
+            crate::gwticket::HeldTickets::default(),
+        ));
         let mut a = Dht::start(&net.bootstrap, true, None).unwrap();
         a.set_announce(Some(port));
         a.publish(&[11; 32], Some(ticket.encode()));
@@ -874,7 +1018,7 @@ mod dht_tests {
                 break;
             }
             b.forget_asks();
-            b.search(true);
+            b.search(true, true);
         }
         assert!(!got.is_empty(), "ticket found through the topic");
         let (t, at) = &got[0];
@@ -965,7 +1109,11 @@ mod dht_tests {
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = sock.local_addr().unwrap().port() - 1;
         let slot = Arc::new(Mutex::new(Some(ticket.encode())));
-        tokio::spawn(crate::gwticket::serve(sock, slot));
+        tokio::spawn(crate::gwticket::serve(
+            sock,
+            slot,
+            crate::gwticket::HeldTickets::default(),
+        ));
         let mut holder = Dht::start(&net.bootstrap, true, None).unwrap();
         holder.set_announce(Some(port));
         holder.announce_nodes([[7; 16]]);
@@ -981,5 +1129,167 @@ mod dht_tests {
             sender.search_nodes([[7; 16]]);
         }
         assert!(got.iter().any(|(t, at)| *t == ticket && at.is_some()));
+    }
+
+    /// A node with a ticket responder. Returns its ticket and its backbone port.
+    async fn responder(seed: u8, peers: Vec<[u8; 32]>, held: &[Ticket]) -> (Ticket, u16) {
+        let sk = SigningKey::from_bytes(&[seed; 32]);
+        let ticket = TicketBody {
+            key: sk.verifying_key().to_bytes(),
+            issued: 100,
+            endpoints: vec![b"192.0.2.9:7400".to_vec()],
+            peers,
+            region: None,
+        }
+        .sign(|m| sk.sign(m).to_bytes())
+        .unwrap();
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = sock.local_addr().unwrap().port() - 1;
+        let held = held
+            .iter()
+            .map(|t| (crate::backbone::node_id(&t.key), t.encode()))
+            .collect();
+        tokio::spawn(crate::gwticket::serve(
+            sock,
+            Arc::new(Mutex::new(Some(ticket.encode()))),
+            Arc::new(Mutex::new(held)),
+        ));
+        (ticket, port)
+    }
+
+    /// Announce many ports under `topic` at every DHT node, as an attacker with one
+    /// socket does: each time with another id.
+    async fn flood(nodes: &[String], topic: mainline::Id, ports: &[u16]) {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let topic = topic.as_bytes();
+        let mut buf = [0u8; 2048];
+        for node in nodes {
+            let mut q = b"d1:ad2:id20:".to_vec();
+            q.extend(am_host::util::random_bytes::<20>());
+            q.extend(b"9:info_hash20:");
+            q.extend(topic);
+            q.extend(b"e1:q9:get_peers1:t4:aaaa1:y1:qe");
+            sock.send_to(&q, node).await.unwrap();
+            let token = loop {
+                let n = tokio::time::timeout(Duration::from_secs(5), sock.recv(&mut buf))
+                    .await
+                    .expect("the DHT node answers")
+                    .unwrap();
+                if let Some(i) = buf[..n].windows(7).position(|w| w == b"5:token") {
+                    let rest = &buf[i + 7..n];
+                    let colon = rest.iter().position(|b| *b == b':').unwrap();
+                    let len: usize = std::str::from_utf8(&rest[..colon])
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    break rest[..=colon + len].to_vec();
+                }
+            };
+            for some in ports.chunks(50) {
+                for p in some {
+                    let mut q = b"d1:ad2:id20:".to_vec();
+                    q.extend(am_host::util::random_bytes::<20>());
+                    q.extend(b"9:info_hash20:");
+                    q.extend(topic);
+                    q.extend(format!("4:porti{p}e5:token").as_bytes());
+                    q.extend(&token);
+                    q.extend(b"e1:q13:announce_peer1:t4:bbbb1:y1:qe");
+                    sock.send_to(&q, node).await.unwrap();
+                }
+                // Each is answered, or the DHT node dropped it.
+                for _ in some {
+                    let n = tokio::time::timeout(Duration::from_secs(5), sock.recv(&mut buf))
+                        .await
+                        .expect("an announcement is answered")
+                        .unwrap();
+                    assert!(buf[..n].windows(6).any(|w| w == b"1:y1:r"), "accepted");
+                }
+            }
+        }
+    }
+
+    /// 1,000 fake addresses among ten real ones: a node that is alone finds a real one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flooded_topic_keeps_no_new_node_out() {
+        let net = mainline::Testnet::builder(10).build().unwrap();
+        let fakes: Vec<u16> = (20_000..21_000).collect();
+        flood(&net.bootstrap, dht::topic(), &fakes).await;
+        let mut real = Vec::new();
+        for seed in 20..30 {
+            real.push(responder(seed, Vec::new(), &[]).await.1);
+        }
+        flood(&net.bootstrap, dht::topic(), &real).await;
+        let mut b = Dht::start(&net.bootstrap, true, None).unwrap();
+        let mut searches = 0;
+        let mut got = Vec::new();
+        while got.is_empty() {
+            searches += 1;
+            // One a minute while alone. Each finds one in about seven cases of eight.
+            assert!(searches <= 6, "no real node in 6 searches");
+            b.searched_again();
+            b.search(true, true);
+            for _ in 0..24 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                got.extend(b.take());
+                if !got.is_empty() {
+                    break;
+                }
+            }
+        }
+        println!("found after {searches} search(es)");
+    }
+
+    /// Fake addresses, and real nodes that know nothing, under one person's node: the
+    /// signed answer of the node that holds its mail is found.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flooded_node_is_still_found_where_its_mail_is_held() {
+        let net = mainline::Testnet::builder(10).build().unwrap();
+        let holder_key = SigningKey::from_bytes(&[40; 32]).verifying_key().to_bytes();
+        let (ben, _) = responder(41, vec![holder_key], &[]).await;
+        let (holder, port) = responder(40, Vec::new(), std::slice::from_ref(&ben)).await;
+        let id = crate::backbone::node_id(&ben.key);
+        let mut ports: Vec<u16> = (21_000..21_030).collect();
+        for seed in 50..70 {
+            ports.push(responder(seed, Vec::new(), &[]).await.1);
+        }
+        ports.push(port);
+        flood(&net.bootstrap, dht::node_topic(&id), &ports).await;
+        let mut sender = Dht::start(&net.bootstrap, true, None).unwrap();
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            sender.forget_asks();
+            sender.search_nodes([id]);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let found = sender.take();
+            let others = found.iter().filter(|(t, _)| *t != ben && *t != holder);
+            assert!(others.count() <= dht::NODE_UNPROVEN);
+            got.extend(found);
+            if got.iter().any(|(t, _)| *t == ben) {
+                break;
+            }
+        }
+        assert!(
+            got.contains(&(ben, None)),
+            "its own ticket, without the address"
+        );
+        let at = SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(
+            got.contains(&(holder, Some(at))),
+            "and where its mail is held"
+        );
+    }
+
+    #[test]
+    fn addresses_are_picked_over_many_networks() {
+        let mut all: Vec<SocketAddr> = (0..1000u32)
+            .map(|i| SocketAddr::from(([198, 51, (i >> 8) as u8, i as u8], 7400)))
+            .collect();
+        let real: Vec<SocketAddr> = (0..5u8)
+            .map(|i| SocketAddr::from(([10 + i, 1, 1, 1], 7400)))
+            .collect();
+        all.extend(&real);
+        let picked = dht::pick(all, 16);
+        assert_eq!(picked.len(), 16);
+        assert!(real.iter().all(|a| picked.contains(a)));
     }
 }

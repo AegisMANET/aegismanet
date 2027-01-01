@@ -120,6 +120,9 @@ update all your nodes. 0.1.x nodes still don't work with either.
 - A node that moves to another network updates its address on the DHT within about a minute
   or two, not after half an hour.
 - A node can have 512 connections at a time. Before, it was 64.
+- **Fake entries on the DHT do less harm.** A node that knows nobody yet asks many
+  addresses, at random and over many networks, once a minute. Made-up nodes don't push
+  nodes that it has been connected to out of its address book.
 
 ### Drivers
 
