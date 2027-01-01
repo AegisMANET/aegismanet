@@ -1,12 +1,12 @@
 # Changelog
 
-## 0.3.0
+## Not released yet
 
 Mail now works much like ordinary email: Reply all, several recipients, and mail that waits
 for someone whose node is off. Nodes with internet find each other without any setup.
 
-Nodes with 0.2.0 and 0.3.0 work together, but several changes need 0.3.0 on both sides, so
-update all your nodes. 0.1.x nodes still don't work with either.
+Nodes with 0.2.0 and this version work together, but several changes need this version on
+both sides, so update all your nodes. 0.1.x nodes still don't work with either.
 
 ### Before you update
 
@@ -40,62 +40,10 @@ update all your nodes. 0.1.x nodes still don't work with either.
   such nodes and collects its mail there when it connects. This also carries messages
   between two nodes behind home routers that can't connect to each other. At least one node
   in the mesh must be reachable from outside.
-- **Reply all works:** mail to several recipients shows everyone in To and Cc. A node with
-  0.2.0 shows these lists as part of the subject.
-- Mail to several recipients goes to all of them, or to nobody if one is refused. Before,
-  the rest could be dropped while the mail client said it was sent.
-- **Message kinds from a mail client:** start the subject with one, such as
-  `[status] Water at noon`. The mail client also shows them on received messages.
-- The [quick start](docs/quick-start.md#use-a-mail-client) explains how to set up a mail
-  client, and the addresses for people, nodes, channels, roles and nodes nearby.
-
-### Joining the mesh
-
 - **Mail reaches nodes without internet.** A node that has no internet, or has `backbone`
   off, gets mail from far away through a neighbour on its local network or radio that has
   internet. Nothing needs to be set up. The sender, the neighbour and the node that holds
   the mail need this version.
-
-## 0.3.0
-
-Mail now works much like ordinary email: Reply all, several recipients, and mail that waits
-for someone whose node is off. Nodes with internet find each other without any setup.
-
-Nodes with 0.2.0 and 0.3.0 work together, but several changes need 0.3.0 on both sides, so
-update all your nodes. 0.1.x nodes still don't work with either.
-
-### Before you update
-
-- **Nodes that you already have keep their drivers as they were.** To get the new
-  automatic behaviour, change the settings file (`am-node init` prints its path):
-  - Local network: set `kind = "lan-udp"` and `enabled = "auto"` for `lan`, and remove
-    `interface` from its settings if it is there.
-  - Internet: if there is no `backbone` driver, add one:
-
-    ```toml
-    [[drivers]]
-    name = "backbone"
-    kind = "backbone"
-    enabled = "auto"
-    ```
-
-- **If you already use `backbone`,** two things start by themselves when others can reach
-  your node from outside. It holds mail for other nodes, and, if it has a public IPv4
-  address, it is listed on the public BitTorrent lookup network (the DHT), where anyone can
-  see that address. To stop them, set `hold_mail = false` and `dht_announce = false` for
-  `backbone`.
-- **If you use `wifi-adhoc`,** update all nodes that use it together, and allow UDP port
-  4718 in the firewall. It no longer shares port 4717 with `lan`.
-- **Subjects that start with a message kind** now set it. Mail from a mail client with the
-  subject `[sos] ...` sends a real emergency message.
-
-### Mail
-
-- **Mail waits for a node that is off.** A node that others can reach from outside holds
-  mail for nodes that are switched off or behind a home router. Each node picks up to three
-  such nodes and collects its mail there when it connects. This also carries messages
-  between two nodes behind home routers that can't connect to each other. At least one node
-  in the mesh must be reachable from outside.
 - **Reply all works:** mail to several recipients shows everyone in To and Cc. A node with
   0.2.0 shows these lists as part of the subject.
 - Mail to several recipients goes to all of them, or to nobody if one is refused. Before,
@@ -111,7 +59,7 @@ update all your nodes. 0.1.x nodes still don't work with either.
   set to **Auto**. It finds other nodes on the DHT and connects to them. The node need not
   be a gateway. It asks the home router to open UDP port 7400; `port_mapping = false` for
   `backbone` stops that. For nodes to find each other this way, at least one node with
-  0.3.0 must be reachable at a public IPv4 address, or you list a peer in the settings.
+  this version must be reachable at a public IPv4 address, or you list a peer in the settings.
 - **Messages go straight to nodes far away.** When a message waits for a node that is not
   near, this node finds that node's current address and connects to it, if both have
   internet.
@@ -140,7 +88,7 @@ update all your nodes. 0.1.x nodes still don't work with either.
 - **Local network links that work one way only:** if a firewall lets a node hear another
   but not answer it, the two now use another link, or IPv4 instead of IPv6. Before, they
   kept going back to the broken link and messages waited. The log names a neighbour that
-  does not hear this node. Both nodes need 0.3.0.
+  does not hear this node. Both nodes need this version.
 - A message that gets no answer on a local network or internet link no longer holds up the
   others to that node for up to 10 minutes.
 - Security: `zbus` is updated for RUSTSEC-2026-0740 and RUSTSEC-2026-0752. They concern
