@@ -38,6 +38,8 @@ pub async fn run(node: Node, l: TcpListener, domain: String) -> std::io::Result<
             () = node.stopped() => return Ok(()),
             acc = l.accept() => {
                 let (sock, peer) = acc?;
+                // Short answers must not wait for the client's acknowledgement.
+                let _ = sock.set_nodelay(true);
                 let (node, domain) = (node.clone(), domain.clone());
                 tokio::spawn(async move {
                     if let Err(e) = session(node, sock, &domain).await {
@@ -133,8 +135,12 @@ async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<(
                         })
                     }
                     "LOGIN" => {
-                        c.say("334 VXNlcm5hbWU6").await?;
-                        let u = c.line().await?.and_then(|l| b64(&l));
+                        let u = if initial.is_empty() {
+                            c.say("334 VXNlcm5hbWU6").await?;
+                            c.line().await?.and_then(|l| b64(&l))
+                        } else {
+                            b64(initial)
+                        };
                         c.say("334 UGFzc3dvcmQ6").await?;
                         let p = c.line().await?.and_then(|l| b64(&l));
                         u.zip(p)
@@ -152,7 +158,7 @@ async fn session(node: Node, sock: TcpStream, domain: &str) -> std::io::Result<(
                     c.say("235 2.7.0 authenticated").await?;
                 } else {
                     tokio::time::sleep(Duration::from_secs(1)).await;
-                    c.say("535 5.7.8 bad credentials").await?;
+                    c.say("535 5.7.8 wrong user name or password").await?;
                 }
             }
             "MAIL" => {
@@ -275,7 +281,15 @@ fn deliver(
         .collect();
     for sub in &subs {
         if let Err(e) = node.check_submission(p, sub.clone()) {
-            return format!("554 5.7.1 sent to nobody: {e}");
+            // Mail programs put the whole mail that is answered under the answer.
+            let quotes = sub.body.len() > sub.class.max_size()
+                && sub.body.lines().any(|l| l.starts_with('>'));
+            let tip = if quotes {
+                "; remove the older text below your answer"
+            } else {
+                ""
+            };
+            return format!("554 5.7.1 sent to nobody: {e}{tip}");
         }
     }
     let total = subs.len();

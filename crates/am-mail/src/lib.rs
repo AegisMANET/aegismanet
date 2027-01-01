@@ -33,6 +33,8 @@
 //! character set that web browsers know is turned into UTF-8, and so are encoded subjects
 //! and names; mail in another one is refused.
 //!
+//! Drafts, deleted mail and read marks are kept per person: see [`folders`].
+//!
 //! Delivery state shows in the IMAP `Sent` folder as an `X-Aegis-State` header.
 //! Neither server has TLS yet, so both refuse to start on a non-loopback address unless
 //! the operator opted in (see `am_host::config`).
@@ -40,7 +42,9 @@
 #![forbid(unsafe_code)]
 
 pub mod address;
+pub mod folders;
 pub mod imap;
+pub mod mime;
 pub mod render;
 pub mod smtp;
 

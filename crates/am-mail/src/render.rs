@@ -53,6 +53,31 @@ pub fn imap_date(ms: u64) -> String {
     format!("{d:02}-{}-{y} {hh:02}:{mm:02}:{ss:02} +0000", MONTHS[m - 1])
 }
 
+/// Days since 1970-01-01, UTC.
+#[must_use]
+pub const fn day(ms: u64) -> i64 {
+    #[allow(clippy::cast_possible_wrap)]
+    let secs = (ms / 1000) as i64;
+    secs.div_euclid(86_400)
+}
+
+/// The same from a date such as `1-Feb-2027`.
+#[must_use]
+pub fn parse_day(s: &str) -> Option<i64> {
+    let mut it = s.trim().splitn(3, '-');
+    let d: i64 = it.next()?.parse().ok()?;
+    let name = it.next()?;
+    let m = MONTHS.iter().position(|m| m.eq_ignore_ascii_case(name))? + 1;
+    let y: i64 = it.next()?.parse().ok()?;
+    if !(1..=31).contains(&d) || !(1970..=9999).contains(&y) {
+        return None;
+    }
+    // Every year before this one, then day by day.
+    let leap = |y: i64| y / 4 - y / 100 + y / 400;
+    let start = (y - 1970) * 365 + leap(y - 1) - leap(1969);
+    (start..start + 366).find(|n| civil(*n) == (y, m, d))
+}
+
 fn state_name(s: &Lifecycle) -> String {
     match s {
         Lifecycle::Queued => "queued".into(),
@@ -285,6 +310,10 @@ mod tests {
             rfc5322_date(1_765_531_489_000),
             "Fri, 12 Dec 2025 09:24:49 +0000"
         );
+        assert_eq!(parse_day("29-Feb-2000"), Some(day(951_782_400_000)));
+        assert_eq!(parse_day("1-jan-1970"), Some(0));
+        assert_eq!(parse_day("31-Dec-2027").map(civil), Some((2027, 12, 31)));
+        assert_eq!(parse_day("31-Feb-2027"), None);
         assert_eq!(imap_date(951_782_400_000), "29-Feb-2000 00:00:00 +0000");
     }
 }
