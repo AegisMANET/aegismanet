@@ -1,7 +1,33 @@
 # Running am-node as a service
 
-`am-node` is a per-user daemon: it keeps its state (node id, the archives of people
-who sign in by name, messages) in the user's application data folder and listens on localhost only.
+`am-node` is a daemon. It keeps its state (node id, the archives of people who sign in by
+name, messages) in one folder and listens on localhost only.
+
+## As the installers set it up
+
+On Linux and Windows the packages run the node as a system service, which starts with the
+computer, before anyone logs in, under an account with few rights:
+
+| OS | State folder | Service | Account |
+| --- | --- | --- | --- |
+| Linux | `/var/lib/aegismanet` | `am-node.service` (`linux/am-node.service`) | `aegismanet`, in the groups for serial ports, sound and Bluetooth |
+| Windows | `%ProgramData%\AegisMANET` | `AegisMANETNode`, in the MSIX manifest | Local Service |
+
+The service runs `am-node run --service`, which makes a new node, named after the computer,
+if the folder has none. Only administrators and the service can read the folder.
+
+A new node has no owner. `am-node open`, which the menu entry runs, makes a one-time code
+and opens the page where the owner names the node and chooses a password (see
+`crates/am-host/src/setup.rs`). Only the code's hash goes to the node, into its state
+folder, so this needs an administrator: the system asks with its own window. Over SSH,
+`sudo am-node open` prints the address instead.
+
+`test-first-run.sh` goes through those steps without a browser. CI runs it after installing
+the packages.
+
+## By hand, as your own user
+
+For development, and on macOS for now:
 
 ```sh
 am-node init "Clinic north"  # writes am-node.toml into the state folder
@@ -13,7 +39,10 @@ am-node                   # runs; open http://127.0.0.1:8470/
 | --- | --- | --- |
 | macOS | `~/Library/Application Support/AegisMANET` | `launchd/org.aegismanet.node.plist` → `~/Library/LaunchAgents/`, then `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.aegismanet.node.plist` |
 | Linux | `$XDG_STATE_HOME/aegismanet` (`~/.local/state/aegismanet`) | `systemd/am-node.service` → `~/.config/systemd/user/`, then `systemctl --user enable --now am-node` |
-| Windows | `%LOCALAPPDATA%\AegisMANET` | Task Scheduler, "At log on", action `am-node.exe run`. A native Windows service needs the Service Control Manager handshake (the `windows-service` crate, MIT/Apache-2.0); not done yet |
+| Windows | `%LOCALAPPDATA%\AegisMANET` | none |
+
+The commands use your own node if you have one, and otherwise the installed one. Two nodes
+on one computer need different ports.
 
 Bluetooth and serial-port access: on macOS the first BLE use prompts for Bluetooth
 permission. The binary embeds an Info.plist with `NSBluetoothAlwaysUsageDescription`
@@ -22,7 +51,7 @@ permission. The binary embeds an Info.plist with `NSBluetoothAlwaysUsageDescript
 terminal or another app it is that app, and if that app has no Bluetooth usage
 description macOS kills `am-node` (SIGABRT, a TCC crash report) as soon as the `ble`
 driver starts. Terminal.app and iTerm2 are fine; run it as the launchd agent otherwise. On
-Linux add the user to `dialout` (serial); the `ble` driver talks to BlueZ over the system D-Bus, which current BlueZ allows for any local user (older policies want the `bluetooth` group), and the adapter must be powered (`bluetoothctl power on`); on Windows no extra
+Linux add your user to `dialout` (serial; the package does this for its own user); the `ble` driver talks to BlueZ over the system D-Bus, which current BlueZ allows for any local user (older policies want the `bluetooth` group), and the adapter must be powered (`bluetoothctl power on`); on Windows no extra
 setup is expected.
 
 Sound inputs, for the receive volume of a radio: macOS asks for microphone permission, on
@@ -38,9 +67,9 @@ leaves its package in `target/packages/`.
 
 | Package | Build on | Command | Installs |
 | --- | --- | --- | --- |
-| `.deb` | Debian or Ubuntu, with `cargo install cargo-deb --locked` | `crates/am-node/packaging/linux/build-deb.sh` | `/usr/bin/am-node` and the per-user unit `/usr/lib/systemd/user/am-node.service` |
+| `.deb` | Debian or Ubuntu, with `cargo install cargo-deb --locked` | `crates/am-node/packaging/linux/build-deb.sh` | `am-node` and `am-pass` in `/usr/bin`, the system service, its user and a menu entry. A node that one user ran with 0.3 or earlier moves into the service |
 | `.dmg` | macOS with Xcode command-line tools | `crates/am-node/packaging/macos/build-dmg.sh` (`--native` for this Mac's architecture only) | A disk image with a universal binary and `install.command`, which copies it to `/usr/local/bin` and loads the launchd agent |
-| `.msix` | Windows with the Windows SDK | `crates\am-node\packaging\windows\build-msix.ps1` (`-Target aarch64-pc-windows-msvc` for Arm) | `am-node.exe` on PATH (app execution alias), a log-on startup task that is off by default, and a firewall rule for UDP 4717 on private networks |
+| `.msix` | Windows with the Windows SDK | `crates\am-node\packaging\windows\build-msix.ps1` (`-Target aarch64-pc-windows-msvc` for Arm) | `am-node.exe` and `am-pass.exe` on PATH (app execution aliases), the service, a Start menu entry, and a firewall rule for UDP 4717 on private networks |
 | Container image | Any Docker host (amd64 or arm64), from the repository root | `docker build -f crates/am-node/packaging/docker/Dockerfile -t am-node .` | `am-node` for a gateway in the cloud, running as an unprivileged user with its state in the volume `/var/lib/aegismanet`; start it with `docker/compose.yaml` |
 
 For another architecture, pass a Rust target and a linker, for example
@@ -54,7 +83,8 @@ amd64, arm64 and armhf in a Debian 12 (bookworm) container, so the packages inst
 Raspberry Pi OS (Bookworm, 64-bit and 32-bit) and on newer Debian and Ubuntu. The armhf
 build targets ARMv7: Pi 2 and later and the Zero 2 W, not the Pi 1 or the original Zero.
 It installs each `.deb` and the x64 `.msix` on the runner and runs them (the armhf
-binary under qemu). On a `v*` tag it puts every package and a `SHA256SUMS` file on a
+binary under qemu). On amd64, arm64 and Windows x64 it also checks that the service runs and
+sets the node up as its owner would. On a `v*` tag it puts every package and a `SHA256SUMS` file on a
 draft GitHub Release, which a maintainer publishes by hand.
 
 It also builds and tests the container image on amd64 and arm64 machines, and only on a
@@ -113,9 +143,14 @@ Signing:
 
 Packaged behaviour to know about:
 
-- **Windows.** Packaged desktop apps get their `%LOCALAPPDATA%` redirected into the
-  package. The MSIX build therefore keeps its state under
-  `%LOCALAPPDATA%\Packages\AegisMANET.Node_…\LocalCache\Local\AegisMANET`, and
-  uninstalling the package deletes it. The startup task runs `am-node` in a console
-  window. A windowless service needs the native Windows service work above.
+- **Windows.** The state folder is outside the package, so it stays when the package is
+  uninstalled. Up to 0.3 the node ran in a user's own session, with its state in
+  `%LOCALAPPDATA%\Packages\AegisMANET.Node_…\LocalCache\Local\AegisMANET`. That one is not
+  moved into the service. To keep it, stop the service, copy that folder's contents over
+  `%ProgramData%\AegisMANET` as an administrator, delete the file `first-run` there, and
+  start the service.
+- **Windows.** The service writes its log to `am-node.log` in the state folder, anew at each
+  start.
+- **Linux.** A rule for polkit (`linux/60-aegismanet.rules`) lets the service change Wi-Fi
+  networks, for the ad-hoc Wi-Fi driver.
 - **Logos.** The MSIX logos in `windows/Assets` are placeholders.

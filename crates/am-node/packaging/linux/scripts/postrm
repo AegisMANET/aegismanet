@@ -1,0 +1,12 @@
+#!/bin/sh
+# Removing keeps the node's data; purging (`apt purge am-node`) deletes it.
+set -e
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+fi
+if [ "$1" = purge ]; then
+  rm -rf /var/lib/aegismanet
+  if getent passwd aegismanet > /dev/null; then
+    deluser --system aegismanet > /dev/null || true
+  fi
+fi

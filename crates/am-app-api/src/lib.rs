@@ -7,7 +7,8 @@
 //! - Every call needs `Authorization: Bearer <token>`, the session token a person gets
 //!   from `POST /persons/sign-in` (by name and password, or with their archive file).
 //!   Changes to drivers, profiles, components, the operator and people need a person
-//!   with admin rights on this node. Tokens are not cookies, so a web page on another
+//!   with admin rights on this node. Only signing in, recovering an archive and setting a
+//!   new node up (`/setup`, with a one-time code) need none. Tokens are not cookies, so a web page on another
 //!   origin cannot ride on them (no CSRF).
 //! - On a loopback address the `Host` header must name the loopback host, which stops
 //!   DNS-rebinding pages from reaching the daemon.
@@ -164,6 +165,8 @@ pub fn router(st: AppState) -> Router {
     let api = Router::new()
         .route("/status", get(h::status))
         .route("/whoami", get(h::whoami))
+        .route("/setup", get(h::setup).post(h::set_up))
+        .route("/mail", get(h::mail))
         .route("/messages", get(h::list_messages).post(h::submit))
         .route("/messages/{id}", get(h::get_message))
         .route("/forms", get(h::forms))

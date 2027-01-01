@@ -1464,7 +1464,6 @@ pub async fn create_person(
     h: HeaderMap,
     Json(b): Json<NewPersonBody>,
 ) -> R {
-    use base64::Engine as _;
     admin(&st, &h)?;
     let node = st.node.clone();
     let p = tokio::task::spawn_blocking(move || {
@@ -1479,17 +1478,86 @@ pub async fn create_person(
     })
     .await
     .map_err(|e| am_host::HostError::Refused(format!("create task: {e}")))??;
-    let handle = p.address.split('@').next().unwrap_or_default().to_string();
-    Ok(Json(json!({
+    let mut r = created_json(&p)?;
+    r["card_factor"] = b.card_factor.into();
+    r["listed"] = b.list_in_directory.into();
+    Ok(Json(r))
+}
+
+/// What to hand a person just created.
+fn created_json(p: &am_host::CreatedPerson) -> Result<serde_json::Value, am_host::HostError> {
+    use base64::Engine as _;
+    let handle = p.address.split('@').next().unwrap_or_default();
+    Ok(json!({
         "address": p.address,
         "fingerprint": p.fingerprint,
         "identity_id": p.identity_id,
         "recovery_code": p.recovery_code,
-        "card_factor": b.card_factor,
-        "listed": b.list_in_directory,
         "address_qr": am_host::qr::encode(&p.address)?,
         "file_name": format!("{handle}.aegis"),
         "archive": base64::engine::general_purpose::STANDARD.encode(&p.archive),
+    }))
+}
+
+/// Whether this is a new node that nobody has set up yet, and its name so far. Needs no
+/// token: nobody can sign in yet.
+pub async fn setup(State(st): State<AppState>) -> R {
+    let pending = st.node.setup_pending();
+    Ok(Json(json!({
+        "pending": pending,
+        "node_name": pending.then(|| st.node.config().node.name),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct SetUpBody {
+    /// The one-time code from `am-node open`.
+    code: String,
+    node_name: String,
+    #[serde(default)]
+    full_name: String,
+    /// The handle's name part.
+    name: String,
+    password: String,
+    #[serde(default = "yes")]
+    list_in_directory: bool,
+}
+
+/// Set a new node up: name it and make its owner, with admin rights. The code is the
+/// credential. Returns their session token and what [`create_person`] returns.
+pub async fn set_up(State(st): State<AppState>, Json(b): Json<SetUpBody>) -> R {
+    let node = st.node.clone();
+    let (p, signed) = tokio::task::spawn_blocking(move || {
+        node.set_up(&am_host::FirstPerson {
+            code: &b.code,
+            node_name: &b.node_name,
+            person: am_host::NewPerson {
+                full_name: &b.full_name,
+                name: &b.name,
+                password: &b.password,
+                card_factor: false,
+                list_in_directory: b.list_in_directory,
+                keep: true,
+            },
+        })
+    })
+    .await
+    .map_err(|e| am_host::HostError::Refused(format!("setup task: {e}")))??;
+    let mut r = created_json(&p)?;
+    r["token"] = signed.token.into();
+    Ok(Json(r))
+}
+
+/// What a mail client on this computer needs to read and send the caller's messages.
+pub async fn mail(State(st): State<AppState>, h: HeaderMap) -> R {
+    let p = principal(&st, &h)?;
+    let m = st.node.config().mail;
+    Ok(Json(json!({
+        "enabled": m.enabled,
+        "user": p.name,
+        "address": p.person.map(|x| x.address),
+        "imap": { "host": m.imap_listen.ip().to_string(), "port": m.imap_listen.port() },
+        "smtp": { "host": m.smtp_listen.ip().to_string(), "port": m.smtp_listen.port() },
     })))
 }
 

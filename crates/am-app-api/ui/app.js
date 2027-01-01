@@ -913,6 +913,88 @@ function addPersonForm() {
       el("label", {}, keep, " Keep the locked archive on this node")),
     go, out);
 }
+// What to type into a mail program on this computer.
+function mailSettings(m) {
+  if (!m.enabled) return "";
+  const row = (what, value) => [what, el("span", {}, el("code", {}, value), " ", el("button", { class: "act", type: "button", "aria-label": "Copy: " + what, on: { click: () => copyText(String(value)) } }, "Copy"))];
+  return el("fieldset", {}, el("legend", {}, "Connect your mail program"),
+    el("p", {}, "You can read and write messages in Thunderbird, Apple Mail, Outlook or another mail program on this computer. Add an account there, choose to set it up by hand, and fill in:"),
+    table(["", ""], [
+      row("Email address", m.address),
+      row("User name", m.user),
+      ["Password", "the one you sign in here with"],
+      row("Incoming mail (IMAP) server", m.imap.host), row("IMAP port", m.imap.port),
+      row("Outgoing mail (SMTP) server", m.smtp.host), row("SMTP port", m.smtp.port),
+      ["Connection security", "none: the mail program and the node are on the same computer"]]),
+    el("p", { class: "muted" }, "Write plain text: formatted mail and attachments are refused."));
+}
+// A new node: its owner names it and makes their identity, with the one-time code that
+// `am-node open` put in the address.
+let setupCode = "";
+async function firstRun() {
+  const m = /^#setup=([0-9a-f]+)$/.exec(location.hash);
+  if (m) { setupCode = m[1]; history.replaceState(null, "", location.pathname); }
+  const s = await fetch("/api/v1/setup").then((r) => r.json()).catch(() => ({}));
+  $("#setup-note").classList.toggle("hidden", !s.pending);
+  if (!s.pending || !setupCode) return false;
+  $("#login").classList.add("hidden");
+  $("#setup").classList.remove("hidden");
+  setupForm(s.node_name || "");
+  return true;
+}
+function setupForm(nodeName) {
+  const input = (id, attrs) => el("input", { id, size: 30, ...attrs });
+  const full = input("s-full", { autocomplete: "name", autofocus: "" });
+  const handle = input("s-handle", { size: 20, autocomplete: "off" });
+  let edited = false;
+  full.addEventListener("input", () => { if (!edited) handle.value = suggestHandle(full.value); });
+  handle.addEventListener("input", () => { edited = handle.value !== ""; });
+  const pw = input("s-pw", { type: "password", autocomplete: "new-password" });
+  const pw2 = input("s-pw2", { type: "password", autocomplete: "new-password" });
+  const node = input("s-node", { value: nodeName, maxlength: 24, autocomplete: "off" });
+  const list = el("input", { type: "checkbox" }); list.checked = true;
+  const go = el("button", { class: "act", type: "submit" }, "Set up");
+  const label = (x, text) => el("label", { for: x.id }, text);
+  const form = el("form", {}, el("fieldset", {}, el("legend", {}, "Welcome to AegisMANET"),
+    el("p", {}, "This node is running. Say who you are, and it is ready to use."),
+    el("div", { class: "formgrid" },
+      label(full, "Your name"), el("span", {}, full),
+      label(handle, "Your address"), el("span", {}, handle, el("span", { class: "muted" }, "-NNNNNN@user.aegis.mesh, with six digits that the node adds")),
+      label(pw, "New password"), el("span", {}, pw, el("span", { class: "muted" }, " at least 8 characters")),
+      label(pw2, "Password again"), el("span", {}, pw2),
+      label(node, "Name of this node"), el("span", {}, node, el("span", { class: "muted" }, " what other nodes see"))),
+    el("p", {}, el("label", {}, list, " List me in the directory, so people who know my name can find my address")),
+    go));
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (pw.value !== pw2.value) { showErr("The two passwords differ."); return; }
+    go.disabled = true; go.textContent = "Setting up…";
+    let d;
+    try {
+      const r = await fetch("/api/v1/setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+        code: setupCode, full_name: full.value, name: handle.value.trim(), password: pw.value, node_name: node.value, list_in_directory: list.checked }) });
+      d = await r.json().catch(() => ({}));
+      if (!r.ok) { showErr(r.status === 401 ? "This page is out of date. Open AegisMANET again from the applications." : d.error || r.statusText); return; }
+    } catch (x) { showErr("The node does not answer: " + x.message); return; } finally { go.disabled = false; go.textContent = "Set up"; }
+    setupCode = ""; token = d.token;
+    sessionStorage.setItem("am-token", token);
+    await setupDone(d);
+  });
+  $("#setup").replaceChildren(form);
+  full.focus();
+}
+async function setupDone(d) {
+  const mail = await api("GET", "/mail").catch(() => ({}));
+  $("#setup").replaceChildren(
+    el("fieldset", {}, el("legend", {}, "Ready"),
+      el("p", {}, "Your address: ", addressLine(d.address)),
+      el("p", {}, el("strong", {}, "Recovery code: "), el("code", {}, d.recovery_code), " ", el("button", { class: "act", on: { click: () => copyText(d.recovery_code) } }, "Copy")),
+      el("p", { class: "warn" }, "Write the recovery code down and keep it somewhere safe. It is shown only now. If this computer is lost, the code brings your address back on another one."),
+      el("p", {}, el("button", { class: "act", on: { click: () => download(d.file_name, d.archive) } }, "Download my archive"), " ", el("span", { class: "muted" }, "Optional: the file you need to sign in at other nodes. You can also get it later on My identity."))),
+    mailSettings(mail),
+    el("p", {}, el("button", { class: "act", on: { click: () => { $("#setup").classList.add("hidden"); $("#setup").replaceChildren(); start(); } } }, "Go to my messages")));
+  scrollTo(0, 0);
+}
 // Most archives open with their password alone. One made with "Also require the recovery
 // code" needs the code too; the field for it shows only once the node says so.
 const CARD_NEEDED = "This archive was made to open only with its recovery code as well as its password. Type the code from the recovery card.";
@@ -2177,7 +2259,7 @@ const views = {
       archiveForm("Keep a person's archive", "For someone who already has an identity (an .aegis file from a phone or another node) and wants to sign in here by name. They type their own password; this node checks it opens the file and does not keep it.", "/people/archive", "Keep it here", () => {}));
   },
   async me(v) {
-    const [id, am, drv] = await Promise.all([api("GET", "/persons/me/identity"), api("GET", "/amateur"), api("GET", "/drivers")]);
+    const [id, am, drv, mail] = await Promise.all([api("GET", "/persons/me/identity"), api("GET", "/amateur"), api("GET", "/drivers"), api("GET", "/mail")]);
     const onAir = am.enabled && am.own;
     const listed = el("input", { type: "checkbox" }); listed.checked = id.listed;
     listed.addEventListener("change", async () => {
@@ -2222,6 +2304,7 @@ const views = {
         onAir ? el("p", {}, "This node's amateur radio sends ", el("strong", {}, am.callsign), " on air. ", sentAs.length ? ["Packets are sent as ", sentAs, ". "] : "", "A change here changes it there too.",
           radios.length ? "" : [" An SSID can be added here once a packet radio is set up on the ", pageLink("drivers", "Drivers page"), "."])
           : me.admin ? el("p", { class: "muted" }, "To use it on air with this node's amateur radio, go to ", pageLink("policy", "Radio Policy"), ".") : ""),
+      mailSettings(mail),
       id.kept ? downloadForm() : "",
       id.kept ? passwordForm() : "",
       id.kept
@@ -2305,7 +2388,7 @@ function drawTabs() {
 const LABEL = { amateur: "amateur", emergency: "emergency", service: "directory", unlabelled: "none" };
 function pageLink(page, text) { return el("a", { href: "#/" + page }, text); }
 window.addEventListener("hashchange", () => {
-  if (!me) return;
+  if (!me) { if (location.hash.startsWith("#setup=")) firstRun(); return; }
   const p = pageInUrl();
   if (p === current) return;
   if (!pageAllowed(p) || !show(p)) history.replaceState(null, "", "#/" + current);
@@ -2657,4 +2740,4 @@ $("#r-go").addEventListener("click", async () => {
     $("#p-name").value = d.address.split("@")[0];
   } finally { $("#r-go").disabled = false; }
 });
-if (token) start();
+firstRun().then((isNew) => { if (!isNew && token) start(); });

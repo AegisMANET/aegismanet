@@ -19,7 +19,7 @@ Download the file for your computer from the
 | Computer | Use |
 | --- | --- |
 | Mac, Apple silicon or Intel | the file ending in `-macos-universal.dmg` |
-| Windows 10 (version 1809 or later) or 11, Intel or AMD | the file ending in `-windows-x64.msix` |
+| Windows 10 (version 2004 or later) or 11, Intel or AMD | the file ending in `-windows-x64.msix` |
 | Windows on Arm | the file ending in `-windows-arm64.msix` |
 | Debian 12 or later, Ubuntu 24.04 or later, Intel or AMD | the file ending in `_amd64.deb` |
 | Raspberry Pi 3, 4 or 5 with 64-bit Raspberry Pi OS (Bookworm or later), and other 64-bit Arm computers | the file ending in `_arm64.deb` |
@@ -39,8 +39,9 @@ Security**, and choose **Open Anyway**.
 
 ### Windows
 
-Double-click the file and choose **Install**. This adds the command `am-node`, which you
-run in Terminal or PowerShell. The node doesn't start by itself.
+Double-click the file and choose **Install**. Windows asks for an administrator, because the
+node runs as a service: it starts with the computer, before anyone logs in. Then open
+**AegisMANET** from the Start menu to [set up the node](#set-up-the-node).
 
 ### Debian, Ubuntu and Raspberry Pi OS
 
@@ -50,7 +51,31 @@ In the folder with the download, using the name of your file:
 sudo apt install ./am-node_*_amd64.deb
 ```
 
-This adds the command `am-node`. The node doesn't start by itself.
+The node starts at once, and from then on with the computer, before anyone logs in. Then
+open **AegisMANET** from the applications menu to [set up the node](#set-up-the-node). On a
+computer without a screen, `sudo am-node open` shows the address to open, and how to reach
+it over SSH.
+
+### Set up the node
+
+On Windows and Linux, a page opens in your browser the first time, after the computer has
+asked for an administrator's password. Fill in your name, a password and a name for the
+node, and press **Set up**. That is all: you are signed in, and the page shows:
+
+- **your address**, which you give to other people;
+- **your recovery code**: write it down, because it is shown only once;
+- **what to type into your mail program** to use the node like a mailbox. See
+  [Use a mail client](#use-a-mail-client).
+
+On a Mac, the installer has already asked for the node's name, and you sign in as `admin`.
+
+Later, open **AegisMANET** from the menu again, or <http://127.0.0.1:8470/> in the browser.
+If you forget your password, `sudo am-node token` shows how to sign in as `admin`, the
+node's own administrator. On Windows, run `am-node token` in a terminal opened with **Run as
+administrator**.
+
+The installers for Windows and Linux also add the command `am-pass`, which prints
+[boarding passes](#boarding-passes).
 
 ### Check the installation
 
@@ -263,30 +288,14 @@ First start a node on **each** computer:
 
 **Mac.** The installer has already started it. `am-node token` shows the password again.
 
-**Debian, Ubuntu and Raspberry Pi OS.** Use a different name on each computer:
-
-```sh
-am-node init "Kitchen laptop"
-am-node token
-systemctl --user enable --now am-node
-```
-
-The node now starts whenever you log in. `journalctl --user -u am-node` shows its log.
-
-**Windows.** Use a different name on each computer, and leave the last command running:
-
-```powershell
-am-node init "Kitchen laptop"
-am-node token
-am-node
-```
-
-To start the node whenever you log in, turn on **AegisMANET Node** in **Settings**,
-**Apps**, **Startup**.
+**Windows, Debian, Ubuntu and Raspberry Pi OS.** The installer has started it too.
+[Set it up](#set-up-the-node) if you haven't yet, with a different name on each computer.
+`sudo journalctl -u am-node` shows the log on Linux. On Windows it is the file
+`am-node.log` in the folder below.
 
 Then, on each computer:
 
-1. Open <http://127.0.0.1:8470/> on that computer and sign in as `admin`.
+1. Open <http://127.0.0.1:8470/> on that computer and sign in.
 2. Open **Network**. Under **Nodes in contact**, each computer lists the other within about
    10 seconds. Send messages as in step 3.
 
@@ -319,13 +328,14 @@ passes it on.
 The driver also asks your home router to open UDP port 7400, so that other nodes can
 connect to this one. `port_mapping = false` stops that.
 
-The configuration file is `am-node.toml` in this folder. `am-node init` prints its path.
+The configuration file is `am-node.toml` in this folder. On Linux and Windows only an
+administrator can open it.
 
 | System | Folder |
 | --- | --- |
-| Linux | `~/.local/state/aegismanet` |
+| Linux | `/var/lib/aegismanet` |
 | Mac | `~/Library/Application Support/AegisMANET` |
-| Windows | `LocalCache\Local\AegisMANET` in the folder of `%LOCALAPPDATA%\Packages` whose name starts with `AegisMANET.Node_` |
+| Windows | `C:\ProgramData\AegisMANET` |
 
 **Apply and Save** rewrites this file without its comments. The commented original is
 [am-node.example.toml](../crates/am-host/am-node.example.toml).
@@ -353,13 +363,14 @@ The web page has no encryption (TLS) yet, so leave it on `127.0.0.1`.
   routers. Under **Communications**, **Drivers**, add the other computer by IP address under
   **Peers by address**.
 
-For more detail in the log, set the environment variable `RUST_LOG` to `debug` and start
-the node in a terminal.
+For more detail in the log, set the environment variable `RUST_LOG` to `debug` for the
+node. On Linux, run `sudo systemctl edit am-node`, add the two lines `[Service]` and
+`Environment=RUST_LOG=debug`, and then run `sudo systemctl restart am-node`.
 
 ### Use a mail client
 
 A mail client on the same computer can send and read messages too. Set up an account by
-hand:
+hand. **My identity** shows these settings with your own name filled in:
 
 | Setting | Value |
 | --- | --- |
@@ -398,6 +409,18 @@ Everyone sees who is in To and Cc, so **Reply all** works. People in Bcc stay hi
 the others. The list counts towards the size limit of the message, and is left out if the
 mail would become too long with it. Like the text, it can be read by every node that
 carries the mail.
+
+### Boarding passes
+
+A boarding pass is a printed page that, with a short password, signs a person in at any
+node, for people without a phone. `am-pass` makes one from a person's archive, the `.aegis`
+file that **My identity** lets them download:
+
+```sh
+am-pass print ana.garcia-123456.aegis
+```
+
+`am-pass --help` lists the rest: showing, revoking and checking passes.
 
 ## 5. Add a radio
 
@@ -466,7 +489,8 @@ for a radio that overloads the input at the lowest gain.
   ARATE 48000
   ```
 
-  Run Direwolf and the node as the same user. This has not been tried with a radio on Linux
+  Run Direwolf and the node as the same user: let the node start it, or run it as the user
+  `aegismanet`. This has not been tried with a radio on Linux
   yet.
 
 ## Run a relay on a server
@@ -480,10 +504,10 @@ that are far apart. See the
 
 - **Mac:** double-click `uninstall.command` in the disk image. Your data stays in the
   folder listed in step 4.
-- **Windows:** uninstall **AegisMANET Node** in **Settings**, **Apps**. This also deletes
-  the node's data.
-- **Debian, Ubuntu and Raspberry Pi OS:** `systemctl --user disable --now am-node`, then
-  `sudo apt remove am-node`. Your data stays in the folder listed in step 4.
+- **Windows:** uninstall **AegisMANET Node** in **Settings**, **Apps**. Your data stays in
+  the folder listed in step 4.
+- **Debian, Ubuntu and Raspberry Pi OS:** `sudo apt remove am-node`. Your data stays in the
+  folder listed in step 4. `sudo apt purge am-node` deletes it too.
 
 ## What has been checked
 

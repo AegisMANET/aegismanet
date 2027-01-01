@@ -1,15 +1,25 @@
-# Per-user unit installed by the am-node .deb package.
-# Enable with: systemctl --user enable --now am-node
+# System service installed by the am-node .deb package. It starts with the computer,
+# before anyone logs in, and runs as the user aegismanet.
 [Unit]
-Description=AegisMANET host daemon
-After=network-online.target bluetooth.target
+Description=AegisMANET node
+Documentation=https://github.com/AegisMANET/aegismanet
+Wants=network-online.target
+After=network-online.target bluetooth.service
 
 [Service]
-ExecStart=/usr/bin/am-node run
+User=aegismanet
+Group=aegismanet
+StateDirectory=aegismanet
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/aegismanet
+Environment=HOME=/var/lib/aegismanet
+ExecStart=/usr/bin/am-node run --service
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
 PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

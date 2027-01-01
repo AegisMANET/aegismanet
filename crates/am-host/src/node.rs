@@ -250,6 +250,8 @@ struct Inner {
     registry: Registry,
     state_dir: PathBuf,
     config_path: Option<PathBuf>,
+    // Held while someone sets a new node up.
+    setup: Mutex<()>,
     started_ms: u64,
     cfg: RwLock<NodeConfig>,
     profiles: RwLock<ProfileSet>,
@@ -323,6 +325,7 @@ const PERSON_MAIL_EVERY_MS: u64 = 60 * 1000;
 const QUERY_LIFETIME_S: u32 = 3600;
 
 /// A person to create at the desk ([`Node::create_person`]).
+#[derive(Clone, Copy)]
 pub struct NewPerson<'a> {
     /// Full name, for people to read; may be empty.
     pub full_name: &'a str,
@@ -377,6 +380,17 @@ pub struct CreatedPerson {
     /// The sealed archive file.
     #[serde(skip)]
     pub archive: Vec<u8>,
+}
+
+/// What the owner of a new node fills in ([`Node::set_up`]).
+#[derive(Clone, Copy)]
+pub struct FirstPerson<'a> {
+    /// The one-time code from `am-node open`.
+    pub code: &'a str,
+    /// What the node is called from now on.
+    pub node_name: &'a str,
+    /// The owner. Their archive is kept here.
+    pub person: NewPerson<'a>,
 }
 
 /// A person who lost their archive, rebuilding it from their recovery card
@@ -577,6 +591,7 @@ impl Node {
                 registry,
                 state_dir,
                 config_path,
+                setup: Mutex::new(()),
                 started_ms: util::now_ms(),
                 sound: tokio::sync::watch::Sender::new(cfg.audio.clone()),
                 output: Mutex::new(std::collections::VecDeque::new()),
@@ -1669,6 +1684,49 @@ impl Node {
         }
         tracing::info!(person = %doc.handle(), "person created at the desk");
         Ok(created)
+    }
+
+    /// Whether this is a new node that nobody has set up yet (see [`crate::setup`]).
+    #[must_use]
+    pub fn setup_pending(&self) -> bool {
+        crate::setup::pending(&self.inner.state_dir)
+    }
+
+    /// Set a new node up: name it, make its owner's identity with admin rights, and sign
+    /// them in. The code works once. Blocks for key derivations (a few seconds): call it
+    /// from a blocking task.
+    ///
+    /// # Errors
+    /// [`HostError::Conflict`] if the node is set up already, [`HostError::Unauthorized`]
+    /// for a wrong code, otherwise as [`Node::set_name`] and [`Node::create_person`].
+    pub fn set_up(&self, req: &FirstPerson<'_>) -> Result<(CreatedPerson, SignedIn), HostError> {
+        // One at a time, so that a code cannot be used twice.
+        let _one = self.inner.setup.lock().expect("lock");
+        let dir = &self.inner.state_dir;
+        if !crate::setup::pending(dir) {
+            return Err(HostError::Conflict("this node is set up already".into()));
+        }
+        if !crate::setup::allowed(dir, req.code) {
+            return Err(HostError::Unauthorized);
+        }
+        let name = crate::config::normalise_node_name(req.node_name)?;
+        let created = self.create_person(&NewPerson {
+            keep: true,
+            card_factor: false,
+            ..req.person
+        })?;
+        self.set_admin(&created.identity_id, true)?;
+        let signed = self.sign_in_name(&created.address, req.person.password, None)?;
+        // Saving rewrites the file without its comments, so only for a new name.
+        if name != self.config().node.name {
+            self.set_name(&name)?;
+            if let Err(e) = self.save_config() {
+                tracing::warn!(error = %e, "could not save the node's name");
+            }
+        }
+        crate::setup::finish(dir)?;
+        tracing::info!("the node is set up");
+        Ok((created, signed))
     }
 
     /// Rebuild a person's archive from their recovery card, after the archive was lost.

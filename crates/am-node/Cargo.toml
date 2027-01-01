@@ -27,6 +27,10 @@ tracing-subscriber = { workspace = true }
 clap = { workspace = true }
 serde_json = { workspace = true }
 
+# The service handshake with Windows (MIT OR Apache-2.0).
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+
 [features]
 default = ["serial"]
 serial = ["am-transport-kiss/serial"]
@@ -38,15 +42,22 @@ maintainer = "AegisMANET maintainers <https://github.com/AegisMANET/aegismanet/i
 copyright = "AegisMANET contributors"
 section = "net"
 priority = "optional"
-depends = "$auto"
-# arecord and amixer, for the receive volume of radios on a sound card.
-recommends = "alsa-utils"
+depends = "$auto, adduser"
+# arecord and amixer, for the receive volume of radios on a sound card; the password
+# window when a new node is set up from the applications menu.
+recommends = "alsa-utils, pkexec, xdg-utils"
 extended-description = """\
-Headless AegisMANET node: the node runtime, a localhost web management UI and REST \
-API, and SMTP and IMAP adapters. Runs as a per-user systemd service."""
+AegisMANET node: carries messages over local networks, Bluetooth, radio and the \
+internet. Starts with the computer as a system service, and is managed in the browser \
+or read with a mail program. Also holds am-pass, which prints boarding passes."""
+maintainer-scripts = "packaging/linux/scripts"
 assets = [
     ["target/release/am-node", "usr/bin/", "755"],
-    ["packaging/linux/am-node.service", "usr/lib/systemd/user/am-node.service", "644"],
+    ["target/release/am-pass", "usr/bin/", "755"],
+    ["packaging/linux/am-node.service", "usr/lib/systemd/system/am-node.service", "644"],
+    ["packaging/linux/aegismanet.desktop", "usr/share/applications/aegismanet.desktop", "644"],
+    ["packaging/linux/60-aegismanet.rules", "usr/share/polkit-1/rules.d/60-aegismanet.rules", "644"],
+    ["packaging/windows/Assets/Square150x150Logo.png", "usr/share/pixmaps/aegismanet.png", "644"],
     ["../am-host/am-node.example.toml", "usr/share/doc/am-node/examples/am-node.toml", "644"],
     ["packaging/README.md", "usr/share/doc/am-node/README.md", "644"],
 ]

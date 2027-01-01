@@ -1,0 +1,65 @@
+#!/bin/sh
+# Sets up the system service: its user, an existing node of 0.3 or earlier, and the start.
+set -e
+state=/var/lib/aegismanet
+
+# Up to 0.3 each user ran a node of their own, started at log-in. Move such a node into
+# the service, so that it keeps its key, people and messages.
+adopt() {
+  found=""
+  many=""
+  while IFS=: read -r user _ uid _ _ home _; do
+    [ "$uid" -ge 1000 ] 2>/dev/null || continue
+    [ -L "$home/.config/systemd/user/default.target.wants/am-node.service" ] || continue
+    [ -f "$home/.local/state/aegismanet/am-node.toml" ] || continue
+    [ -z "$found" ] || many=yes
+    found="$user"
+    found_home="$home"
+  done <<USERS
+$(getent passwd)
+USERS
+  [ -n "$found" ] || return 0
+  if [ -n "$many" ]; then
+    echo "am-node: several users have a node of their own, so none was moved into the service." >&2
+    echo "am-node: stop them with 'systemctl --user disable --now am-node', or they get in its way." >&2
+    return 0
+  fi
+  echo "am-node: moving the node of $found to $state"
+  systemctl --user --machine="$found@" stop am-node.service 2>/dev/null || true
+  rm -f "$found_home/.config/systemd/user/default.target.wants/am-node.service"
+  install -d -m 0700 -o aegismanet -g aegismanet "$state"
+  # Each side reads and writes with its own rights only.
+  old="$found_home/.local/state/aegismanet"
+  copy=$(mktemp)
+  runuser -u "$found" -- tar -C "$old" -cf - . > "$copy"
+  runuser -u aegismanet -- tar -C "$state" --no-same-owner -xf - < "$copy"
+  rm -f "$copy"
+  # Two running copies of one node would confuse the mesh, so the old one gets out of the way.
+  runuser -u "$found" -- mv "$old" "$old.moved"
+  echo "am-node: the old files are in $old.moved; delete them once all is well."
+}
+
+if [ "$1" = configure ]; then
+  if ! getent passwd aegismanet > /dev/null; then
+    adduser --system --group --home "$state" --no-create-home \
+      --gecos "AegisMANET node" aegismanet > /dev/null
+  fi
+  # Serial ports and sound cards of radios, Bluetooth, and push-to-talk lines.
+  for group in dialout audio bluetooth plugdev gpio; do
+    if getent group "$group" > /dev/null; then
+      adduser aegismanet "$group" > /dev/null
+    fi
+  done
+  [ -e "$state/am-node.toml" ] || adopt
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    systemctl enable am-node.service
+    systemctl restart am-node.service
+    if [ -e "$state/first-run" ] || [ ! -e "$state/am-node.toml" ]; then
+      echo
+      echo "AegisMANET is running. To set it up, open AegisMANET from your applications,"
+      echo "or run: sudo am-node open"
+      echo
+    fi
+  fi
+fi
