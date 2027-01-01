@@ -2345,7 +2345,7 @@ const views = {
       el("p", { class: "muted" }, "Give people this whole address, number included: other people may have chosen the same name. They can scan the code below with the AegisMANET app or copy it from here."),
       qrCanvas(id.address_qr),
       table(["", ""], [["Sign-in name", id.handle], ["Fingerprint", id.fingerprint], ["Signed in until", new Date(me.person.expires_min * 60000).toLocaleString()]]),
-      id.node_admin ? el("p", { class: "muted" }, "You are this node's own admin. This address reaches you by node id; it is never listed in a directory nor sent to the gateways.") : el("fieldset", {}, el("legend", {}, "Directory"),
+      id.node_admin ? el("p", { class: "muted" }, "You are this node's own admin. This address reaches you by node id; it is never listed in a directory nor sent to other nodes.") : el("fieldset", {}, el("legend", {}, "Directory"),
         el("label", {}, listed, " List me in the directory, so people who know my name can find my address"),
         el("p", { class: "muted" }, "Your choice. It goes to the gateways, which share it across the mesh: anyone can then look up your name and see the addresses, full names and fingerprints listed under it. A node off the internet sends it over the mesh when it reaches a gateway. Gateway administrators can also change your listing, for example if you cannot come back.")),
       el("fieldset", {}, el("legend", {}, "Amateur callsign"),
@@ -2381,11 +2381,11 @@ const views = {
           el("button", { class: "act", on: { click: () => composeMessage("person", r.address) } }, "Message")]))
         : el("p", {}, "Nobody listed under " + name + ". The person may not have signed in where this node can see, or chose not to be listed: ask them for their full address."));
       if (rs.length > 1) out.prepend(el("p", { class: "warn" }, rs.length + " people chose this name. Check the fingerprint with the person before you rely on one."));
-      if (asked) out.append(el("p", { class: "muted" }, "Also asked the gateways over the mesh. Their answers can take minutes to come back over the mesh: look up the same name again later."));
+      if (asked) out.append(el("p", { class: "muted" }, "Also asked the nodes that keep the list of people. Over the internet the answer takes seconds, over radio it can take minutes: look up the same name again then."));
     };
     q.addEventListener("keydown", (e) => { if (e.key === "Enter") find(); });
     v.replaceChildren(
-      el("p", {}, "Find someone's full address from their name. People listed at any node appear once a gateway has heard of them. A node that is not a gateway asks the gateways over the mesh."),
+      el("p", {}, "Find someone's full address from their name. Anyone listed at any node can be found from every node that is connected to the mesh, over the internet or by radio."),
       q, " ", el("button", { class: "act", on: { click: find } }, "Look up"), out);
   },
   async events() { drawLog(); },

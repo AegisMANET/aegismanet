@@ -21,7 +21,6 @@ extern crate alloc;
 pub mod beacon;
 pub mod book;
 mod catalog;
-pub mod dir;
 pub mod diversity;
 mod endpoint;
 mod record;
@@ -32,7 +31,6 @@ pub mod ticket;
 pub use am_trust::{Credential, PublicKey, Signature, MAX_CHAIN};
 pub use book::{AddressBook, BookEntry};
 pub use catalog::{Catalog, Entry, Policy, Refused, DEFAULT_MAX_SKEW};
-pub use dir::{DirBody, DirRecord, Listing};
 pub use endpoint::{endpoints, BadEndpoint, Endpoint, Reach};
 pub use record::{
     Egress, Record, RecordBody, RecordError, MAX_ENDPOINTS, MAX_ENDPOINT_LEN, MAX_REGIONS,

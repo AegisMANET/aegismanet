@@ -8,27 +8,28 @@
 //! The node keeps an entry for each person who signed in here or was created at this
 //! node's desk. Whether the entry is **listed** (found by lookups) is the person's
 //! choice: the box is ticked at sign-in and at the desk, and the person can untick it
-//! then or later from their profile. A gateway's admins may also list, unlist, rename or
-//! remove an entry: gateways are trusted nodes, and the person may never come back to
-//! this one to change it themselves.
+//! then or later from their profile. The node's admins may also list, unlist, rename or
+//! remove the entry of a person here: the person may never come back to this node to change
+//! it themselves.
 //!
 //! A lookup by name returns every listed person whose name part or full name matches,
 //! with the fingerprint of each identity, so the one asking can tell them apart or check
 //! with the person. An entry lapses [`DIRECTORY_DAYS`] after the person last signed in
 //! here (or was created here).
 //!
-//! **Sharing.** On a serving gateway the backbone driver publishes each local entry as
-//! a record signed by the gateway, and reconciles the records with other gateways, so
-//! a lookup at any gateway also finds people listed at the others. Those records are
-//! held here as [`SharedEntry`]; for each identity the newest record or local entry
-//! wins, so unlisting spreads as listing did. Lookups say where each person was listed.
+//! **Sharing.** Nodes that hold mail for others, and gateways, keep the list of everyone. On
+//! these the backbone driver publishes each local entry as a record signed by the person and
+//! their node (see [`crate::listing`]), and reconciles the records with the others, so a
+//! lookup at any of them finds everyone. Those records are held here as [`SharedEntry`]; for
+//! each identity the newest record or local entry wins, so unlisting spreads as listing did.
+//! Lookups say where each person's mail goes. An entry without the person's signature, from
+//! before this version, is shared once they sign in again.
 //!
-//! **Nodes off the backbone.** A person is one person everywhere, wherever they signed
-//! in. A node that is not a gateway sends each person's choice, signed by the person, to
-//! the gateways over the mesh (see [`crate::dirmsg`]); a gateway keeps it as one of its
-//! own entries, noting the node it came from in [`DirectoryEntry::via`], and shares it.
-//! Such a node asks the gateways when someone looks up a name and holds their answers
-//! for [`HEARD_MINUTES`]. Its admins' changes stay on the node: admin rights are local.
+//! **Other nodes.** A person is one person everywhere, wherever they signed in. Any other
+//! node sends each person's choice, signed by the person, to some that keep the list (see
+//! [`crate::dirmsg`]). They note the node it came from in [`DirectoryEntry::via`], and share
+//! the entry once that node has named them as the way to the person. Such a node asks them
+//! when someone looks up a name, and holds their answers for [`HEARD_MINUTES`].
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -38,12 +39,17 @@ use am_identity::Handle;
 use serde::{Deserialize, Serialize};
 
 use crate::error::HostError;
+use crate::listing::{pass_key, DirRecord, Edit, Route, Said};
 use crate::util;
 
 /// Days an entry stays after the person last signed in.
 pub const DIRECTORY_DAYS: u32 = 30;
 /// Most results one lookup returns.
 pub const MAX_RESULTS: usize = 20;
+/// Most people registered from other nodes that a node keeps. Those it has stay.
+const REGISTERED_MAX: usize = 5_000;
+/// Most shared records that a node keeps. Those it has stay.
+const SHARED_MAX: usize = 100_000;
 /// Longest full name, in characters.
 pub const MAX_FULL_NAME: usize = 100;
 
@@ -86,19 +92,27 @@ pub struct DirectoryEntry {
     /// person signed in at a node off the backbone; empty when they signed in here.
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub via: String,
+    /// What the person said about it, signed ([`Said`], hex).
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub said: String,
+    /// The way there that the person's node signed ([`Route`], hex): at a gateway, for an
+    /// entry from another node; at that node, the last one it made.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub route: String,
 }
 
-/// A directory record from a gateway (this one included), as the backbone driver
-/// checked it.
+/// A directory record (from this node or another), checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedEntry {
     /// Identity id.
     pub identity: [u8; 16],
-    /// Newer wins (the publisher's clock, unix seconds).
-    pub seq: u64,
+    /// When the person said it, unix seconds; newer wins.
+    pub said_s: u64,
+    /// When their node made the way there, unix seconds; for the same words, newer wins.
+    pub route_s: u64,
     /// When it lapses, unix minutes.
     pub expires_min: u32,
-    /// Listed; when not, the fields below are empty.
+    /// Listed.
     pub listed: bool,
     /// Address, from the identity document.
     pub address: String,
@@ -106,10 +120,30 @@ pub struct SharedEntry {
     pub fingerprint: String,
     /// Full name.
     pub full_name: String,
-    /// Publishing gateway's key.
-    pub publisher: [u8; 32],
+    /// The keys of the nodes that take the person's mail, best first.
+    pub relays: Vec<[u8; 32]>,
+    /// The person's identity document, encoded.
+    pub doc: Vec<u8>,
     /// The signed record, as it travels.
     pub record: Vec<u8>,
+}
+
+impl SharedEntry {
+    /// One number that grows with each newer record of a person, for reconciliation.
+    #[must_use]
+    pub fn order(&self) -> u64 {
+        const BITS: u32 = 24;
+        let after = self.route_s.saturating_sub(self.said_s);
+        (self.said_s << BITS) | after.min((1 << BITS) - 1)
+    }
+
+    /// Where the person's mail goes: the best relay, `None` if this node is one.
+    fn way(&self, me: &[u8; 32]) -> Option<[u8; 32]> {
+        if self.relays.contains(me) {
+            return None;
+        }
+        self.relays.first().copied()
+    }
 }
 
 fn is_zero64(v: &u64) -> bool {
@@ -148,7 +182,28 @@ impl DirectoryEntry {
             forgotten: false,
             at: String::new(),
             via: String::new(),
+            said: String::new(),
+            route: String::new(),
         }
+    }
+
+    /// What the person said, if it is here.
+    #[must_use]
+    pub fn said(&self) -> Option<Said> {
+        Said::decode(&util::unhex_vec(&self.said)?)
+    }
+
+    /// What an admin here changed about what the person `said`, if anything.
+    pub(crate) fn edit_of(&self, said: &Said) -> Option<Edit> {
+        let listed = self.listed && !self.forgotten;
+        (listed != said.listed || (listed && self.full_name != said.full_name)).then(|| Edit {
+            listed,
+            full_name: if listed {
+                self.full_name.clone()
+            } else {
+                String::new()
+            },
+        })
     }
 
     /// The entry as a lookup shows it: address, fingerprint and full name.
@@ -264,6 +319,9 @@ impl PersonDirectory {
                 entry.identity_doc.clone_from(&old.identity_doc);
             }
             entry.changed_s = old.changed_s;
+            if entry.said.is_empty() && old.via.is_empty() {
+                entry.said.clone_from(&old.said);
+            }
         }
         if entry.full_name.is_empty() {
             // A full name given at another gateway's desk follows the person here.
@@ -294,7 +352,7 @@ impl PersonDirectory {
     /// On a gateway: take in a person's checked registration, sent from node `via` off
     /// the backbone. `entry.changed_s` is the registration's time; an older one than
     /// the entry held (or a record shared by another gateway) is ignored. Returns
-    /// whether it was taken.
+    /// whether the entry held now is this one.
     pub fn record_registration(&self, mut entry: DirectoryEntry, via: &str) -> bool {
         entry.via = via.to_string();
         entry.at.clear();
@@ -305,14 +363,17 @@ impl PersonDirectory {
         let seq = entry.changed_s;
         if util::unhex::<16>(&entry.identity_id)
             .and_then(|id| self.shared_seq(&id))
-            .is_some_and(|s| s >= seq)
+            .is_some_and(|s| s > seq)
         {
             return false;
         }
         let mut e = self.entries.write().expect("lock");
-        if e.get(&entry.identity_id)
-            .is_some_and(|o| o.changed_s >= seq)
-        {
+        if let Some(o) = e.get(&entry.identity_id) {
+            if o.changed_s >= seq {
+                // The same once more: the person's node may have missed the answer.
+                return o.changed_s == seq && o.via == entry.via && o.said == entry.said;
+            }
+        } else if e.values().filter(|o| !o.via.is_empty()).count() >= REGISTERED_MAX {
             return false;
         }
         entry.seen_min = u32::try_from(seq / 60).unwrap_or(u32::MAX).min(now);
@@ -371,14 +432,81 @@ impl PersonDirectory {
         }
     }
 
-    /// Move an entry's change time forward to `seq` (when a registration had to be
-    /// dated later than the change), so the next change still comes after it.
-    pub fn advance(&self, identity_id: &str, seq: u64) {
+    /// Keep what a person here said about their listing.
+    pub fn set_said(&self, identity_id: &str, said: &Said) {
         let mut e = self.entries.write().expect("lock");
-        if let Some(entry) = e.get_mut(identity_id).filter(|x| x.changed_s < seq) {
-            entry.changed_s = seq;
+        if let Some(entry) = e.get_mut(identity_id) {
+            entry.said = util::hex(&said.encode());
+            entry.route.clear();
+            entry.changed_s = entry.changed_s.max(said.seq);
             self.save(&e);
         }
+    }
+
+    /// Keep the way to a person that their node signed.
+    pub fn set_route(&self, identity_id: &str, route: &Route) {
+        let mut e = self.entries.write().expect("lock");
+        if let Some(entry) = e.get_mut(identity_id) {
+            entry.route = util::hex(&route.encode());
+            self.save(&e);
+        }
+    }
+
+    /// Share the entries of this node that changed: those of people here, with mail to
+    /// `me`, signed with the pass keys of `secret`; and those from other nodes that named
+    /// this one in the way there. Returns whether there were any.
+    pub fn publish(&self, secret: &[u8; 32], me: [u8; 32]) -> bool {
+        self.publish_at(secret, me, now_s())
+    }
+
+    fn publish_at(&self, secret: &[u8; 32], me: [u8; 32], now: u64) -> bool {
+        let mut any = false;
+        for e in self.local() {
+            let Some(said) = e.said() else { continue };
+            let held = self
+                .shared
+                .read()
+                .expect("lock")
+                .get(&said.identity)
+                .cloned();
+            if held.as_ref().is_some_and(|h| h.said_s > said.seq) {
+                continue;
+            }
+            let held = held.filter(|h| h.said_s == said.seq);
+            let route = if e.via.is_empty() {
+                let edit = e.edit_of(&said);
+                let listed = edit.as_ref().map_or(said.listed, |x| x.listed);
+                if held.as_ref().is_some_and(|h| {
+                    h.relays == [me]
+                        && h.listed == listed
+                        && (!listed || h.full_name == e.full_name)
+                }) {
+                    continue;
+                }
+                let at = held.map_or(0, |h| h.route_s + 1).max(now).max(said.seq);
+                let pass = pass_key(secret, &said.identity);
+                Route::sign(&pass, &said, at, vec![me], edit)
+            } else {
+                match util::unhex_vec(&e.route).and_then(|b| Route::decode(&b)) {
+                    Some(r) if held.is_none_or(|h| h.route_s < r.at) => r,
+                    _ => continue,
+                }
+            };
+            let doc = self.doc_of(&said.identity).unwrap_or_default();
+            let mut rec = DirRecord {
+                said,
+                route,
+                doc: Vec::new(),
+            };
+            if rec.listed() {
+                rec.doc.clone_from(&doc);
+            } else if self.shared_doc(&rec.said.identity).is_none() {
+                // Nobody has been told of them.
+                continue;
+            }
+            any |= rec.check(Some(&doc), now).is_some_and(|x| self.offer(x));
+        }
+        any
     }
 
     /// List or unlist a person. Returns whether they have an entry.
@@ -497,16 +625,20 @@ impl PersonDirectory {
                 continue;
             }
             let id = util::hex(&s.identity);
-            if best.get(&id).is_some_and(|(seq, _)| *seq >= s.seq) {
+            if let Some((seq, e)) = best.get_mut(&id).filter(|(seq, _)| *seq >= s.said_s) {
+                // An admin of the person's node may have changed the listing since they
+                // registered here.
+                if *seq == s.said_s && !e.via.is_empty() {
+                    e.listed = s.listed;
+                    e.full_name.clone_from(&s.full_name);
+                }
                 continue;
             }
             let mut e = DirectoryEntry::new(&s.address, &s.fingerprint, &id, s.listed);
             e.full_name.clone_from(&s.full_name);
-            e.seen_min = u32::try_from(s.seq / 60).unwrap_or(u32::MAX);
-            if s.publisher != me {
-                e.at = util::hex(&s.publisher);
-            }
-            best.insert(id, (s.seq, e));
+            e.seen_min = u32::try_from(s.said_s / 60).unwrap_or(u32::MAX);
+            e.at = s.way(&me).map(|k| util::hex(&k)).unwrap_or_default();
+            best.insert(id, (s.said_s, e));
         }
         for (id, h) in self.heard.read().expect("lock").iter() {
             if h.until_min < now || best.get(id).is_some_and(|(seq, _)| *seq >= h.seq) {
@@ -567,11 +699,12 @@ impl PersonDirectory {
         let me = *self.me.read().expect("lock");
         if let Some(s) = util::unhex::<16>(identity_id)
             .and_then(|id| self.shared.read().expect("lock").get(&id).cloned())
-            .filter(|s| s.publisher != me && s.expires_min >= now)
+            .filter(|s| s.expires_min >= now)
         {
-            if best.as_ref().is_none_or(|(seq, _)| s.seq > *seq) {
-                let gateway = util::hex(&am_crypto::node_id_of(&s.publisher));
-                best = Some((s.seq, gateway));
+            if best.as_ref().is_none_or(|(seq, _)| s.said_s > *seq) {
+                if let Some(k) = s.way(&me) {
+                    best = Some((s.said_s, util::hex(&am_crypto::node_id_of(&k))));
+                }
             }
         }
         if let Some(h) = self.heard.read().expect("lock").get(identity_id) {
@@ -594,6 +727,8 @@ impl PersonDirectory {
                 .keys()
                 .map(|k| util::hex(k)),
         );
+        // Neighbours that asked through this node send their mail for these people here.
+        all.extend(self.heard.read().expect("lock").keys().cloned());
         all.into_iter().collect()
     }
 
@@ -615,7 +750,7 @@ impl PersonDirectory {
             .collect()
     }
 
-    /// `(key, seq)` of the shared records, sorted by key, for reconciliation. The key is
+    /// `(key, order)` of the shared records, sorted by key, for reconciliation. The key is
     /// the identity id followed by 16 zero bytes.
     #[must_use]
     pub fn shared_items(&self) -> Vec<([u8; 32], u64)> {
@@ -626,37 +761,71 @@ impl PersonDirectory {
             .map(|s| {
                 let mut k = [0u8; 32];
                 k[..16].copy_from_slice(&s.identity);
-                (k, s.seq)
+                (k, s.order())
             })
             .collect()
     }
 
-    /// The shared record for a reconciliation key.
+    /// The order and the shared record for a reconciliation key.
     #[must_use]
-    pub fn shared_record(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
+    pub fn shared_record(&self, key: &[u8; 32]) -> Option<(u64, Vec<u8>)> {
         let mut id = [0u8; 16];
         id.copy_from_slice(&key[..16]);
         self.shared
             .read()
             .expect("lock")
             .get(&id)
-            .map(|s| s.record.clone())
+            .map(|s| (s.order(), s.record.clone()))
     }
 
-    /// The `seq` of the shared record for an identity.
+    /// The identity document that came with the shared record for an identity.
+    #[must_use]
+    pub fn shared_doc(&self, identity: &[u8; 16]) -> Option<Vec<u8>> {
+        self.shared
+            .read()
+            .expect("lock")
+            .get(identity)
+            .map(|s| s.doc.clone())
+    }
+
+    /// The newest identity document here for an identity, encoded: of this node's entry or
+    /// the shared record.
+    #[must_use]
+    pub fn doc_of(&self, identity: &[u8; 16]) -> Option<Vec<u8>> {
+        let own = self
+            .entries
+            .read()
+            .expect("lock")
+            .get(&util::hex(identity))
+            .and_then(|e| util::unhex_vec(&e.identity_doc));
+        let version = |b: &Vec<u8>| am_identity::IdentityDoc::decode(b).map_or(0, |d| d.version());
+        [own, self.shared_doc(identity)]
+            .into_iter()
+            .flatten()
+            .filter(|d| !d.is_empty())
+            .max_by_key(version)
+    }
+
+    /// When the person spoke, in the shared record for an identity.
     #[must_use]
     pub fn shared_seq(&self, identity: &[u8; 16]) -> Option<u64> {
         self.shared
             .read()
             .expect("lock")
             .get(identity)
-            .map(|s| s.seq)
+            .map(|s| s.said_s)
     }
 
     /// Take in a checked record. Returns whether it was newer than what was held.
     pub fn offer(&self, entry: SharedEntry) -> bool {
         let mut sh = self.shared.write().expect("lock");
-        if sh.get(&entry.identity).is_some_and(|s| s.seq >= entry.seq) {
+        if sh
+            .get(&entry.identity)
+            .is_some_and(|s| s.order() >= entry.order())
+        {
+            return false;
+        }
+        if sh.len() >= SHARED_MAX && !sh.contains_key(&entry.identity) {
             return false;
         }
         sh.insert(entry.identity, entry);
@@ -773,15 +942,17 @@ mod tests {
         assert_eq!(d.whereabouts(&id), None);
         assert!(d.record_registration(at(s - 200), "aa"));
         assert_eq!(d.whereabouts(&id).as_deref(), Some("aa"));
-        let shared = |seq, publisher| SharedEntry {
+        let shared = |said_s, relay| SharedEntry {
             identity: [7; 16],
-            seq,
+            said_s,
+            route_s: said_s,
             expires_min: now + 100,
             listed: true,
             address: "jane-123456@user.aegis.mesh".into(),
             fingerprint: "fp".into(),
             full_name: String::new(),
-            publisher,
+            relays: vec![relay],
+            doc: Vec::new(),
             record: Vec::new(),
         };
         d.offer(shared(s - 250, [3; 32]));

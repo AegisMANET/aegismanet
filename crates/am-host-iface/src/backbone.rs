@@ -56,6 +56,11 @@
 //! and open bundles, and hands them, with whether it is serving, to the router through
 //! the shared [`am_host::gateway::GatewayDirectory`].
 //!
+//! **People.** A node that holds mail for others, or serves as a gateway, keeps the list of
+//! people ([`am_host::directory`]) and reconciles it with every connected node that does too,
+//! in the same round. The driver names up to three of those to the rest of the node, first
+//! the ones that hold its mail, for registering the people here and for lookups.
+//!
 //! **Connections.** It keeps connections to the seeds, to the exits it chose, and to
 //! three more gateways from the catalog for sync: the nearest by key, which stays the
 //! same, and two chosen for spread over organisations and areas, which turn over every
@@ -135,7 +140,7 @@
 //! records are still stored and synced, so gateways with different settings keep one
 //! catalog.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -147,8 +152,7 @@ use am_catalog::book::RETAIN_DAYS;
 use am_catalog::diversity::{Candidate, CrossCheck, Summary};
 use am_catalog::sync::Message;
 use am_catalog::{
-    AddressBook, BookEntry, Catalog, DirBody, DirRecord, Egress, Endpoint, Listing, Minutes,
-    Policy, Reach, Record, RecordBody,
+    AddressBook, BookEntry, Catalog, Egress, Endpoint, Minutes, Policy, Reach, Record, RecordBody,
 };
 use am_geo::Cell;
 use am_host::caps::{InterfaceKind, LinkCapabilities};
@@ -450,10 +454,14 @@ const CREDENTIAL_FILE: &str = "gateway-credential";
 
 const SYNC_MESSAGE: u8 = 1;
 const SYNC_RECORD: u8 = 2;
-/// Person directory reconciliation and records ride the same frames. Gateways that do
-/// not know these kinds ignore them.
-const DIR_MESSAGE: u8 = 3;
-const DIR_RECORD: u8 = 4;
+/// Person directory reconciliation and records ([`am_host::listing::DirRecord`]) ride the
+/// same frames. Kinds 3 and 4 were the same with records that the gateway signed.
+const DIR_MESSAGE: u8 = 12;
+const DIR_RECORD: u8 = 13;
+/// How long records of people that were not taken from a peer are not asked for again there,
+/// and the most of them.
+const UNREAD_FOR: Duration = Duration::from_secs(3600);
+const UNREAD_MAX: usize = 100_000;
 /// A catalog summary ([`am_catalog::diversity::Summary`]) sent after each sync round,
 /// for the cross-check.
 const SYNC_SUMMARY: u8 = 5;
@@ -525,8 +533,6 @@ const TICKETS_HELD: usize = 256;
 const REGIONAL_PEERS: usize = 2;
 /// How often tickets are exchanged with each connected gateway.
 const EXCHANGE_EVERY: Duration = Duration::from_secs(10 * 60);
-/// Days a published directory record lives after the person last signed in.
-const DIR_DAYS: u32 = am_host::directory::DIRECTORY_DAYS;
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -606,8 +612,6 @@ struct State {
     checking: Option<tokio::task::JoinHandle<()>>,
     check_slot: Arc<std::sync::Mutex<Option<Checked>>>,
     last_report: Option<DriverStatus>,
-    /// Directory entries published, by identity id (hex): the `changed_s` published.
-    published: HashMap<String, u64>,
     /// Every gateway known, kept long after its record lapses.
     book: AddressBook,
     book_path: std::path::PathBuf,
@@ -672,6 +676,9 @@ struct State {
     hold: Option<bool>,
     /// How connected nodes that hold mail for others are reached ([`SYNC_HOLDS`]).
     holders: HashMap<Key, u8>,
+    /// Records of people that this node did not take, with their order, by the peer that
+    /// sent them, since when.
+    unread: HashMap<Key, (tokio::time::Instant, BTreeMap<Key, u64>)>,
     /// What this node last told each connected node about that.
     told: HashMap<Key, u8>,
     /// The nodes that hold this node's mail.
@@ -873,13 +880,77 @@ impl State {
         self.tickets.values().filter(|t| self.names_me(t))
     }
 
-    /// What to tell `to` about holding its mail ([`SYNC_HOLDS`]).
-    fn holds_for(&self, to: &Key) -> u8 {
-        let how = match self.hold {
+    /// The order that `peer` gave for a record of a person that this node did not take.
+    fn unread_from(&self, peer: &Key, person: &Key) -> Option<u64> {
+        self.unread.get(peer)?.1.get(person).copied()
+    }
+
+    /// The list of people for reconciling with `peer`: what this node has, and what it did
+    /// not take from that peer.
+    fn people_items(&self, ctx: &DriverContext, peer: &Key) -> Vec<(Key, u64)> {
+        let have = ctx.directory.shared_items();
+        let Some((_, unread)) = self.unread.get(peer) else {
+            return have;
+        };
+        let mut all: BTreeMap<Key, u64> = have.into_iter().collect();
+        for (k, order) in unread {
+            let o = all.entry(*k).or_default();
+            *o = (*o).max(*order);
+        }
+        all.into_iter().collect()
+    }
+
+    /// How others reach this node to leave and collect mail; 0 if it holds none.
+    fn holds_mail(&self) -> u8 {
+        match self.hold {
             Some(false) => 0,
             Some(true) => HOLDS_V6 | HOLDS_V4,
             None => holds(self.checked.as_ref()),
-        };
+        }
+    }
+
+    /// Whether this node keeps the list of people: it holds mail for others, or it is a
+    /// gateway with its record in the catalog.
+    fn lists_people(&self) -> bool {
+        self.holds_mail() != 0 || self.catalog.get(&self.me).is_some()
+    }
+
+    /// Whether `key` keeps the list of people, as far as this node can tell.
+    fn is_list_keeper(&self, key: &Key) -> bool {
+        self.is_holder(key) || (self.catalog.get(key).is_some() && self.bb.connected(key))
+    }
+
+    /// Connected nodes that keep the list of people, best first: those that hold this
+    /// node's mail, then others, in an order that differs from node to node.
+    fn list_keepers(&self) -> Vec<[u8; 16]> {
+        let mut others: Vec<Key> = self
+            .links
+            .keys()
+            .filter(|k| self.is_list_keeper(k))
+            .copied()
+            .collect();
+        others.sort_unstable_by_key(|k| {
+            let mut mixed = *k;
+            for (m, b) in mixed.iter_mut().zip(self.me) {
+                *m ^= b;
+            }
+            mixed
+        });
+        let mut all: Vec<Key> = self.keepers.named().filter(|k| self.is_holder(k)).collect();
+        for k in others {
+            if !all.contains(&k) {
+                all.push(k);
+            }
+        }
+        all.iter()
+            .take(am_host::listing::MAX_RELAYS)
+            .map(node_id)
+            .collect()
+    }
+
+    /// What to tell `to` about holding its mail ([`SYNC_HOLDS`]).
+    fn holds_for(&self, to: &Key) -> u8 {
+        let how = self.holds_mail();
         if self.links.len() > HOLD_LINKS && !self.tickets.get(to).is_some_and(|t| self.names_me(t))
         {
             return 0;
@@ -1108,7 +1179,6 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         checking: None,
         check_slot: Arc::default(),
         last_report: None,
-        published: HashMap::new(),
         book,
         book_path,
         credential_path: ctx.state_dir.join(CREDENTIAL_FILE),
@@ -1146,6 +1216,7 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         redialed_at: None,
         hold: cfg.hold_mail,
         holders: HashMap::new(),
+        unread: HashMap::new(),
         told: HashMap::new(),
         listed: BTreeSet::new(),
         keepers: Keepers::load(&ctx.state_dir.join(KEEPERS_FILE)),
@@ -1181,6 +1252,8 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         g.uplink = false;
         g.exits.clear();
         g.keeps.clear();
+        g.lists_people = false;
+        g.list_keepers.clear();
         g.endpoints.clear();
     }
     for (_, id) in st.links.drain() {
@@ -1308,15 +1381,24 @@ async fn sync_in(st: &mut State, ctx: &DriverContext, from: Key, b: &[u8]) {
                 }
             }
         }
-        // Directory records only between gateways we know: they come from the catalog.
-        DIR_MESSAGE if st.known(&from) => {
+        // The list of people, between nodes that keep it. Who passes an entry on does not
+        // matter: the person signed it.
+        DIR_MESSAGE if st.known(&from) && st.lists_people() => {
             let Ok(msg) = Message::decode(body) else {
                 return;
             };
-            let step = am_catalog::sync::step(&ctx.directory.shared_items(), &msg);
+            let step = am_catalog::sync::step(&st.people_items(ctx, &from), &msg);
             for k in &step.send {
-                if let Some(rec) = ctx.directory.shared_record(k) {
+                if let Some((order, rec)) = ctx.directory.shared_record(k) {
+                    if st
+                        .unread_from(&from, k)
+                        .is_some_and(|theirs| theirs >= order)
+                    {
+                        continue;
+                    }
                     let mut f = vec![DIR_RECORD];
+                    f.extend_from_slice(k);
+                    f.extend_from_slice(&order.to_be_bytes());
                     f.extend_from_slice(&rec);
                     let _ = st.bb.send(&from, &[], &Frame::Sync(f)).await;
                 }
@@ -1414,9 +1496,34 @@ async fn sync_in(st: &mut State, ctx: &DriverContext, from: Key, b: &[u8]) {
                 st.holders.insert(from, *how);
             }
         }
-        DIR_RECORD if st.known(&from) => {
-            if let Some(e) = check_dir_record(st, body, now_min()) {
+        DIR_RECORD if st.known(&from) && st.lists_people() => {
+            let Some((key, rest)) = body.split_first_chunk::<32>() else {
+                return;
+            };
+            let Some((order, rest)) = rest.split_first_chunk::<8>() else {
+                return;
+            };
+            let rec = am_host::listing::DirRecord::decode(rest);
+            if let Some(e) = rec.and_then(|r| {
+                let known = ctx.directory.doc_of(&r.said.identity);
+                r.check(known.as_deref(), now_unix())
+            }) {
                 ctx.directory.offer(e);
+            }
+            // Not taken, for whatever reason: don't ask this peer for it again each round.
+            let order = u64::from_be_bytes(*order);
+            if ctx
+                .directory
+                .shared_record(key)
+                .is_none_or(|(o, _)| o < order)
+            {
+                let (_, unread) = st
+                    .unread
+                    .entry(from)
+                    .or_insert_with(|| (tokio::time::Instant::now(), BTreeMap::new()));
+                if unread.len() < UNREAD_MAX {
+                    unread.insert(*key, order);
+                }
             }
         }
         _ => {}
@@ -1491,115 +1598,29 @@ fn note_refused(
     }
 }
 
-/// Decode a directory record and check it: signed by a gateway in the catalog (or
-/// this one), not lapsed or too long-lived, and, when listed, carrying a valid identity
-/// document for its identity.
-fn check_dir_record(st: &State, b: &[u8], now: Minutes) -> Option<am_host::directory::SharedEntry> {
-    let rec = DirRecord::decode(b).ok()?;
-    let body = rec.body();
-    if body.publisher != st.me && st.catalog.get(&body.publisher).is_none() {
-        return None;
-    }
-    if body.expires < now || body.expires > now.saturating_add(am_catalog::dir::MAX_TTL) {
-        return None;
-    }
-    let (address, fingerprint, full_name) = match &body.listing {
-        None => (String::new(), String::new(), String::new()),
-        Some(l) => {
-            let doc = am_host::am_identity::IdentityDoc::decode(&l.identity_doc).ok()?;
-            if doc.identity_id().0 != body.identity {
-                return None;
-            }
-            let full_name = am_host::directory::clean_full_name(&l.full_name).ok()?;
-            (
-                doc.handle().address(),
-                am_host::am_identity::fingerprint(&doc.identity_id()),
-                full_name,
-            )
-        }
-    };
-    Some(am_host::directory::SharedEntry {
-        identity: body.identity,
-        seq: body.seq,
-        expires_min: body.expires,
-        listed: body.listing.is_some(),
-        address,
-        fingerprint,
-        full_name,
-        publisher: body.publisher,
-        record: b.to_vec(),
-    })
-}
-
-/// On a serving gateway, publish each local directory entry that changed since it was
-/// last published: listed entries with the person's identity document and full name,
-/// unlisted and forgotten ones as bare unlisting records.
-fn publish_directory(st: &mut State, ctx: &DriverContext, serving: bool) {
-    if !serving {
-        return;
-    }
-    let sk = SigningKey::from_bytes(&st.secret);
-    let mut any = false;
-    for e in ctx.directory.local() {
-        if st
-            .published
-            .get(&e.identity_id)
-            .is_some_and(|s| *s >= e.changed_s)
-        {
-            continue;
-        }
-        let Some(identity) = am_host::util::unhex::<16>(&e.identity_id) else {
-            continue;
-        };
-        // A newer record from another gateway already speaks for this person.
-        if ctx
-            .directory
-            .shared_seq(&identity)
-            .is_some_and(|s| s > e.changed_s)
-        {
-            st.published.insert(e.identity_id.clone(), e.changed_s);
-            continue;
-        }
-        let doc = am_host::util::unhex_vec(&e.identity_doc);
-        let listing = match (e.listed && !e.forgotten, doc) {
-            (true, Some(identity_doc)) if !identity_doc.is_empty() => Some(Listing {
-                identity_doc,
-                full_name: e.full_name.clone(),
-            }),
-            // Listed, but signed in before documents were kept: wait for the next
-            // sign-in rather than publish an unlisting.
-            (true, _) => continue,
-            (false, _) => None,
-        };
-        let body = DirBody {
-            identity,
-            seq: e.changed_s,
-            expires: e.seen_min.saturating_add(DIR_DAYS * 24 * 60),
-            publisher: st.me,
-            listing,
-        };
-        let Ok(rec) = body.sign(|m| sk.sign(m).to_bytes()) else {
-            continue;
-        };
-        if let Some(entry) = check_dir_record(st, &rec.encode(), now_min()) {
-            ctx.directory.offer(entry);
-        }
-        st.published.insert(e.identity_id.clone(), e.changed_s);
-        any = true;
-    }
-    if any {
-        // Tell connected gateways at once.
+/// On a node that keeps the list of people, share the entries that changed. Tell the rest
+/// of this node whether it is one, and which connected nodes are.
+fn share_people(st: &mut State, ctx: &DriverContext) {
+    let lists = st.lists_people();
+    if lists && ctx.directory.publish(&st.secret, st.me) {
+        // Tell connected keepers of the list at once.
         st.synced_at.clear();
     }
+    let keepers = st.list_keepers();
+    let mut g = ctx.gateway.lock().expect("lock");
+    g.lists_people = lists;
+    g.list_keepers = keepers;
 }
 
 async fn sync_with(st: &mut State, ctx: &DriverContext, key: Key) {
     let mut f = vec![SYNC_MESSAGE];
     f.extend_from_slice(&st.catalog.sync_start().encode());
     let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
-    let mut f = vec![DIR_MESSAGE];
-    f.extend_from_slice(&am_catalog::sync::start(&ctx.directory.shared_items()).encode());
-    let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
+    if st.lists_people() && st.is_list_keeper(&key) {
+        let mut f = vec![DIR_MESSAGE];
+        f.extend_from_slice(&am_catalog::sync::start(&st.people_items(ctx, &key)).encode());
+        let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
+    }
     // What we hold as of the previous round, for the peer's cross-check.
     let mut f = vec![SYNC_SUMMARY];
     f.extend_from_slice(&st.summary().encode());
@@ -1831,6 +1852,8 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
     st.catalog.expire(now);
     st.book.expire(now);
     ctx.directory.expire_shared(now);
+    st.unread
+        .retain(|_, (since, _)| since.elapsed() < UNREAD_FOR);
     let sought = ctx.gateway.lock().expect("lock").regions_sought.clone();
     let exits = choose_exits(&st.catalog, &st.me, st.region, &sought, now);
     seek(st, ctx).await;
@@ -1859,6 +1882,7 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
                 // It may have restarted by the time it is back.
                 st.told.remove(key);
                 st.holders.remove(key);
+                st.unread.remove(key);
                 st.neighbours.gone(key);
                 if let Some(id) = st.links.remove(key) {
                     let reason = st.bb.lost_because(key).map_or_else(
@@ -1920,7 +1944,7 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
     discover(st, now);
     make_beacon(st, ctx, serving.is_ok(), now);
     take_beacons(st, ctx, now).await;
-    publish_directory(st, ctx, serving.is_ok());
+    share_people(st, ctx);
     share(st, ctx, now, exits, serving);
     report(st, ctx).await;
 }

@@ -42,6 +42,10 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
 - **Subjects that start with a message kind** now set it. Mail from a mail client with the
   subject `[sos] ...` sends a real emergency message.
 
+- **Finding people needs this version everywhere.** Nodes with 0.2.0 and this version don't
+  pass the list of people to each other. Someone who was listed before the update is found
+  by others once they sign in again.
+
 ### Installing
 
 - **The node starts with the computer on all systems,** before anyone logs in, as a system
@@ -115,6 +119,11 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
   about 17 km. A node that already has `position` in its settings file starts by itself after
   the update; `gateway = false` stops that. `gateway = true` is no longer needed.
 - A gateway reaches all regions of the mesh. Before, it was the first 64.
+- **You can find people from any node.** Before, this needed gateways. Now every node that
+  holds mail for others also keeps the list of people, and any node asks one of those: over
+  the internet, over radio, or through a neighbour with internet. Each person's entry is
+  signed by them, so no node can make one up for somebody else. A node that keeps the list
+  has the names and addresses of everyone who chose to be listed.
 
 ### Drivers
 

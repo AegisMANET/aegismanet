@@ -197,10 +197,12 @@ async fn a_radio_only_node_joins_the_shared_directory() {
     .await;
     assert_eq!(field.directory().lookup("dina costa").len(), 1);
 
-    // The field node's admin unlists Carla there: that stays local.
+    // The field node's admin unlists Carla there: Madrid stops finding her.
     assert!(field.directory().set_listed(&carla.identity_id, false));
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(madrid.directory().lookup("carla").len(), 1);
+    until("Madrid drops Carla for the admin", 60, || {
+        madrid.directory().lookup("carla").is_empty()
+    })
+    .await;
 
     // Carla signs in at the field node (document and registration go out), then
     // unlists herself from her Me page (the registration alone, signed with her session
@@ -220,6 +222,10 @@ async fn a_radio_only_node_joins_the_shared_directory() {
     .unwrap()
     .unwrap();
     let person = signed.principal.person.clone().unwrap();
+    until("Madrid finds Carla again", 60, || {
+        !madrid.directory().lookup("carla").is_empty()
+    })
+    .await;
     field
         .set_own_listing(&signed.token, &person, false)
         .unwrap();
