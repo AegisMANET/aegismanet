@@ -141,6 +141,7 @@ port = 7400                 # UDP
 # port_mapping = false      # do not ask the home router to open that port
 # dht = false               # do not look for nodes on the public BitTorrent DHT
 # dht_announce = false      # never list this node there; else only if others can reach it
+# hold_mail = false         # never hold mail for others; else only if others can reach this node
 
 [[drivers]]
 name = "tnc"

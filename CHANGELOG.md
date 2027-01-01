@@ -7,7 +7,14 @@
   and connects to them. There is nothing to set up, and the node need not be a gateway.
 - **Messages go straight to nodes far away.** When a message waits for a node that is not
   near, this node finds that node's current address and connects to it, if both have
-  internet. If two nodes behind home routers have no IPv6, they often can't connect yet.
+  internet.
+- **Mail waits for a node that is off.** A node that others can reach from outside holds
+  mail for nodes that are switched off, or that are behind a home router. Each node picks up
+  to three such nodes and collects its mail there when it connects. This happens by itself,
+  and it also carries messages between two nodes behind home routers that can't connect to
+  each other. At least one node in the mesh must be reachable from outside. To hold no
+  mail for others, set `hold_mail = false` for `backbone`. Update all your nodes to get this.
+- A node can have 512 connections at a time. Before, it was 64.
 - **Nodes that others can reach are listed.** A node with a public IPv4 address that others
   can reach announces itself on the DHT, so anyone can see that address. A node behind a
   home router is not listed. To turn this off, set `dht_announce = false` for `backbone`.

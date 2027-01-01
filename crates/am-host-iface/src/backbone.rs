@@ -98,6 +98,14 @@
 //! and is dialed. A gateway stores its ticket on the DHT whenever it has an uplink,
 //! serving or not.
 //!
+//! **Mail for nodes that cannot be reached.** A node that others can reach from outside
+//! offers its connected nodes to hold their mail (`hold_mail`). Each node picks up to
+//! three of those and names them in its signed ticket (`crate::keepers`). When a message
+//! waits here for a node that is not connected, the driver gets that node's ticket from
+//! the nodes it is connected to, or from the DHT, and connects to the nodes named there.
+//! The router leaves a copy with up to two of them. The node collects its mail when it
+//! connects. This also serves two nodes behind routers that let neither reach the other.
+//!
 //! **Regional peers.** The catalog answers how to get between radio and the backbone;
 //! discovery answers which gateways nearby get a bundle closer to a radio gateway.
 //! Relays without a radio exit publish no record, so they are found this way only. A
@@ -116,12 +124,11 @@
 //! catalog.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-#[cfg(feature = "dht")]
-use std::net::IpAddr;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::keepers::Keepers;
 use am_backbone::{reach, Backbone, Config, Frame, Key, RendezvousRequest};
 use am_catalog::book::RETAIN_DAYS;
 use am_catalog::diversity::{Candidate, CrossCheck, Summary};
@@ -239,6 +246,11 @@ pub struct BackboneConfig {
     /// always. `false`: never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dht_announce: Option<bool>,
+    /// Hold mail for nodes that cannot be reached now, and hand it over when they
+    /// connect. Left out: while another node has reached this one from outside. `true`:
+    /// always. `false`: never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_mail: Option<bool>,
     /// DHT nodes to start from (`host:port`), used as given. Empty: the DHT nodes met in
     /// earlier runs (saved in `<state_dir>/dht-nodes.json`), and the usual public
     /// bootstrap servers only on a first run or if none of those answers.
@@ -436,6 +448,27 @@ const SYNC_TICKETS: u8 = 6;
 /// Sync kind: "send me the tickets you hold of these nodes" (node ids, 16 bytes each,
 /// at most [`EXCHANGE_TICKETS`]). Answered with [`SYNC_TICKETS`], or not at all.
 const SYNC_WHO: u8 = 7;
+/// Whether the sender holds mail for the receiver, if the receiver wants that: one byte,
+/// [`HOLDS_V6`] and [`HOLDS_V4`], how others reach it; 0: it does not. A node names those
+/// that hold its mail as the peers in its ticket.
+const SYNC_HOLDS: u8 = 8;
+/// It holds mail, and others reach it over IPv6.
+const HOLDS_V6: u8 = 1;
+/// It holds mail, and others reach it over IPv4.
+const HOLDS_V4: u8 = 2;
+/// With this many nodes connected, a node offers to hold mail for no others: the router
+/// has room for `am_router::router::PEERS`, and senders need some of it.
+const HOLD_LINKS: usize = 384;
+/// Nodes that hold a node's mail that get a copy of a message.
+const COPIES_LEFT: usize = 2;
+/// Connected nodes to look for while too few of them hold this node's mail.
+const ENOUGH_TO_FIND_KEEPERS: usize = 24;
+/// The nodes that hold this node's mail, in the state directory.
+const KEEPERS_FILE: &str = "backbone-keepers.json";
+/// The tickets of the nodes this node holds mail for, in the state directory.
+const HELD_FILE: &str = "backbone-held.json";
+/// Nodes this node holds mail for, at most.
+const HELD_MAX: usize = 1024;
 /// How often the same node is asked for, of connected nodes and on the DHT, while
 /// messages wait for it.
 const SOUGHT_EVERY: Duration = Duration::from_secs(2 * 60);
@@ -501,6 +534,8 @@ struct Checked {
     answered: Vec<SocketAddr>,
     /// Every address it tried.
     tried: Vec<SocketAddr>,
+    /// The node that dialed them is not known to be on this node's own network.
+    outside: bool,
 }
 
 struct State {
@@ -582,6 +617,20 @@ struct State {
     asked: HashMap<[u8; 16], tokio::time::Instant>,
     /// When a node from the address book was last dialed again.
     redialed_at: Option<tokio::time::Instant>,
+    /// Hold mail for others: the operator's choice, or by whether others reach this node.
+    hold: Option<bool>,
+    /// How connected nodes that hold mail for others are reached ([`SYNC_HOLDS`]).
+    holders: HashMap<Key, u8>,
+    /// What this node last told each connected node about that.
+    told: HashMap<Key, u8>,
+    /// The nodes that hold this node's mail.
+    keepers: Keepers,
+    keepers_path: std::path::PathBuf,
+    held_path: std::path::PathBuf,
+    /// This node's ticket names other nodes than before: tell the connected ones.
+    tell_ticket: bool,
+    /// Nodes that messages here wait for and that no connected node holds mail for.
+    unplaced: Vec<[u8; 16]>,
 }
 
 impl State {
@@ -678,6 +727,7 @@ impl State {
         ));
         w.extend(self.regional());
         w.extend(self.sought.iter().copied());
+        w.extend(self.keepers.wanted());
         w.remove(&self.me);
         w
     }
@@ -725,18 +775,101 @@ impl State {
                 self.book.learn(*p, Vec::new(), now);
             }
         }
+        let held = self.names_me(&t);
         self.tickets.insert(t.key, t);
-        if self.tickets.len() > TICKETS_HELD {
-            if let Some(oldest) = self
+        // Others' tickets come again; those of the nodes this one holds mail for may not
+        // while they are offline.
+        let most = if held { HELD_MAX } else { TICKETS_HELD };
+        let alike = |t: &am_catalog::Ticket| self.names_me(t) == held;
+        if self.tickets.values().filter(|t| alike(t)).count() > most {
+            let oldest = self
                 .tickets
-                .iter()
-                .min_by_key(|(_, t)| t.issued)
-                .map(|(k, _)| *k)
-            {
-                self.tickets.remove(&oldest);
+                .values()
+                .filter(|t| alike(t))
+                .min_by_key(|t| t.issued)
+                .map(|t| t.key);
+            if let Some(k) = oldest {
+                self.tickets.remove(&k);
             }
         }
         true
+    }
+
+    /// Whether the ticket names this node as one that holds its owner's mail.
+    fn names_me(&self, t: &am_catalog::Ticket) -> bool {
+        t.peers.contains(&self.me)
+    }
+
+    /// The nodes this one holds mail for.
+    fn held(&self) -> impl Iterator<Item = &am_catalog::Ticket> {
+        self.tickets.values().filter(|t| self.names_me(t))
+    }
+
+    /// What to tell `to` about holding its mail ([`SYNC_HOLDS`]).
+    fn holds_for(&self, to: &Key) -> u8 {
+        let how = match self.hold {
+            Some(false) => 0,
+            Some(true) => HOLDS_V6 | HOLDS_V4,
+            None => holds(self.checked.as_ref()),
+        };
+        if self.links.len() > HOLD_LINKS && !self.tickets.get(to).is_some_and(|t| self.names_me(t))
+        {
+            return 0;
+        }
+        how
+    }
+
+    /// Whether `key` is connected and holds mail for others.
+    fn is_holder(&self, key: &Key) -> bool {
+        self.holders.get(key).is_some_and(|h| *h != 0) && self.bb.connected(key)
+    }
+
+    /// Choose the nodes that hold this node's mail among those connected: first those
+    /// that others reach over IPv4, as many networks have no IPv6. The rest of the order
+    /// differs from node to node, which spreads the load.
+    fn choose_keepers(&mut self, now: Minutes) {
+        let mut offers: Vec<(bool, [u8; 32], Key)> = self
+            .holders
+            .iter()
+            .filter(|(k, _)| self.is_holder(k))
+            .map(|(k, how)| {
+                let mut mixed = *k;
+                for (m, b) in mixed.iter_mut().zip(self.me) {
+                    *m ^= b;
+                }
+                (how & HOLDS_V4 == 0, mixed, *k)
+            })
+            .collect();
+        offers.sort_unstable();
+        let offers: Vec<Key> = offers.into_iter().map(|(_, _, k)| k).collect();
+        if self.keepers.update(&offers, now) {
+            self.keepers.save(&self.keepers_path);
+            self.ticket_at = None;
+        }
+    }
+
+    /// Take in the tickets of the nodes this one held mail for in an earlier run.
+    fn load_held(&mut self, now: Minutes) {
+        let saved: Vec<String> = std::fs::read_to_string(&self.held_path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        for t in saved {
+            if let Some(t) =
+                am_host::util::unhex_vec(&t).and_then(|b| am_catalog::Ticket::decode(&b).ok())
+            {
+                self.note_ticket(t, None, now);
+            }
+        }
+    }
+
+    /// Forget tickets too old to use, and save those of the nodes this one holds mail for.
+    fn save_held(&mut self, now: Minutes) {
+        let keep = RETAIN_DAYS * 24 * 60;
+        self.tickets
+            .retain(|_, t| now.saturating_sub(t.issued) < keep);
+        let held: Vec<String> = self.held().map(|t| hex(&t.encode())).collect();
+        crate::keepers::save_json(&self.held_path, &held);
     }
 
     /// The peer exchange for `to`: our own ticket, then others', those nearest `to`'s
@@ -896,7 +1029,16 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         sought: Vec::new(),
         asked: HashMap::new(),
         redialed_at: None,
+        hold: cfg.hold_mail,
+        holders: HashMap::new(),
+        told: HashMap::new(),
+        keepers: Keepers::load(&ctx.state_dir.join(KEEPERS_FILE)),
+        keepers_path: ctx.state_dir.join(KEEPERS_FILE),
+        held_path: ctx.state_dir.join(HELD_FILE),
+        tell_ticket: false,
+        unplaced: Vec::new(),
     };
+    st.load_held(now_min());
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     loop {
         tokio::select! {
@@ -913,6 +1055,7 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         g.driver = false;
         g.serving = false;
         g.exits.clear();
+        g.keeps.clear();
         g.endpoints.clear();
     }
     for (_, id) in st.links.drain() {
@@ -926,6 +1069,8 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         d.save().await;
     }
     save_book(&st.book, &st.book_path);
+    st.keepers.save(&st.keepers_path);
+    st.save_held(now_min());
     sink.status(DriverState::Stopped, "").await;
     // Send tasks may still hold the transport for a moment; closing ends their sends.
     st.bb.close().await;
@@ -1081,14 +1226,31 @@ async fn sync_in(st: &mut State, ctx: &DriverContext, from: Key, b: &[u8]) {
             }
         }
         SYNC_WHO => {
-            let mut f = vec![SYNC_TICKETS];
-            for id in body.chunks_exact(16).take(EXCHANGE_TICKETS) {
-                if let Some(t) = st.tickets.values().find(|t| t.key[..16] == *id) {
-                    push_ticket(&mut f, &t.encode());
+            let found: Vec<&am_catalog::Ticket> = body
+                .chunks_exact(16)
+                .take(EXCHANGE_TICKETS)
+                .filter_map(|id| st.tickets.values().find(|t| t.key[..16] == *id))
+                .collect();
+            // The nodes that hold their mail too: the asker may have to go there.
+            let keepers: BTreeSet<Key> = found.iter().flat_map(|t| t.peers.clone()).collect();
+            let keepers = keepers.iter().filter_map(|k| st.tickets.get(k));
+            let all: Vec<Vec<u8>> = found
+                .iter()
+                .copied()
+                .chain(keepers)
+                .map(am_catalog::Ticket::encode)
+                .collect();
+            for some in all.chunks(EXCHANGE_TICKETS) {
+                let mut f = vec![SYNC_TICKETS];
+                for t in some {
+                    push_ticket(&mut f, t);
                 }
-            }
-            if f.len() > 1 {
                 let _ = st.bb.send(&from, &[], &Frame::Sync(f)).await;
+            }
+        }
+        SYNC_HOLDS => {
+            if let Some(how) = body.first() {
+                st.holders.insert(from, *how);
             }
         }
         DIR_RECORD if st.known(&from) => {
@@ -1281,6 +1443,7 @@ async fn sync_with(st: &mut State, ctx: &DriverContext, key: Key) {
     let mut f = vec![SYNC_SUMMARY];
     f.extend_from_slice(&st.summary().encode());
     let _ = st.bb.send(&key, &[], &Frame::Sync(f)).await;
+    tell_holds(st, key).await;
     if st
         .exchanged_at
         .get(&key)
@@ -1291,6 +1454,16 @@ async fn sync_with(st: &mut State, ctx: &DriverContext, key: Key) {
         st.exchanged_at.insert(key, tokio::time::Instant::now());
     }
     st.synced_at.insert(key, tokio::time::Instant::now());
+}
+
+/// Tell `key` whether this node holds its mail, if it wants that.
+async fn tell_holds(st: &mut State, key: Key) {
+    let how = st.holds_for(&key);
+    st.told.insert(key, how);
+    let _ = st
+        .bb
+        .send(&key, &[], &Frame::Sync(vec![SYNC_HOLDS, how]))
+        .await;
 }
 
 /// Dial `key` for a while unless that was done just now. Returns whether a new attempt
@@ -1328,10 +1501,13 @@ fn start_rendezvous(st: &mut State, key: Key, now: bool) -> bool {
 
 /// Take in which nodes messages wait for here, and ask the connected nodes for the
 /// tickets of those not connected: the ticket gives the key, if only the node id is
-/// known, and the current addresses.
+/// known, the current addresses, and the nodes that hold its mail. Connect to those too,
+/// and tell the router which of them are.
 async fn seek(st: &mut State, ctx: &DriverContext) {
     let sought = ctx.gateway.lock().expect("lock").sought.clone();
     st.sought.clear();
+    st.unplaced.clear();
+    let mut keeps: HashMap<Key, Vec<[u8; 16]>> = HashMap::new();
     let mut ask = vec![SYNC_WHO];
     st.asked.retain(|_, t| t.elapsed() < SOUGHT_EVERY);
     let any = st.links.keys().any(|k| st.bb.connected(k));
@@ -1349,17 +1525,50 @@ async fn seek(st: &mut State, ctx: &DriverContext) {
             if k == st.me || st.bb.connected(&k) {
                 continue;
             }
-            // Its link counts only once the node is known.
-            if !st.known(&k) {
-                st.book.learn(k, Vec::new(), now_min());
+            let named = st
+                .tickets
+                .get(&k)
+                .map(|t| t.peers.clone())
+                .unwrap_or_default();
+            // It connects here itself to collect its mail.
+            if named.contains(&st.me) {
+                continue;
             }
-            st.sought.push(k);
+            let ready: Vec<Key> = named
+                .iter()
+                .filter(|p| st.is_holder(p))
+                .take(COPIES_LEFT)
+                .copied()
+                .collect();
+            for p in &ready {
+                keeps.entry(*p).or_default().push(s.node);
+            }
+            let mut dial = vec![k];
+            if ready.len() < COPIES_LEFT {
+                dial.extend(named.into_iter().filter(|p| !st.bb.connected(p)));
+            }
+            if ready.is_empty() {
+                st.unplaced.push(s.node);
+            }
+            for k in dial {
+                // Its link counts only once the node is known.
+                if !st.known(&k) {
+                    st.book.learn(k, Vec::new(), now_min());
+                }
+                if !st.sought.contains(&k) {
+                    st.sought.push(k);
+                }
+            }
+        } else {
+            st.unplaced.push(s.node);
         }
         if any && ask.len() <= 16 * (EXCHANGE_TICKETS - 1) && !st.asked.contains_key(&s.node) {
             st.asked.insert(s.node, tokio::time::Instant::now());
             ask.extend_from_slice(&s.node);
         }
     }
+    ctx.gateway.lock().expect("lock").keeps =
+        keeps.iter().map(|(k, v)| (node_id(k), v.clone())).collect();
     if ask.len() > 1 {
         for k in st.links.keys().filter(|k| st.bb.connected(k)) {
             let _ = st.bb.send(k, &[], &Frame::Sync(ask.clone())).await;
@@ -1396,6 +1605,9 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
                 link_up(st, ctx, *key).await;
             }
             (false, true) => {
+                // It may have restarted by the time it is back.
+                st.told.remove(key);
+                st.holders.remove(key);
                 if let Some(id) = st.links.remove(key) {
                     let reason = st.bb.lost_because(key).map_or_else(
                         || "the internet connection was lost".to_string(),
@@ -1413,8 +1625,11 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
                 .is_none_or(|t| t.elapsed() > SYNC_EVERY)
         {
             sync_with(st, ctx, *key).await;
+        } else if up && st.told.get(key) != Some(&st.holds_for(key)) {
+            tell_holds(st, *key).await;
         }
     }
+    st.choose_keepers(now);
     for key in &wanted {
         if st.bb.connected(key) {
             continue;
@@ -1429,6 +1644,16 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
     redial(st, &wanted, now);
     resolve_addresses(st, now);
     make_ticket(st, ctx, now);
+    if std::mem::take(&mut st.tell_ticket) {
+        let own = st.ticket_slot.lock().expect("lock").clone();
+        if let Some(own) = own {
+            let mut f = vec![SYNC_TICKETS];
+            push_ticket(&mut f, &own);
+            for k in st.links.keys().filter(|k| st.bb.connected(k)) {
+                let _ = st.bb.send(k, &[], &Frame::Sync(f.clone())).await;
+            }
+        }
+    }
     check_reach(st);
     let serving = publish(st, ctx, now);
     discover(st, now);
@@ -1494,6 +1719,14 @@ fn discover(st: &mut State, now: Minutes) {
         .copied()
         .collect();
     #[cfg(feature = "dht")]
+    let no_keeper = st.keepers.named().next().is_none();
+    #[cfg(feature = "dht")]
+    let unplaced = st.unplaced.clone();
+    #[cfg(feature = "dht")]
+    let announce_for: Vec<[u8; 16]> = std::iter::once(node_id(&st.me))
+        .chain(st.held().map(|t| node_id(&t.key)))
+        .collect();
+    #[cfg(feature = "dht")]
     if let Some(dht) = st.dht.as_mut() {
         dht.set_announce(announce);
         // Stored whenever there is an uplink, serving or not, so that gateways that
@@ -1513,9 +1746,12 @@ fn discover(st: &mut State, now: Minutes) {
             .collect();
         dht.keep_nodes();
         dht.lookup(sought, SOUGHT_EVERY);
+        dht.announce_nodes(announce_for);
+        dht.search_nodes(unplaced);
         dht.lookup(lost, crate::discovery::LOOKUP_EVERY);
-        // Search while few gateways are connected, or none in or near our region.
-        dht.search(connected < 2 || none_near);
+        // Search while few gateways are connected, none in or near our region, or none
+        // that holds this node's mail.
+        dht.search(connected < 2 || none_near || no_keeper);
         taken = dht.take();
     }
     #[cfg(feature = "dht")]
@@ -1581,7 +1817,12 @@ fn cross_check(st: &mut State, candidates: &[Key], now: Minutes) {
 fn redial(st: &mut State, wanted: &BTreeSet<Key>, now: Minutes) {
     // Connected well enough: a known node now and then, in case the internet split and
     // it is on the other side. Otherwise every node would connect to every other.
-    let enough = st.links.keys().filter(|k| st.bb.connected(k)).count() >= ENOUGH_PEERS;
+    let enough = st.links.keys().filter(|k| st.bb.connected(k)).count()
+        >= if st.keepers.full() {
+            ENOUGH_PEERS
+        } else {
+            ENOUGH_TO_FIND_KEEPERS
+        };
     let most = match st.redialed_at {
         Some(t) if enough && t.elapsed() < REDIAL_WHEN_ENOUGH => 0,
         _ if enough => 1,
@@ -1610,6 +1851,7 @@ fn redial(st: &mut State, wanted: &BTreeSet<Key>, now: Minutes) {
         .is_none_or(|t| t.elapsed() > SAVE_BOOK_EVERY)
     {
         save_book(&st.book, &st.book_path);
+        st.save_held(now);
         st.book_saved_at = Some(tokio::time::Instant::now());
     }
 }
@@ -1776,6 +2018,44 @@ fn ticket_endpoints(found: Vec<Endpoint>, checked: Option<&Checked>) -> Vec<Vec<
         .collect()
 }
 
+/// Whether an address is one of the whole internet, not of one network.
+fn is_global(a: IpAddr) -> bool {
+    match a {
+        IpAddr::V4(v) => {
+            let [x, y, ..] = v.octets();
+            let shared = x == 100 && (64..128).contains(&y);
+            !(v.is_private() || v.is_link_local() || v.is_loopback() || shared)
+        }
+        IpAddr::V6(v) => v.segments()[0] & 0xe000 == 0x2000,
+    }
+}
+
+/// How others reach this node from outside ([`SYNC_HOLDS`]), by the last check.
+fn holds(checked: Option<&Checked>) -> u8 {
+    checked
+        .filter(|c| c.outside)
+        .map_or(&[][..], |c| &c.answered)
+        .iter()
+        .filter(|a| is_global(a.ip()))
+        .fold(0, |how, a| {
+            how | if a.is_ipv4() { HOLDS_V4 } else { HOLDS_V6 }
+        })
+}
+
+/// Whether a node with `theirs` as addresses is on the network of one with `ours`: they
+/// share an IPv6 prefix. It would get past the firewall that stops others.
+fn same_network(ours: &[SocketAddr], theirs: &[Endpoint]) -> bool {
+    let prefix = |a: &SocketAddr| match a.ip() {
+        IpAddr::V6(v) if is_global(a.ip()) => Some(v.octets()[..8].to_vec()),
+        _ => None,
+    };
+    let ours: HashSet<Vec<u8>> = ours.iter().filter_map(prefix).collect();
+    theirs.iter().any(|e| match e {
+        Endpoint::Direct(a) => prefix(a).is_some_and(|p| ours.contains(&p)),
+        Endpoint::Relay(_) => false,
+    })
+}
+
 /// The port to announce on the DHT's public topic, if this node should: see
 /// [`BackboneConfig::dht_announce`].
 #[cfg(feature = "dht")]
@@ -1811,15 +2091,7 @@ fn reached_port(
         .iter()
         .filter(|a| {
             // A neighbour on the same network reaches a private address too.
-            let global = match a.ip() {
-                IpAddr::V4(v) => {
-                    let [x, y, ..] = v.octets();
-                    let shared = x == 100 && (64..128).contains(&y);
-                    !(v.is_private() || v.is_link_local() || v.is_loopback() || shared)
-                }
-                IpAddr::V6(_) => false,
-            };
-            public.contains(a) || (global && interfaces.contains(&a.ip()))
+            public.contains(a) || (is_global(a.ip()) && interfaces.contains(&a.ip()))
         })
         .filter(|a| a.is_ipv4())
         .find(|a| checked.is_none_or(|c| c.answered.contains(a) || !c.tried.contains(a)))
@@ -1834,27 +2106,39 @@ fn make_ticket(st: &mut State, ctx: &DriverContext, now: Minutes) {
     }
     st.ticket_at = Some(tokio::time::Instant::now());
     let endpoints = ticket_endpoints(st.candidates(), st.checked.as_ref());
-    #[cfg(feature = "dht")]
-    {
-        let before = st
-            .ticket_slot
-            .lock()
-            .expect("lock")
-            .as_ref()
-            .and_then(|b| am_catalog::Ticket::decode(b).ok());
-        if before.is_some_and(|t| t.endpoints != endpoints) {
+    // Those that hold this node's mail. Without any, some that know the way to it.
+    let mut peers: Vec<Key> = st.keepers.named().collect();
+    let kept = !peers.is_empty();
+    if !kept {
+        peers = st
+            .links
+            .keys()
+            .filter(|k| st.bb.connected(k))
+            .take(am_catalog::ticket::MAX_TICKET_PEERS)
+            .copied()
+            .collect();
+    }
+    let before = st
+        .ticket_slot
+        .lock()
+        .expect("lock")
+        .as_ref()
+        .and_then(|b| am_catalog::Ticket::decode(b).ok());
+    let mut issued = now;
+    if let Some(t) = before {
+        // Others keep the newest ticket, by the minute.
+        issued = now.max(t.issued);
+        if kept && t.peers != peers {
+            issued = now.max(t.issued + 1);
+            st.tell_ticket = true;
+        }
+        #[cfg(feature = "dht")]
+        if st.tell_ticket || t.endpoints != endpoints {
             if let Some(d) = st.dht.as_mut() {
                 d.renew();
             }
         }
     }
-    let peers: Vec<Key> = st
-        .links
-        .keys()
-        .filter(|k| st.bb.connected(k))
-        .take(am_catalog::ticket::MAX_TICKET_PEERS)
-        .copied()
-        .collect();
     let position = ctx.gateway.lock().expect("lock").position;
     st.region = position.and_then(|[lat, lng]| Cell::from_lat_lng(lat, lng, Cell::REGION_RES).ok());
     #[cfg(feature = "dht")]
@@ -1864,7 +2148,7 @@ fn make_ticket(st: &mut State, ctx: &DriverContext, now: Minutes) {
     let sk = SigningKey::from_bytes(&st.secret);
     let Ok(t) = am_catalog::TicketBody {
         key: st.me,
-        issued: now,
+        issued,
         endpoints,
         peers,
         region: st.region,
@@ -2141,10 +2425,21 @@ fn check_reach(st: &mut State) {
     let due = st.checked_at.is_none_or(|t| {
         t.elapsed() > RECHECK || (t.elapsed() > RECHECK_MOVED && cands != st.checked_for)
     });
-    let Some(peer) = st.links.keys().find(|k| st.bb.connected(k)).copied() else {
+    // One on the same network says nothing of what others reach.
+    let near = |k: &Key| same_network(&cands, &st.endpoints(k));
+    let Some((near, peer)) = st
+        .links
+        .keys()
+        .filter(|k| st.bb.connected(k))
+        .map(|k| (near(k), *k))
+        .min_by_key(|(near, _)| *near)
+    else {
         return;
     };
-    if !due {
+    let better = !near
+        && st.checked.as_ref().is_some_and(|c| !c.outside)
+        && st.checked_at.is_none_or(|t| t.elapsed() > RECHECK_MOVED);
+    if !due && !better {
         return;
     }
     st.checked_at = Some(tokio::time::Instant::now());
@@ -2158,6 +2453,7 @@ fn check_reach(st: &mut State) {
                 reach: r,
                 answered: ok,
                 tried: cands,
+                outside: !near,
             });
         }
     }));
@@ -2392,6 +2688,14 @@ async fn report(st: &mut State, ctx: &DriverContext) {
     if let Some(c) = &st.checked {
         detail.push_str("; ");
         detail.push_str(&describe(c.reach));
+    }
+    let _ = write!(
+        detail,
+        "; {} node(s) hold mail for this one while it is offline",
+        st.keepers.named().count()
+    );
+    if st.hold.unwrap_or_else(|| holds(st.checked.as_ref()) != 0) {
+        let _ = write!(detail, "; holds mail for {} node(s)", st.held().count());
     }
     if st.splits_seen > 0 {
         let _ = write!(
@@ -2667,6 +2971,7 @@ mod tests {
             reach: Reach::default(),
             answered: vec![a],
             tried: vec![a, b],
+            outside: true,
         };
         let v = own_endpoints(&cands, Some(&c));
         assert_eq!(v[0].answered, Some(false));
@@ -2694,6 +2999,7 @@ mod tests {
                 "[2001:db8::7]:7400".parse().unwrap(),
                 "198.51.100.7:7400".parse().unwrap(),
             ],
+            outside: true,
             ..Checked::default()
         };
         assert_eq!(ticket_endpoints(found, Some(&c)), bytes(&[&new, &v6]));
@@ -2712,6 +3018,7 @@ mod tests {
         let checked = |answered: &[SocketAddr]| Checked {
             answered: answered.to_vec(),
             tried: vec![open, lan, v6],
+            outside: true,
             ..Checked::default()
         };
         // Nobody to check it yet, as for the first node of a mesh.
@@ -2742,5 +3049,30 @@ mod tests {
         let cfg = |t: &str| toml::from_str::<BackboneConfig>(t).unwrap().dht_announce;
         assert_eq!(cfg(""), None);
         assert_eq!(cfg("dht_announce = false"), Some(false));
+    }
+
+    #[test]
+    fn only_a_node_reached_from_outside_holds_mail() {
+        let v4: SocketAddr = "203.0.113.5:7400".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::7]:7400".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.9:7400".parse().unwrap();
+        let mut c = Checked {
+            reach: Reach::UNKNOWN,
+            answered: vec![lan],
+            tried: vec![v4, v6, lan],
+            outside: true,
+        };
+        assert_eq!(holds(None), 0);
+        assert_eq!(holds(Some(&c)), 0);
+        c.answered = vec![lan, v6];
+        assert_eq!(holds(Some(&c)), HOLDS_V6);
+        c.answered = vec![v4, v6];
+        assert_eq!(holds(Some(&c)), HOLDS_V4 | HOLDS_V6);
+        c.outside = false;
+        assert_eq!(holds(Some(&c)), 0);
+        let near = Endpoint::Direct("[2001:db8::8]:7400".parse().unwrap());
+        let far = Endpoint::Direct("[2001:db8:1::8]:7400".parse().unwrap());
+        assert!(same_network(&[v4, v6], &[near]));
+        assert!(!same_network(&[v4, v6], &[far, Endpoint::Direct(v4)]));
     }
 }

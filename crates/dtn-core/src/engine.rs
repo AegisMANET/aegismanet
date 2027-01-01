@@ -335,7 +335,7 @@ pub struct Engine<P, const N: usize, const PEERS: usize> {
     reg: RegProfile,
     policy: P,
     store: Store<N>,
-    peers: Vec<Peer, PEERS>,
+    peers: List<Peer, PEERS>,
     delivered: Ring<N>,
     /// Bundles known to have reached their destination, oldest first.
     settled: List<Settled, N>,
@@ -368,7 +368,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
             reg,
             policy,
             store: Store::default(),
-            peers: Vec::new(),
+            peers: List::new(),
             delivered: Ring::new(),
             settled: List::new(),
             ticked: None,
@@ -905,23 +905,27 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         if !self.peers[si].in_flight.is_empty() {
             return None;
         }
-        self.pick(si, tier, u32::MAX, now, None, false)
+        self.pick(si, tier, u32::MAX, now, None, None)
     }
 
     /// As [`Engine::next_for_tier`], but only a bundle whose destination is `peer`
-    /// itself: for a link that is not to carry anything else.
-    pub fn next_for_peer_itself(
+    /// itself or one of `keeps_for`, the nodes that `peer` holds mail for: for a link
+    /// that is not to carry anything else. A bundle left with `peer` that way goes with
+    /// one copy, which `peer` can only deliver. It costs this node no copies, and the
+    /// policy is not asked.
+    pub fn next_for_peer_or_kept(
         &mut self,
         peer: NodeId,
         carrier: CarrierClass,
         tier: Priority,
+        keeps_for: &[NodeId],
         now: Timestamp,
     ) -> Option<Offer> {
         let si = self.slot(peer, carrier)?;
         if !self.peers[si].in_flight.is_empty() {
             return None;
         }
-        self.pick(si, tier, u32::MAX, now, None, true)
+        self.pick(si, tier, u32::MAX, now, None, Some(keeps_for))
     }
 
     /// Another bundle to send to `peer` over `carrier` together with those already in
@@ -939,7 +943,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         if self.peers[si].in_flight.is_full() {
             return None;
         }
-        self.pick(si, tier, max_size, now, None, false)
+        self.pick(si, tier, max_size, now, None, None)
     }
 
     /// Bundle `id`, already on its way to another neighbour, for `peer` over `carrier`
@@ -957,11 +961,11 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         if !self.peers[si].in_flight.is_empty() {
             return None;
         }
-        self.pick(si, Priority::Civilian, u32::MAX, now, Some(id), false)
+        self.pick(si, Priority::Civilian, u32::MAX, now, Some(id), None)
     }
 
     /// The best bundle for the link in slot `si`, or `only` that one if it may go; with
-    /// `itself`, only one for that peer. It is now in flight there.
+    /// `keeps_for`, only one for that peer or for those nodes. It is now in flight there.
     fn pick(
         &mut self,
         si: usize,
@@ -969,7 +973,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         max_size: u32,
         now: Timestamp,
         only: Option<BundleId>,
-        itself: bool,
+        keeps_for: Option<&[NodeId]>,
     ) -> Option<Offer> {
         let me = self.me;
         let reg = self.reg;
@@ -998,7 +1002,10 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
         let mut best: Option<Candidate> = None;
         let renewal = self.policy.renewal();
         for ((m, d), via) in self.store.iter_with_digest().zip(self.store.vias()) {
-            if only.is_some_and(|id| id != m.id) || (itself && !m.dst.is(peer)) {
+            let left = keeps_for.is_some_and(|k| m.dst.node().is_some_and(|n| k.contains(&n)));
+            if only.is_some_and(|id| id != m.id)
+                || (keeps_for.is_some() && !left && !m.dst.is(peer))
+            {
                 continue;
             }
             if m.is_expired(now) || m.copies == 0 || busy_elsewhere(&m.id) {
@@ -1051,7 +1058,7 @@ impl<P: ForwardingPolicy, const N: usize, const PEERS: usize> Engine<P, N, PEERS
                 } else {
                     continue;
                 }
-            } else if delivery {
+            } else if delivery || left {
                 0
             } else if self.leaf {
                 // A leaf hands its own bundles, with every copy, to the first relay.
@@ -2198,6 +2205,46 @@ mod tests {
             a.also_for(n(2), lf, id, Timestamp(3)).is_none(),
             "it has it"
         );
+    }
+
+    #[test]
+    fn mail_is_left_with_the_node_that_holds_it_and_reaches_the_destination_there() {
+        type E = Engine<SprayAndWait, 8, 4>;
+        let t = Timestamp(1);
+        let [mut a, mut m, mut c] =
+            [1, 2, 3].map(|i| E::new(n(i), RegProfile::default(), SprayAndWait { copies: 4 }));
+        let ids = [3, 4].map(|d| {
+            a.originate(
+                Destination::Node(n(d)),
+                MessageClass::Chat,
+                Priority::Civilian,
+                Protection::SignedOnly,
+                10,
+                None,
+                Timestamp(0),
+            )
+            .unwrap()
+        });
+        connect(&mut a, &mut m, LF);
+        let next = |e: &mut E, peer, keeps_for: &[NodeId]| {
+            e.next_for_peer_or_kept(peer, LF.carrier, Priority::Civilian, keeps_for, t)
+        };
+        // Neither is for the peer, and it holds mail for nobody.
+        assert!(next(&mut a, n(2), &[]).is_none());
+        let o = next(&mut a, n(2), &[n(3)]).unwrap();
+        assert_eq!(
+            (o.meta.id, o.meta.copies, o.delivery),
+            (ids[0].id, 1, false)
+        );
+        assert_eq!(m.receive(n(1), o.meta, t), Received::Stored);
+        a.tx_done(n(2), LF.carrier, true, t);
+        // Left once, and still carried here with every copy.
+        assert!(next(&mut a, n(2), &[n(3)]).is_none());
+        assert_eq!(a.store().get(&ids[0].id).unwrap().copies, 4);
+        connect(&mut m, &mut c, LF);
+        let o = next(&mut m, n(3), &[]).unwrap();
+        assert!(o.delivery);
+        assert_eq!(c.receive(n(2), o.meta, t), Received::Delivered);
     }
 
     #[test]
