@@ -39,6 +39,12 @@ use std::time::Duration;
 use am_catalog::{Minutes, Seed, SeedList, SeedsError};
 use base64::Engine as _;
 
+/// Keys trusted by default to sign seed lists (and nothing else): the AegisMANET
+/// project's seed-list key, so that a new node can use the list at
+/// [`DEFAULT_SEED_DOMAINS`] without an operator adding a root. Operators replace or clear
+/// it with the backbone driver's `seed_signers` setting.
+pub const PROJECT_SEED_SIGNERS: &[&str] = &[];
+
 /// Text form prefix of a seed list.
 pub const SEEDS_PREFIX: &str = "aegisseeds1:";
 /// Default domains whose TXT records hold seed lists.

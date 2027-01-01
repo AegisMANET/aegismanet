@@ -4,7 +4,8 @@
 //! `am_catalog::seeds`). `make` reads a TOML file naming the gateways, signs the list
 //! with a root's shares or an issuer key, and prints the TXT records in zone-file form;
 //! nodes accept the list only if its signer is one of their `[trust]` roots with the
-//! `backbone.seeds` role. `show` decodes and checks records.
+//! `backbone.seeds` role, or one of the backbone driver's `seed_signers` (by default the
+//! project's seed-list key). `show` decodes and checks records.
 //!
 //! The list file:
 //!
