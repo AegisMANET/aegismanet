@@ -70,6 +70,15 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
   the rest could be dropped while the mail client said it was sent.
 - **Message kinds from a mail client:** start the subject with one, such as
   `[status] Water at noon`. The mail client also shows them on received messages.
+- **Folders work like in other mail accounts:** mail programs can delete mail, and save
+  drafts, archived mail and folders of their own on the node. Before, deleted mail came back.
+- Read marks and flags last when the node restarts, and sent mail no longer shows as unread
+  or twice.
+- Formatted mail is still refused. The set-up steps now say how to make each mail program
+  write plain text.
+- Long lines and web addresses that the mail program cut in pieces arrive whole.
+- Tested with Thunderbird 140. Apple Mail and Outlook were not tested yet. The new Outlook for
+  Windows can't be used: it can't reach a mail server on your own computer.
 - The [quick start](docs/quick-start.md#use-a-mail-client) explains how to set up a mail
   client, and the addresses for people, nodes, channels, roles and nodes nearby.
 

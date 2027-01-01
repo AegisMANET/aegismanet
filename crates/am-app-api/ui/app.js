@@ -938,15 +938,30 @@ function mailSettings(m) {
   if (!m.enabled) return "";
   const row = (what, value) => [what, el("span", {}, el("code", {}, value), " ", el("button", { class: "act", type: "button", "aria-label": "Copy: " + what, on: { click: () => copyText(String(value)) } }, "Copy"))];
   return el("fieldset", {}, el("legend", {}, "Connect your mail program"),
-    el("p", {}, "You can read and write messages in Thunderbird, Apple Mail, Outlook or another mail program on this computer. Add an account there, choose to set it up by hand, and fill in:"),
+    el("p", {}, "You can read and write messages in a mail program on this computer. Add an account there with these settings:"),
     table(["", ""], [
       row("Email address", m.address),
-      row("User name", m.user),
+      ["User name", "the same address"],
       ["Password", "the one you sign in here with"],
       row("Incoming mail (IMAP) server", m.imap.host), row("IMAP port", m.imap.port),
       row("Outgoing mail (SMTP) server", m.smtp.host), row("SMTP port", m.smtp.port),
-      ["Connection security", "none: the mail program and the node are on the same computer"]]),
-    el("p", { class: "muted" }, "Write plain text: formatted mail and attachments are refused."));
+      ["Connection security", "None"],
+      ["Authentication", "Normal password, also for outgoing mail"]]),
+    mailHelp("Thunderbird", ["Choose New Account, Email. Enter your name, the address and the password.",
+      "Choose Configure manually, and fill in both servers and ports. Leave the rest as it is.",
+      "Choose Re-test, then Done. Thunderbird warns that the servers don't use encryption. That is fine here, because the mail never leaves this computer on its way to the node. Tick I understand the risks, and confirm."]),
+    mailHelp("Apple Mail", ["Choose Mail, Add Account, Other Mail Account. Enter your name, the address and the password.",
+      "Mail says that it can't verify the account, and shows more fields. Choose IMAP, and fill in both servers.",
+      "If Mail can't connect, open Mail, Settings, Accounts, Server Settings. For both servers, turn off Automatically manage connection settings and Use TLS/SSL, fill in the port, and choose Password.",
+      "In Settings, Composing, set Message format to Plain Text."]),
+    mailHelp("Outlook", ["Use classic Outlook. The new Outlook for Windows can't reach a mail server on your own computer: it fetches mail through Microsoft's servers.",
+      "Choose File, Add Account. Enter the address, open Advanced options, tick Let me set up my account manually, and choose Connect, IMAP.",
+      "Fill in both servers and ports, and set the encryption method to None for both. Then enter the password.",
+      "In File, Options, Mail, set Compose messages in this format to Plain Text."]),
+    el("p", { class: "muted" }, "Write plain text: formatted mail, pictures and attachments are refused."));
+}
+function mailHelp(name, steps) {
+  return el("details", {}, el("summary", {}, name), el("ol", {}, steps.map((s) => el("li", {}, s))));
 }
 // A new node: its owner names it and makes their identity, with the one-time code that
 // `am-node open` put in the address.

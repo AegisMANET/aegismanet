@@ -3,6 +3,8 @@
 use am_host::message::{Destination, MessageClass};
 use base64::Engine as _;
 
+use crate::mime::{self, Part};
+
 /// Map an address to a destination.
 #[must_use]
 pub fn parse_address(addr: &str, domain: &str) -> Option<Destination> {
@@ -295,6 +297,37 @@ fn decode_qp(b: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Text whose long lines were cut for the journey (`format=flowed`, RFC 3676), whole again:
+/// a line that ends in a space goes on in the next one. With `delsp` that space was added.
+fn unflow(text: &str, delsp: bool) -> String {
+    let quote = |l: &str| l.len() - l.trim_start_matches('>').len();
+    let mut out = String::new();
+    // How deep the line is quoted that goes on.
+    let mut open: Option<usize> = None;
+    for (i, line) in text.lines().enumerate() {
+        let depth = quote(line);
+        let rest = &line[depth..];
+        let rest = rest.strip_prefix(' ').unwrap_or(rest);
+        if open != Some(depth) {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&line[..depth]);
+            if depth > 0 {
+                out.push(' ');
+            }
+        }
+        let goes_on = rest.ends_with(' ') && rest != "-- ";
+        out.push_str(if goes_on && delsp {
+            &rest[..rest.len() - 1]
+        } else {
+            rest
+        });
+        open = goes_on.then_some(depth);
+    }
+    out
+}
+
 /// The class named by a tag at the start of a subject, and the subject without it:
 /// `[bulletin] Water at noon`. Text in brackets that names no class is part of the subject.
 #[must_use]
@@ -303,24 +336,33 @@ pub fn split_class_tag(subject: &str) -> Option<(MessageClass, &str)> {
     Some((MessageClass::parse(tag)?, rest.trim_start()))
 }
 
+/// The text of a plain-text mail. Formatted mail is refused even if it has a plain version
+/// too: nothing that someone wrote is dropped without their knowing.
+fn plain_part(p: &Part) -> Result<&Part, String> {
+    fn formatted(p: &Part) -> bool {
+        p.kind == "text/html" || p.parts.iter().any(formatted)
+    }
+    match p.kind.as_str() {
+        "text/plain" => Ok(p),
+        k if k.starts_with("multipart/") && p.parts.len() == 1 => plain_part(&p.parts[0]),
+        _ if formatted(p) => Err(
+            "only plain-text mail can cross the mesh; set your mail program to write plain text instead of HTML, and remove pictures and attachments"
+                .into(),
+        ),
+        _ => Err("attachments can't cross the mesh; remove them".into()),
+    }
+}
+
 /// Parse a submitted message.
 ///
 /// # Errors
 /// A reason suitable for an SMTP 554 reply.
 pub fn parse_mail(raw: &[u8], domain: &str) -> Result<ParsedMail, String> {
-    let (h, body) = headers(raw);
-    let ctype = header(&h, "Content-Type")
-        .unwrap_or("text/plain")
-        .to_ascii_lowercase();
-    if !ctype.starts_with("text/plain") {
-        return Err(
-            "only plain-text mail can cross the mesh; turn off HTML and remove attachments".into(),
-        );
-    }
-    let cte = header(&h, "Content-Transfer-Encoding")
-        .unwrap_or("7bit")
-        .to_ascii_lowercase();
-    let bytes = match cte.as_str() {
+    let (h, _) = headers(raw);
+    let mail = mime::parse(raw);
+    let part = plain_part(&mail)?;
+    let body = &raw[part.body.clone()];
+    let bytes = match part.encoding.as_str() {
         "quoted-printable" => decode_qp(body),
         "base64" => base64::engine::general_purpose::STANDARD
             .decode(
@@ -332,16 +374,20 @@ pub fn parse_mail(raw: &[u8], domain: &str) -> Result<ParsedMail, String> {
             .map_err(|_| "bad base64 body")?,
         _ => body.to_vec(),
     };
-    let charset = ctype
-        .split(';')
-        .skip(1)
-        .find_map(|p| p.trim().strip_prefix("charset"))
-        .and_then(|v| v.trim_start().strip_prefix('='))
-        .map(|v| v.trim().trim_matches('"'));
-    let text = match charset {
+    let param = |name: &str| {
+        let mut all = part.params.iter();
+        all.find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    };
+    let yes = |name: &str, v: &str| param(name).is_some_and(|x| x.eq_ignore_ascii_case(v));
+    let text = match param("charset") {
         Some(c) => decode_charset(c, &bytes)
             .ok_or_else(|| format!("unknown character set '{c}'; send the mail as UTF-8"))?,
         None => undeclared(&bytes),
+    };
+    let text = if yes("format", "flowed") {
+        unflow(&text, yes("delsp", "yes"))
+    } else {
+        text
     };
     let text = text.replace("\r\n", "\n").trim_end().to_string();
     let mut subject = decode_words(header(&h, "Subject").unwrap_or(""));
@@ -686,11 +732,48 @@ mod tests {
 
     #[test]
     fn refuses_html_and_attachments() {
-        assert!(parse_mail(
-            b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n",
-            D
-        )
-        .is_err());
-        assert!(parse_mail(b"Content-Type: text/html\r\n\r\n<p>hi</p>", D).is_err());
+        let two = |kind: &str, second: &str| {
+            format!("Content-Type: multipart/{kind}; boundary=x\r\n\r\n--x\r\n\r\nhi\r\n--x\r\nContent-Type: {second}\r\n\r\n<b>hi</b>\r\n--x--\r\n")
+        };
+        for (raw, why) in [
+            (two("alternative", "text/html"), "plain text instead"),
+            (two("mixed", "image/png"), "attachments can't"),
+            (
+                "Content-Type: text/html\r\n\r\n<p>hi</p>".into(),
+                "plain text instead",
+            ),
+            (
+                "Content-Type: application/pdf\r\n\r\nx".into(),
+                "attachments can't",
+            ),
+        ] {
+            let e = parse_mail(raw.as_bytes(), D).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+        let one = "Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n--x--\r\n";
+        assert_eq!(parse_mail(one.as_bytes(), D).unwrap().text, "hi");
+    }
+
+    #[test]
+    fn lines_cut_by_the_mail_program_are_whole_again() {
+        let parse = |p: &str, text: &str| {
+            let raw = format!("Content-Type: text/plain; format=flowed{p}\r\n\r\n{text}");
+            parse_mail(raw.as_bytes(), D).unwrap().text
+        };
+        assert_eq!(
+            parse(
+                "",
+                "One long \r\nline.\r\n\r\n> quoted \r\n> text\r\n>> deeper\r\nmine\r\n-- \r\nAna"
+            ),
+            "One long line.\n\n> quoted text\n>> deeper\nmine\n-- \nAna"
+        );
+        assert_eq!(
+            parse("; delsp=yes", "https://example.org/a \r\nbc\r\n\r\n  two"),
+            "https://example.org/abc\n\n two"
+        );
+        assert_eq!(
+            parse("", "\r\nfrom the second line"),
+            "\nfrom the second line"
+        );
     }
 }

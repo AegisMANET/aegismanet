@@ -276,6 +276,8 @@ dependencies = [
  "am-identity",
  "base64 0.23.1",
  "encoding_rs",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-util",
  "toml",

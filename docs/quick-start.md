@@ -376,16 +376,38 @@ node. On Linux, run `sudo systemctl edit am-node`, add the two lines `[Service]`
 
 ### Use a mail client
 
-A mail client on the same computer can send and read messages too. Set up an account by
-hand. **My identity** shows these settings with your own name filled in:
+A mail client on the same computer can send and read messages too. Add an account with these
+settings. **My identity** shows them with your own address filled in, and the steps for
+each program:
 
 | Setting | Value |
 | --- | --- |
-| User name | `admin`, or a person's address such as `ana-123456` |
+| Email address | yours, such as `ana-123456@user.aegis.mesh` |
+| User name | the same address, or `admin` for the node's administrator |
 | Password | The one for the web page |
-| Incoming mail | IMAP, server `127.0.0.1`, port 1143, no encryption |
-| Outgoing mail | SMTP, server `127.0.0.1`, port 2525, no encryption, normal password |
-| Message format | Plain text. HTML and attachments are refused |
+| Incoming mail | IMAP, server `127.0.0.1`, port 1143 |
+| Outgoing mail | SMTP, server `127.0.0.1`, port 2525, with the same user name and password |
+| Connection security | None, for both |
+| Authentication | Normal password |
+
+- **Thunderbird** warns that the servers don't use encryption. That is fine here, because the
+  mail never leaves the computer on its way to the node.
+- **Outlook:** use classic Outlook. The new Outlook for Windows fetches mail through
+  Microsoft's servers, so it can't reach a mail server on your own computer.
+
+Thunderbird 140 was tested. Apple Mail and Outlook were not tested yet.
+
+Formatted mail (HTML), pictures and attachments are refused, also a picture in your
+signature. Set the mail client to write plain text:
+
+- **Thunderbird** needs no change: it sends plain text unless you format something.
+- **Apple Mail:** **Settings**, **Composing**, **Message format**: **Plain Text**.
+- **Classic Outlook:** **File**, **Options**, **Mail**, **Compose messages in this format**:
+  **Plain Text**.
+
+**Inbox** and **Sent** show the node's messages. Deleting one there hides it in your mail
+client and moves a copy to **Trash**; the message itself stays on the node and on the web page
+until it expires. **Drafts**, **Archive** and folders that you make are kept on this node only.
 
 The address says who gets the message:
 
@@ -416,6 +438,9 @@ Everyone sees who is in To and Cc, so **Reply all** works. People in Bcc stay hi
 the others. The list counts towards the size limit of the message, and is left out if the
 mail would become too long with it. Like the text, it can be read by every node that
 carries the mail.
+
+A chat message holds 1024 bytes. Mail clients put the mail you answer below your text, so
+after a few answers it can get too long: then remove the older text.
 
 ### Boarding passes
 

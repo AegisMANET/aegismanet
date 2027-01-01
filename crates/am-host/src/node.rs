@@ -923,6 +923,15 @@ impl Node {
             }
         }
         self.inner.persons.sign_out_person(identity_id);
+        // The folders of their mail program. The id is known here, so it is no path.
+        if kept || listed {
+            let dir = self.config().node.state_dir.join("mail").join(identity_id);
+            if let Err(e) = std::fs::remove_dir_all(dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(error = %e, "mail folders can't be removed");
+                }
+            }
+        }
         Ok(kept || listed)
     }
 
