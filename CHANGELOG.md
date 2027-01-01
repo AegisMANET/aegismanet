@@ -1,5 +1,12 @@
 # Changelog
 
+## Not released yet
+
+- **Mail reaches nodes without internet.** A node that has no internet, or has `backbone`
+  off, gets mail from far away through a neighbour on its local network or radio that has
+  internet. Nothing needs to be set up. The sender, the neighbour and the node that holds
+  the mail need this version.
+
 ## 0.3.0
 
 Mail now works much like ordinary email: Reply all, several recipients, and mail that waits
