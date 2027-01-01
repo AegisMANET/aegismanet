@@ -26,7 +26,7 @@
 //!   flood.
 //!
 //! **Seed lists** (`seed_domains`, `seed_lists`). A gateway that has had no other
-//! gateway connected for two minutes reads TXT records `aegisseeds1:...` at each
+//! gateway connected for two minutes, or never knew one, reads TXT records `aegisseeds1:...` at each
 //! domain in `seed_domains` (by default `_gateways.aegismanet.org`), and any lists
 //! pasted into `seed_lists`, at most every 30 minutes. A list counts only if a root in
 //! the node's `[trust]` section accepted for `backbone.seeds` signed it

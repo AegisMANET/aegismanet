@@ -93,7 +93,7 @@
 //!
 //! **Discovery.** Beyond configured peers, the address book and radio beacons, the
 //! driver looks gateways up on the Mainline DHT (by key, and by a public topic)
-//! and, when no other gateway has been connected for two minutes, reads signed seed
+//! and, when no other gateway has been connected for two minutes, or none ever, reads signed seed
 //! lists from DNS ([`crate::discovery`]). Whatever these find goes in the address book
 //! and is dialed. A gateway stores its ticket on the DHT whenever it has an uplink,
 //! serving or not.
@@ -103,7 +103,7 @@
 //! three of those and names them in its signed ticket (`crate::keepers`). When a message
 //! waits here for a node that is not connected, the driver gets that node's ticket from
 //! the nodes it is connected to, or from the DHT, and connects to the nodes named there.
-//! The router leaves a copy with up to two of them. The node collects its mail when it
+//! The router leaves a copy with all of them. The node collects its mail when it
 //! connects. This also serves two nodes behind routers that let neither reach the other.
 //!
 //! **Mail for neighbours without internet.** The router says which nodes it is in contact
@@ -134,7 +134,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::keepers::Keepers;
+use crate::keepers::{network, Keepers, Offer};
 use crate::neighbours::Neighbours;
 use am_backbone::{reach, Backbone, Config, Frame, Key, RendezvousRequest};
 use am_catalog::book::RETAIN_DAYS;
@@ -264,7 +264,7 @@ pub struct BackboneConfig {
     #[serde(default)]
     pub dht_bootstrap: Vec<String>,
     /// Domains whose TXT records hold signed seed lists, read when no other gateway has
-    /// been connected for two minutes. Empty: none.
+    /// been connected for two minutes, or none ever. Empty: none.
     #[serde(default = "default_seed_domains")]
     pub seed_domains: Vec<String>,
     /// Seed lists in text form (`aegisseeds1:...`), for lists passed on by hand.
@@ -470,7 +470,9 @@ const HOLDS_V4: u8 = 2;
 /// has room for `am_router::router::PEERS`, and senders need some of it.
 const HOLD_LINKS: usize = 384;
 /// Nodes that hold a node's mail that get a copy of a message.
-const COPIES_LEFT: usize = 2;
+const COPIES_LEFT: usize = 3;
+/// Nodes near one without internet that its mail is passed on through, at most.
+const NEAR_COPIES: usize = 2;
 /// Connected nodes to look for while too few of them hold this node's mail.
 const ENOUGH_TO_FIND_KEEPERS: usize = 24;
 /// The nodes that hold this node's mail, in the state directory.
@@ -652,6 +654,8 @@ struct State {
     told: HashMap<Key, u8>,
     /// The nodes that hold this node's mail.
     keepers: Keepers,
+    /// Nodes named by the seed lists read in this run.
+    listed: BTreeSet<Key>,
     keepers_path: std::path::PathBuf,
     held_path: std::path::PathBuf,
     /// This node's ticket names other nodes than before: tell the connected ones.
@@ -869,8 +873,9 @@ impl State {
     /// Choose the nodes that hold this node's mail among those connected: first those
     /// that others reach over IPv4, as many networks have no IPv6. The rest of the order
     /// differs from node to node, which spreads the load.
-    fn choose_keepers(&mut self, now: Minutes) {
-        let mut offers: Vec<(bool, [u8; 32], Key)> = self
+    /// Returns whether they changed.
+    fn choose_keepers(&mut self, now: Minutes) -> bool {
+        let mut offers: Vec<(bool, [u8; 32], Offer)> = self
             .holders
             .iter()
             .filter(|(k, _)| self.is_holder(k))
@@ -879,15 +884,24 @@ impl State {
                 for (m, b) in mixed.iter_mut().zip(self.me) {
                     *m ^= b;
                 }
-                (how & HOLDS_V4 == 0, mixed, *k)
+                let offer = Offer {
+                    key: *k,
+                    net: self.bb.remote_ip(k).map(network),
+                    since: self.book.get(k).and_then(|e| e.since).unwrap_or(now),
+                    configured: self.seeds.iter().any(|(s, _)| s == k),
+                    seed: self.listed.contains(k),
+                };
+                (how & HOLDS_V4 == 0, mixed, offer)
             })
             .collect();
-        offers.sort_unstable();
-        let offers: Vec<Key> = offers.into_iter().map(|(_, _, k)| k).collect();
+        offers.sort_unstable_by_key(|(no_v4, mixed, _)| (*no_v4, *mixed));
+        let offers: Vec<Offer> = offers.into_iter().map(|(_, _, o)| o).collect();
         if self.keepers.update(&offers, now) {
             self.keepers.save(&self.keepers_path);
             self.ticket_at = None;
+            return true;
         }
+        false
     }
 
     /// Take in the tickets of the nodes this one held mail for in an earlier run.
@@ -1078,6 +1092,7 @@ async fn run(cfg: BackboneConfig, ctx: DriverContext) {
         hold: cfg.hold_mail,
         holders: HashMap::new(),
         told: HashMap::new(),
+        listed: BTreeSet::new(),
         keepers: Keepers::load(&ctx.state_dir.join(KEEPERS_FILE)),
         keepers_path: ctx.state_dir.join(KEEPERS_FILE),
         held_path: ctx.state_dir.join(HELD_FILE),
@@ -1655,7 +1670,7 @@ async fn seek(st: &mut State, ctx: &DriverContext) {
     for s in sought {
         // Nodes near it that have internet pass its mail on.
         let via = st.neighbours.via(&s.node).into_iter();
-        for p in via.filter(|p| st.bb.connected(p)).take(COPIES_LEFT) {
+        for p in via.filter(|p| st.bb.connected(p)).take(NEAR_COPIES) {
             keeps.entry(p).or_default().push(s.node);
         }
         let held_by: Vec<Key> = st
@@ -1794,7 +1809,13 @@ async fn maintain(st: &mut State, ctx: &DriverContext) {
             tell_holds(st, *key).await;
         }
     }
-    st.choose_keepers(now);
+    if st.choose_keepers(now) {
+        // A new one doesn't know this node's neighbours yet.
+        let keepers: Vec<Key> = st.keepers.named().filter(|k| st.bb.connected(k)).collect();
+        for k in keepers {
+            tell_near(st, k).await;
+        }
+    }
     for key in &wanted {
         if st.bb.connected(key) {
             continue;
@@ -1863,15 +1884,27 @@ fn discover(st: &mut State, now: Minutes) {
     }
     let isolated = st
         .alone_since
-        .is_some_and(|t| t.elapsed() >= crate::discovery::ISOLATED_AFTER);
+        .is_some_and(|t| t.elapsed() >= crate::discovery::ISOLATED_AFTER)
+        // A node that knows nobody is the easiest to lead astray, so it asks at once.
+        || !st.book.iter().any(|(_, e)| e.reached.is_some());
     st.seed_reader.poll(isolated, now);
     let mut found: Vec<(Key, Vec<Vec<u8>>, Vec<Key>)> = Vec::new();
     #[allow(unused_mut)]
     let mut dialed: Vec<Key> = Vec::new();
     if let Some(f) = st.seed_reader.take() {
         tracing::info!(note = %f.note, "read seed lists");
+        st.listed = f.seeds.iter().map(|(k, _)| *k).collect();
         found.extend(f.seeds.into_iter().map(|(k, e)| (k, e, Vec::new())));
     }
+    // Many connections in one network may all be one party's.
+    #[cfg(feature = "dht")]
+    let networks = st
+        .links
+        .keys()
+        .filter_map(|k| st.bb.remote_ip(k))
+        .map(network)
+        .collect::<BTreeSet<_>>()
+        .len();
     #[cfg(feature = "dht")]
     let none_near = st.region.is_some() && !st.regional().iter().any(|k| st.bb.connected(k));
     #[cfg(feature = "dht")]
@@ -1924,7 +1957,7 @@ fn discover(st: &mut State, now: Minutes) {
         );
         // Search while few gateways are connected, none in or near our region, or none
         // that holds this node's mail.
-        dht.search(connected < 2 || none_near || no_keeper, connected == 0);
+        dht.search(networks < 2 || none_near || no_keeper, connected == 0);
         taken = dht.take();
     }
     #[cfg(feature = "dht")]
@@ -2516,6 +2549,8 @@ struct SavedEntry {
     seen: Minutes,
     #[serde(default)]
     reached: Option<Minutes>,
+    #[serde(default)]
+    since: Option<Minutes>,
     /// Home region (H3 index, hex), if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     region: Option<String>,
@@ -2541,6 +2576,7 @@ fn load_book(path: &std::path::Path, cap: usize) -> AddressBook {
                 endpoints: e.endpoints.into_iter().map(String::into_bytes).collect(),
                 seen: e.seen,
                 reached: e.reached,
+                since: e.since.or(e.reached),
                 fails: 0,
                 next_try: now,
                 pinned: false,
@@ -2568,6 +2604,7 @@ fn save_book(book: &AddressBook, path: &std::path::Path) {
                 .collect(),
             seen: e.seen,
             reached: e.reached,
+            since: e.since,
             region: e.region.map(|c| c.to_string()),
         })
         .collect();

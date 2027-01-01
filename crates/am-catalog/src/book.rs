@@ -39,6 +39,8 @@ pub struct BookEntry {
     pub seen: Minutes,
     /// When a connection to it last worked.
     pub reached: Option<Minutes>,
+    /// When a connection to it first worked.
+    pub since: Option<Minutes>,
     /// Failed attempts since it was last reached.
     pub fails: u8,
     /// Not to be tried again before this time.
@@ -55,6 +57,7 @@ impl BookEntry {
             endpoints,
             seen: now,
             reached: None,
+            since: None,
             fails: 0,
             next_try: now,
             pinned,
@@ -196,6 +199,7 @@ impl AddressBook {
     pub fn reached(&mut self, key: &PublicKey, now: Minutes) {
         if let Some(e) = self.entries.get_mut(key) {
             e.reached = Some(now);
+            e.since.get_or_insert(now);
             e.seen = e.seen.max(now);
             e.fails = 0;
             e.next_try = now;
