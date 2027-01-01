@@ -71,6 +71,15 @@ enum Cmd {
     /// Show this node's backbone identity: its node key, its addresses, and the
     /// `[[drivers.config.peers]]` block another gateway pastes into its configuration.
     PeerInfo,
+    /// Show an invitation: a line of text that lets another node join the mesh through
+    /// this one. The node must be running.
+    Invite,
+    /// Take an invitation from another node. The running node connects to the nodes in
+    /// it within a few seconds.
+    Join {
+        /// The invitation (`aegisjoin1:...`), or the name of a file that holds it.
+        invitation: String,
+    },
 }
 
 fn registry() -> Registry {
@@ -259,6 +268,8 @@ async fn run(cli: &Cli) -> Result<(), String> {
             }
             daemon(path, stop_signal).await
         }
+        Cmd::Invite => invite(&load(&path)?),
+        Cmd::Join { invitation } => join(&load(&path)?, invitation),
     }
 }
 
@@ -334,6 +345,41 @@ fn peer_info(cfg: &NodeConfig) -> Result<(), String> {
     println!("# node's Status page has a ticket with only the addresses another gateway");
     println!("# actually reached. Either works: the other gateway also learns this one's");
     println!("# later addresses from the catalog and keeps them in its address book.");
+    Ok(())
+}
+
+fn invite(cfg: &NodeConfig) -> Result<(), String> {
+    let path = cfg
+        .node
+        .state_dir
+        .join(am_host_iface::backbone::INVITATION_FILE);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    if text.is_empty() {
+        return Err(
+            "no invitation yet: the node must run, with the backbone driver on, and know at \
+             least one address"
+                .into(),
+        );
+    }
+    println!("{text}");
+    Ok(())
+}
+
+fn join(cfg: &NodeConfig, given: &str) -> Result<(), String> {
+    use am_host_iface::invite::{Invitation, PREFIX};
+    let text = if given.trim_start().starts_with(PREFIX) {
+        given.to_owned()
+    } else {
+        std::fs::read_to_string(given).map_err(|e| format!("{given}: {e}"))?
+    };
+    let i = Invitation::from_text(&text).map_err(|e| format!("not a valid invitation: {e:?}"))?;
+    let path = cfg.node.state_dir.join(am_host_iface::backbone::JOIN_FILE);
+    std::fs::write(&path, i.to_text()).map_err(|e| format!("{}: {e}", path.display()))?;
+    println!(
+        "The node connects to the {} node(s) in the invitation, if it runs with the backbone \
+         driver on.",
+        i.tickets.len()
+    );
     Ok(())
 }
 

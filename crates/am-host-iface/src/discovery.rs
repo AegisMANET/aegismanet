@@ -637,6 +637,35 @@ mod dht {
             })
         }
 
+        /// Start again from these DHT nodes (`ip:port`) if this client found none yet.
+        pub fn start_from(&self, nodes: Vec<String>) {
+            let (slot, first, loopback) = (self.dht.clone(), self.handle(), self.loopback);
+            tokio::spawn(async move {
+                if first.bootstrapped().await {
+                    return;
+                }
+                if let Ok(d) = build(&Start::Remembered(nodes), loopback) {
+                    *slot.lock().expect("lock") = d;
+                }
+            });
+        }
+
+        /// A few DHT nodes met, for an invitation.
+        pub async fn some_nodes(
+            dht: mainline::async_dht::AsyncDht,
+            n: usize,
+        ) -> Vec<std::net::SocketAddrV4> {
+            let mut v: Vec<_> = dht
+                .to_bootstrap()
+                .await
+                .iter()
+                .filter_map(|a| a.parse().ok())
+                .collect();
+            shuffle(&mut v);
+            v.truncate(n);
+            v
+        }
+
         /// The current client.
         pub(crate) fn handle(&self) -> mainline::async_dht::AsyncDht {
             self.dht.lock().expect("lock").clone()

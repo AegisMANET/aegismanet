@@ -320,6 +320,14 @@ other, the message waits at a node that others can reach from outside. Each node
 three of these by itself and collects its mail there. A node that others can reach holds
 mail for other nodes in the same way. To stop that, set `hold_mail = false` for `backbone`.
 
+**If a node finds nobody.** A new node asks the DHT, and the neighbours that it reaches on
+its local network, by Bluetooth or by radio. If that doesn't work, for example because the
+network blocks the DHT, use an invitation. On a node that is already in the mesh, open
+**Gateways**, press **Show invitation**, and send the text or show the QR code. On the new
+node, paste the text under **Invitations** on the same page and press **Join**. On a computer
+without a browser, use `am-node invite` and `am-node join <text or file>`. An invitation
+names the addresses of a few nodes, so give it only to people who should join.
+
 A node without internet, or with `backbone` off, gets mail from far away too, if a node on
 its local network or in direct radio range has internet. That node collects the mail and
 passes it on.
