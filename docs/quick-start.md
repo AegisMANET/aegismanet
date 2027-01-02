@@ -35,8 +35,13 @@ runs as a service: it starts with the Mac, before anyone logs in. At the end you
 opens the page to [set up the node](#set-up-the-node). You can also open it later with
 **AegisMANET** in **Applications**.
 
-Allow Bluetooth and the local network if macOS asks: nodes nearby find each other that way.
-Bluetooth works only while someone is logged in to the Mac.
+Allow the local network and Bluetooth if macOS asks. Nodes nearby find each other on the
+local network, and Bluetooth is for phone apps. It works only while someone is logged in to
+the Mac.
+
+With FileVault on, a Mac that restarts can't read its disk until someone enters their
+password, so the node starts only then. Turn FileVault off on a Mac that must come back by
+itself, such as a relay.
 
 ### Windows
 
@@ -322,7 +327,7 @@ mail for other nodes in the same way, and keeps the list of everyone who chose t
 so that any node can look people up. To stop both, set `hold_mail = false` for `backbone`.
 
 **If a node finds nobody.** A new node asks the DHT, and the neighbours that it reaches on
-its local network, by Bluetooth or by radio. If that doesn't work, for example because the
+its local network or by radio. If that doesn't work, for example because the
 network blocks the DHT, use an invitation. On a node that is already in the mesh, open
 **Gateways**, press **Show invitation**, and send the text or show the QR code. On the new
 node, paste the text under **Invitations** on the same page and press **Join**. On a computer
