@@ -1,6 +1,15 @@
 #!/bin/bash
 # Stops the node and its Bluetooth helper before an update replaces them.
-launchctl bootout system/org.aegismanet.node 2>/dev/null
+# launchctl bootout returns before the program has ended, and the same service can't start
+# again until then. launchd kills a program that takes longer than 20 seconds.
+stop() {
+  launchctl bootout "$1" 2>/dev/null
+  for _ in $(seq 60); do
+    launchctl print "$1" > /dev/null 2>&1 || return 0
+    sleep 0.5
+  done
+}
+stop system/org.aegismanet.node
 console="$(stat -f %u /dev/console)"
-launchctl bootout "gui/$console/org.aegismanet.bluetooth" 2>/dev/null
+stop "gui/$console/org.aegismanet.bluetooth"
 exit 0

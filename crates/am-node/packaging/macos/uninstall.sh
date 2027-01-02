@@ -5,8 +5,17 @@ if [[ $EUID != 0 ]]; then
   echo "Put sudo in front of the command." >&2
   exit 1
 fi
-launchctl bootout system/org.aegismanet.node 2>/dev/null
-launchctl bootout "gui/$(stat -f %u /dev/console)/org.aegismanet.bluetooth" 2>/dev/null
+# launchctl bootout returns before the program has ended, and a node that still runs could
+# write its data back. launchd kills a program that takes longer than 20 seconds.
+stop() {
+  launchctl bootout "$1" 2>/dev/null
+  for _ in $(seq 60); do
+    launchctl print "$1" > /dev/null 2>&1 || return 0
+    sleep 0.5
+  done
+}
+stop system/org.aegismanet.node
+stop "gui/$(stat -f %u /dev/console)/org.aegismanet.bluetooth"
 rm -f /Library/LaunchDaemons/org.aegismanet.node.plist /Library/LaunchAgents/org.aegismanet.bluetooth.plist
 rm -f /usr/local/bin/am-node /usr/local/bin/am-pass
 pkgutil --forget org.aegismanet.node > /dev/null 2>&1
