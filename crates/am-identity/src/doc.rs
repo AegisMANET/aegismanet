@@ -21,6 +21,8 @@ use crate::{check_sig, Error, Minutes, PublicKey, Signature};
 
 /// Most devices an identity document lists.
 pub const MAX_DEVICES: usize = 6;
+/// Most bytes of fields that a later version adds to an identity document.
+pub const LATER_MAX: usize = 256;
 
 const CERT_LABEL: &[u8] = b"aegis-device-cert-v1";
 const DOC_LABEL: &[u8] = b"aegis-identity-doc-v1";
@@ -213,6 +215,8 @@ pub struct IdentityDoc {
     devices: Vec<DeviceCert>,
     archive: [u8; 32],
     successor: Option<IdentityId>,
+    /// Fields of a later version, before the signature: kept and passed on.
+    later: Vec<u8>,
     sig: Signature,
 }
 
@@ -246,6 +250,7 @@ impl IdentityDoc {
             devices,
             archive,
             successor,
+            later: Vec::new(),
             sig: [0; 64],
         };
         d.sig = root.sign_raw(&d.signed_bytes());
@@ -268,6 +273,7 @@ impl IdentityDoc {
             None => w.u8(0),
             Some(s) => w.u8(1).bytes(&s.0),
         };
+        w.bytes(&self.later);
         w
     }
 
@@ -311,8 +317,11 @@ impl IdentityDoc {
             1 => Some(IdentityId(r.arr()?)),
             _ => return Err(Error::Malformed),
         };
+        let later = r.before(64)?;
+        if later.len() > LATER_MAX {
+            return Err(Error::Malformed);
+        }
         let sig = r.arr()?;
-        r.end()?;
         let d = Self {
             root,
             handle,
@@ -321,6 +330,7 @@ impl IdentityDoc {
             devices,
             archive,
             successor,
+            later: later.to_vec(),
             sig,
         };
         if d.handle.as_str() != handle_text(b) {
@@ -553,6 +563,17 @@ mod tests {
             bad[i] ^= 0x20;
             assert!(IdentityDoc::decode(&bad).is_err(), "byte {i}");
         }
+        // Fields of a later version are kept, and only the root can add them.
+        let mut later = b[..b.len() - 64].to_vec();
+        later.extend_from_slice(b"later");
+        let sig = root.sign_raw(&[DOC_LABEL, &later].concat());
+        let mut bad = later.clone();
+        bad.extend_from_slice(&b[b.len() - 64..]);
+        assert_eq!(IdentityDoc::decode(&bad), Err(Error::BadSignature));
+        later.extend_from_slice(&sig);
+        let back = IdentityDoc::decode(&later).unwrap();
+        assert_eq!(back.devices(), doc.devices());
+        assert_eq!(back.encode(), later);
     }
 
     #[test]

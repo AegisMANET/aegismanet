@@ -66,6 +66,34 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace
 
+  # The latest release and this change in one mesh, over radio, a local network and the
+  # backbone. The release is the published binary, as people run it.
+  two_versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Get the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir old
+          gh release download --repo "$GITHUB_REPOSITORY" --dir old \
+            --pattern 'am-node_*_amd64.deb' --pattern SHA256SUMS
+          (cd old && sha256sum --check --ignore-missing SHA256SUMS)
+          dpkg-deb --extract old/am-node_*_amd64.deb old
+          old/usr/bin/am-node --version
+      - run: cargo build -p am-node
+      - run: python3 tools/two-versions.py old/usr/bin/am-node target/debug/am-node
+
   deny:
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -270,7 +270,11 @@ impl Inner {
     }
 
     fn on_frame(&mut self, bytes: &[u8], step: &mut Step) {
-        let Ok(m) = Message::decode(bytes) else {
+        let m = Message::decode(bytes);
+        if matches!(m, Err(am_leaf::DecodeError::UnknownType(_))) {
+            return; // from a later version: no reason to hang up
+        }
+        let Ok(m) = m else {
             if let Some(l) = self.link.as_mut() {
                 let ev = l.session.bye(am_leaf::Bye::Protocol);
                 self.events(ev, step);

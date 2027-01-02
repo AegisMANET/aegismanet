@@ -65,6 +65,10 @@ impl<'a> R<'a> {
         let n = self.u8()? as usize;
         self.take(n)
     }
+    /// Everything but the last `n` bytes.
+    pub fn before(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        self.take(self.b.len().checked_sub(n).ok_or(Error::Malformed)?)
+    }
     pub fn end(&self) -> Result<(), Error> {
         if self.b.is_empty() {
             Ok(())

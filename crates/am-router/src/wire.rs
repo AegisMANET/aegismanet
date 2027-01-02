@@ -82,10 +82,14 @@
 //!   hello carries [`BATCH_TAG`] in place of a view tag, so an older router never gets
 //!   one; it reads the tag as one more view it does not know.
 //! - **Frag.** Message number (2 bytes), index (1), count (1): 4 bytes, not 8.
-//! - **Later fields.** A receiver skips bytes after the fields of a hello that it knows,
-//!   so a later version can add fields at the end and still be understood. The seal
-//!   covers them too. Other frames with bytes left over are dropped. Routers from
-//!   before this rule drop such a hello as well.
+//! - **Later fields.** A receiver skips bytes after the fields that it knows, in every
+//!   frame and in each bundle of a batch, so a later version can add fields at the end
+//!   and still be understood. The seal covers them too. `Beacon` and `Gateway` leave
+//!   this to what they carry, and a `Frag` is all piece. A frame of a kind that the
+//!   receiver does not know is dropped; an ack status it does not know is a no, and a
+//!   receipt of a kind it does not know ends the list. Relays do not pass on later fields
+//!   of a bundle: what must travel with a message goes in its payload, which is signed.
+//!   (v0.2.0 does this for hellos only, v0.1.0 for no frame.)
 //!
 //! - **Summary salt.** The first later field of a hello, 1 byte: the salt its Bloom
 //!   summary was hashed with (`dtn_core::bloom`), another in each hello, or 0 for the
@@ -618,12 +622,22 @@ fn put_receipts(w: &mut Vec<u8>, receipts: &[WireReceipt]) {
     }
 }
 
+/// The receipts up to the first of a kind that this version does not know: how long that
+/// one is, and so where the next begins, cannot be told.
 fn read_receipts(r: &mut Reader<'_>) -> Option<Vec<WireReceipt>> {
     let n = usize::from(r.u8()?);
     if n == 0 || n > RECEIPTS_MAX {
         return None;
     }
-    (0..n).map(|_| WireReceipt::read(r)).collect()
+    let mut out = Vec::new();
+    for _ in 0..n {
+        if r.0.first().is_some_and(|kind| *kind > 1) {
+            r.0 = &[];
+            break;
+        }
+        out.push(WireReceipt::read(r)?);
+    }
+    Some(out)
 }
 
 /// The other stations a [`Body::Shared`] names.
@@ -1668,7 +1682,7 @@ impl Frame {
                         let mut one = Reader(r.take(len)?);
                         let b = WireBundle::read_v3_or_need_key(&mut one, key, recipient);
                         Some(match b {
-                            Some(Ok(b)) if one.0.is_empty() => Ok(b),
+                            Some(Ok(b)) => Ok(b),
                             Some(Err(_)) => Err(AckStatus::UnknownKey),
                             _ => Err(AckStatus::Invalid),
                         })
@@ -1699,10 +1713,8 @@ impl Frame {
                 let src = r.arr()?;
                 let seq = u32::try_from(r.var()?).ok()?;
                 let b = r.u8()?;
-                if b & !(AF_STATUS | AF_HAVE | AF_RECEIPTS) != 0 {
-                    return None;
-                }
-                let status = AckStatus::from_code(b & AF_STATUS)?;
+                // One we do not know is a no; what flags we do not know say is later fields.
+                let status = AckStatus::from_code(b & AF_STATUS).unwrap_or(AckStatus::Rejected);
                 let have = if b & AF_HAVE != 0 {
                     let n = usize::from(r.u8()?);
                     if n > HAVE_MAX_BYTES {
@@ -1734,7 +1746,6 @@ impl Frame {
                     return None;
                 }
                 let piece = r.0.to_vec();
-                r.0 = &[];
                 Body::Frag {
                     msg,
                     index,
@@ -1758,7 +1769,6 @@ impl Frame {
                     return None;
                 }
                 let b = r.0.to_vec();
-                r.0 = &[];
                 Body::Beacon(b)
             }
             K_GATEWAY => {
@@ -1766,7 +1776,6 @@ impl Frame {
                     return None;
                 }
                 let b = r.0.to_vec();
-                r.0 = &[];
                 Body::Gateway(b)
             }
             K_WAYS => {
@@ -1774,7 +1783,6 @@ impl Frame {
                     return None;
                 }
                 let b = r.0.to_vec();
-                r.0 = &[];
                 Body::Ways(b)
             }
             K_QSY => {
@@ -1793,10 +1801,7 @@ impl Frame {
             }
             _ => return None,
         };
-        // Bytes after a hello's fields are from a later version (see "Later fields").
-        if !r.0.is_empty() && kind != K_HELLO {
-            return None;
-        }
+        // Bytes after the fields are from a later version (see "Later fields").
         let opened = seal.map(|(counter, tag)| Opened {
             counter,
             tag,
@@ -2395,18 +2400,54 @@ mod tests {
         let (g, o) = Frame::decode_sealed(&sealed, &()).unwrap();
         assert_eq!(g, f);
         assert!(!o.unwrap().check_sig(&f, 5, &key.public()));
-        // Other frames stay strict.
-        let mut ident = Frame {
+        // So may every other frame with fields of its own.
+        let ident = Frame {
             from: key.node_id(),
             to: EVERYONE,
             body: Body::Ident {
                 public: key.public(),
                 session: 5,
             },
+        };
+        let ack = |status, receipts| Frame {
+            from: key.node_id(),
+            to: [2; 16],
+            body: Body::Ack {
+                src: [3; 16],
+                seq: 1,
+                status,
+                have: None,
+                receipts,
+            },
+        };
+        let bundle = Frame {
+            from: key.node_id(),
+            to: [2; 16],
+            body: Body::Bundle(Box::new(bundle(&key, b"hi"))),
+        };
+        for f in [ident, ack(AckStatus::Accepted, Vec::new()), bundle] {
+            let mut b = f.encode();
+            b.extend_from_slice(&[1, 2, 3]);
+            assert_eq!(Frame::decode(&b), Some(f));
         }
-        .encode();
-        ident.push(1);
-        assert_eq!(Frame::decode(&ident), None);
+        // An ack status of a later version is a no, so the sender does not ask forever.
+        let mut b = ack(AckStatus::Accepted, Vec::new()).encode();
+        let last = b.len() - 1;
+        b[last] = AF_STATUS;
+        assert!(AckStatus::from_code(AF_STATUS).is_none());
+        assert_eq!(
+            Frame::decode(&b),
+            Some(ack(AckStatus::Rejected, Vec::new()))
+        );
+        // A receipt of a later kind ends the list; those before it count.
+        let known = WireReceipt::Secret([7; 16]);
+        let mut b = ack(AckStatus::Accepted, vec![known, known]).encode();
+        let second = b.len() - 17;
+        b[second] = 9;
+        assert_eq!(
+            Frame::decode(&b),
+            Some(ack(AckStatus::Accepted, vec![known]))
+        );
     }
 
     #[test]
@@ -2563,7 +2604,7 @@ mod tests {
         assert!(Frame::decode(b"AMT0{}").is_none());
         assert!(Frame::decode(&[]).is_none());
         let key = am_crypto::NodeKey::from_seed(&[4; 32]);
-        let mut e = Frame {
+        let e = Frame {
             from: key.node_id(),
             to: EVERYONE,
             body: Body::Ack {
@@ -2575,11 +2616,9 @@ mod tests {
             },
         }
         .encode();
-        e.push(0);
-        assert!(Frame::decode(&e).is_none());
+        assert!(Frame::decode(&e[..e.len() - 1]).is_none());
         // Version 4 is not read, nor is a padded varint.
         let mut v = e.clone();
-        v.pop();
         v[2] = 4;
         assert!(Frame::decode(&v).is_none());
         let mut r = Reader(&[0x81, 0x00]);
@@ -3071,7 +3110,7 @@ mod tests {
         for cut in HEADER_SHORT..b.len() {
             assert_eq!(Frame::decode_with(&b[..cut], &both), None, "{cut}");
         }
-        for n in [0, 1, 3, 255] {
+        for n in [0, 3, 255] {
             let mut bad = b.clone();
             bad[HEADER_SHORT + 2] = n;
             assert_eq!(Frame::decode_with(&bad, &both), None);

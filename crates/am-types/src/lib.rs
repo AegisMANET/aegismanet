@@ -160,6 +160,12 @@ impl RoleSet {
         Self(self.0 & !(1 << role as u32))
     }
 
+    /// The roles of the set that this version knows.
+    #[must_use]
+    pub const fn known(self) -> Self {
+        Self(self.0 & ((1 << Role::ALL.len()) - 1))
+    }
+
     /// Whether the set names a bit outside the registry.
     #[must_use]
     pub const fn has_unknown(self) -> bool {

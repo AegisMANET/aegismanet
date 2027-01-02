@@ -88,16 +88,16 @@ impl CredentialBody {
     /// does not sign with `issuer`.
     pub fn sign(self, sign: impl FnOnce(&[u8]) -> Signature) -> Result<Credential, TrustError> {
         self.check_shape()?;
+        if self.roles.has_unknown() {
+            return Err(TrustError::Malformed);
+        }
         let sig = sign(&self.signed_bytes());
         check_sig(&self.issuer, &self.signed_bytes(), &sig)?;
         Ok(Credential { body: self, sig })
     }
 
     fn check_shape(&self) -> Result<(), TrustError> {
-        if self.cells.len() > MAX_CELLS
-            || self.roles.has_unknown()
-            || self.not_after < self.not_before
-        {
+        if self.cells.len() > MAX_CELLS || self.not_after < self.not_before {
             return Err(TrustError::Malformed);
         }
         Ok(())
@@ -128,7 +128,8 @@ impl Credential {
         v
     }
 
-    /// Decode one credential and check its signature.
+    /// Decode one credential and check its signature. Roles of a later version are kept;
+    /// [`crate::verify`] leaves them out.
     ///
     /// # Errors
     /// [`TrustError::Malformed`] or [`TrustError::BadSignature`].

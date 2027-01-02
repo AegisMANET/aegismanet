@@ -132,6 +132,31 @@ fn good_chain_and_round_trip() {
     assert!(Credential::decode_chain(&bad).is_err());
 }
 
+/// A branch of a later version adds a role that we do not know.
+#[test]
+fn a_role_of_a_later_version_does_not_spoil_the_others() {
+    let w = world();
+    let later = |c: &Credential, by: &SigningKey| {
+        let mut b = c.encode();
+        b.truncate(b.len() - 64);
+        b[73] |= 0x80; // the top role bit, after serial, issuer, subject and no X25519 key
+        let sig = by.sign(&[&b"aegis-credential-v2"[..], &b].concat());
+        b.extend_from_slice(&sig.to_bytes());
+        b
+    };
+    let bytes = [later(&w.chain[0], &w.branch), later(&w.chain[1], &w.root)].concat();
+    let chain = Credential::decode_chain(&bytes).unwrap();
+    assert!(chain[0].roles.has_unknown());
+    assert_eq!(Credential::encode_chain(&chain), bytes);
+    let v = verify_chain(&w.cfg, &chain, &req(2_000), &Revocations::new()).unwrap();
+    assert_eq!(v.roles, w.chain[0].roles);
+    // We do not sign what we do not know.
+    let mut b = body(w.root.verifying_key().to_bytes(), [3; 32], &[]);
+    b.roles = RoleSet(1 << 31);
+    let r = b.sign(|m| w.root.sign(m).to_bytes());
+    assert_eq!(r.err(), Some(TrustError::Malformed));
+}
+
 #[test]
 fn chain_rules() {
     let w = world();
