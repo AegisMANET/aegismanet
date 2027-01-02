@@ -12,6 +12,16 @@ uid="$(id -u "$user")"
 # At the log-in window the console belongs to root, or to an account of the system.
 if [[ "$uid" -lt 500 ]]; then user=""; fi
 
+# launchctl bootout returns before the program has ended, and the same service can't start
+# again until then. launchd kills a program that takes longer than 20 seconds.
+stop() {
+  launchctl bootout "$1" 2>/dev/null || true
+  for _ in $(seq 60); do
+    launchctl print "$1" > /dev/null 2>&1 || return 0
+    sleep 0.5
+  done
+}
+
 make_account() {
   dscl . -read "/Users/$account" > /dev/null 2>&1 && return
   local id taken
@@ -40,7 +50,7 @@ adopt() {
   old="$home/Library/Application Support/AegisMANET"
   agent="$home/Library/LaunchAgents/org.aegismanet.node.plist"
   [[ -f "$agent" ]] || return 0
-  launchctl bootout "gui/$uid/org.aegismanet.node" 2>/dev/null || true
+  stop "gui/$uid/org.aegismanet.node"
   rm -f "$agent"
   [[ -f "$old/am-node.toml" && ! -e "$state/am-node.toml" ]] || return 0
   echo "moving the node of $user to $state"
