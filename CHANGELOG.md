@@ -1,12 +1,26 @@
 # Changelog
 
-## Not released yet
+## 1.0.0
 
 Mail now works much like ordinary email: Reply all, several recipients, and mail that waits
 for someone whose node is off. Nodes with internet find each other without any setup.
 
 Nodes with 0.2.0 and this version work together, but several changes need this version on
 both sides, so update all your nodes. 0.1.x nodes still don't work with either.
+
+### All 1.x versions work together
+
+**All 1.x versions of AegisMANET work together.** A node with any 1.x version can find
+and connect to a node with any other, exchange messages with it, and carry its messages
+to others. You can update your nodes one at a time, in any order.
+
+Something new in a later version works between nodes that have that version. Older
+nodes in between carry it unchanged.
+
+If a security problem ever forces us to break this, the release notes will say so at the
+top.
+
+Versions before 1.0.0 are not included.
 
 ### Before you update
 
@@ -41,7 +55,6 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
   [packaging notes](crates/am-node/packaging/README.md#installer-packages).
 - **Subjects that start with a message kind** now set it. Mail from a mail client with the
   subject `[sos] ...` sends a real emergency message.
-
 - **Finding people needs this version everywhere.** Nodes with 0.2.0 and this version don't
   pass the list of people to each other. Someone who was listed before the update is found
   by others once they sign in again.
@@ -106,8 +119,7 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
   nodes that it has been connected to out of its address book.
 - **Mail that waits is safer.** A node picks the three that hold its mail in different
   networks, one of them known for at least a week if there is one. The sender leaves the
-  message with all three. A node that knows nobody yet reads the signed list of first nodes
-  at once, not after two minutes.
+  message with all three.
 - **No single way in.** A new node needs neither DNS nor the DHT if it has a neighbour on
   its local network or radio that is in the mesh: it asks that one for
   addresses. It can also join with an **invitation**, a line of text or QR code that any node
@@ -173,10 +185,17 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
 
 - Messages are signed but not encrypted. Every node that carries or holds one can read it.
   They can no longer be marked as encrypted, because that never hid anything.
-- Joining over the internet and holding mail were tested on one Linux computer, with
-  simulated networks and home routers. They were not yet tested with real routers, the
-  public DHT, IPv6 between places, macOS or Windows. Ad-hoc Wi-Fi was not tested on real
-  Wi-Fi hardware.
+- **Joining over the internet** was tried with real nodes: three of them found a relay in a
+  cloud on the public DHT, with nothing entered. Holding mail for a node that is off,
+  invitations, and joining without the DHT or without internet were tested only with
+  simulated networks and radios.
+- **The DHT is the only automatic way in from afar for now.** A node can also read a signed
+  list of first nodes from DNS, but the project has not published one yet. A later version
+  will use it without any setup.
+- **Radio** was tried on the air between two stations, with short messages. Three stations,
+  long messages and range were not tested yet.
+- **The installers** were tested by installing them automatically, but not yet on many real
+  computers. Ad-hoc Wi-Fi was not tested on real Wi-Fi hardware.
 
 ## 0.2.0
 

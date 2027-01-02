@@ -34,8 +34,20 @@ To change the code, see [building from source](docs/building.md).
 
 ## Status
 
-AegisMANET is early, pre-release research software. Interfaces, the wire format and the
-trust model will change. Don't rely on it yet for anyone's safety.
+AegisMANET is young software, and parts of it were tested only in simulations. The
+[changelog](CHANGELOG.md) says which. Don't rely on it yet for anyone's safety.
+
+**All 1.x versions of AegisMANET work together.** A node with any 1.x version can find
+and connect to a node with any other, exchange messages with it, and carry its messages
+to others. You can update your nodes one at a time, in any order.
+
+Something new in a later version works between nodes that have that version. Older
+nodes in between carry it unchanged.
+
+If a security problem ever forces us to break this, the release notes will say so at the
+top.
+
+Versions before 1.0.0 are not included.
 
 ## Plan for failure
 
