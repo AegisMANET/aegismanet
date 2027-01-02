@@ -5,7 +5,7 @@ that is switched off. You need no radio, no license, no account and no developme
 
 After that, you can [join two computers](#4-join-two-computers) on your own network.
 
-> **Before you start.** This is early research software.
+> **Before you start.** This is young software.
 >
 > - Don't rely on it for anyone's safety, and don't send test messages as `SOS`.
 > - **Messages are signed, but not encrypted.** Any node that carries a message can
