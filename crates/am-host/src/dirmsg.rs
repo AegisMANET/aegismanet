@@ -177,6 +177,8 @@ pub enum DirMessage {
         qid: [u8; 8],
         /// What was looked up.
         q: String,
+        /// Asked before without an answer: the nodes of the people themselves answer too.
+        again: bool,
     },
     /// A gateway's answer, for the node that asked.
     Answer {
@@ -242,10 +244,11 @@ impl DirMessage {
                 w.push(*count);
                 push_bytes(&mut w, bytes);
             }
-            Self::Query { qid, q } => {
+            Self::Query { qid, q, again } => {
                 w.push(QUERY);
                 w.extend_from_slice(qid);
                 push_str(&mut w, q);
+                w.push(u8::from(*again));
             }
             Self::Answer { qid, found } => {
                 w.push(ANSWER);
@@ -312,6 +315,7 @@ impl DirMessage {
             QUERY => Self::Query {
                 qid: r.arr()?,
                 q: r.str()?,
+                again: r.u8() == Some(1),
             },
             ANSWER => {
                 let qid = r.arr()?;
@@ -720,6 +724,7 @@ mod tests {
         let q = DirMessage::Query {
             qid: [1; 8],
             q: "jane".into(),
+            again: true,
         };
         assert_eq!(DirMessage::from_body(&q.to_body()).unwrap(), q);
         let a = DirMessage::Answer {

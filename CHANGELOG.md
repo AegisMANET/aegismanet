@@ -124,6 +124,12 @@ both sides, so update all your nodes. 0.1.x nodes still don't work with either.
   the internet, over radio, or through a neighbour with internet. Each person's entry is
   signed by them, so no node can make one up for somebody else. A node that keeps the list
   has the names and addresses of everyone who chose to be listed.
+- **People are found without internet too.** If no node that keeps the list is near, the node
+  where a person is signed in answers a lookup itself. This is only for people who chose to be
+  listed.
+- **The first nodes of a mesh find each other.** A node that others can reach announces itself
+  on the DHT even while it is connected to nobody. Before, two new nodes could wait for each
+  other for ever.
 
 ### Drivers
 

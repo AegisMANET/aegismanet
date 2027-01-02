@@ -2029,8 +2029,10 @@ fn discover(st: &mut State, now: Minutes) {
         dht.set_announce(announce);
         // Stored whenever there is an uplink, serving or not, so that gateways that
         // carry no radio (cloud seeds) can be found by key too.
+        // A node that others can reach does so even when alone: in a new mesh, the first
+        // ones would wait for each other otherwise.
         let uplink = connected > 0 || st.bb.relay_connected();
-        if uplink {
+        if uplink || announce.is_some() {
             let ticket = st.ticket_slot.lock().expect("lock").clone();
             dht.publish(&st.secret, ticket);
         }
